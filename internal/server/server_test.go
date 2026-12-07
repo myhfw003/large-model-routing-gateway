@@ -16,6 +16,7 @@ import (
 	"github.com/yourorg/large-model-routing-gateway/internal/config"
 	"github.com/yourorg/large-model-routing-gateway/internal/health"
 	"github.com/yourorg/large-model-routing-gateway/internal/identity"
+	"github.com/yourorg/large-model-routing-gateway/internal/protocol/responses"
 	"github.com/yourorg/large-model-routing-gateway/internal/provider"
 	"github.com/yourorg/large-model-routing-gateway/internal/telemetry"
 )
@@ -46,7 +47,10 @@ func testConfig(upstreamURL string) *config.Config {
 			{ID: "model-b", Provider: "deepseek", Tier: config.TierStrong, Quality: 0.9,
 				Capabilities: []string{"tools", "json"}, ContextLimit: 100_000, MaxOutput: 8_000},
 		},
-		ModelAliases: map[string]string{"claude-sonnet-4-6": "auto:strong"},
+		ModelAliases: map[string]string{
+			"claude-sonnet-4-6": "auto:strong",
+			"gpt-5-codex":       "auto:strong",
+		},
 		Agents: config.AgentsConfig{
 			IdentifyHeader: "X-GW-Agent",
 			UnknownModel:   config.UnknownRoute,
@@ -94,6 +98,7 @@ func newServer(t *testing.T, cfg *config.Config) (*Server, *telemetry.DecisionLo
 		Providers: reg,
 		Health:    health.New(),
 		Decisions: logger,
+		Responses: responses.NewMemoryStore(),
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)

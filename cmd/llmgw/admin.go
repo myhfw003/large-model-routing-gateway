@@ -471,8 +471,7 @@ export ANTHROPIC_DEFAULT_OPUS_MODEL=auto
 export ANTHROPIC_DEFAULT_HAIKU_MODEL=auto:cheap
 `, origin)
 	case "codex":
-		fmt.Printf(`# 注意：/v1/responses 协议在 M3 实现，当前版本尚未提供
-# ~/.codex/config.toml（顶层字段必须写在所有 [表] 之前）
+		fmt.Printf(`# ~/.codex/config.toml（顶层字段必须写在所有 [表] 之前）
 model = "auto"
 model_provider = "gateway"
 

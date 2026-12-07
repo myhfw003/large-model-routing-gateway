@@ -64,6 +64,7 @@ type Tool struct {
 	Description  string
 	Parameters   json.RawMessage // JSON Schema
 	CacheControl *CacheControl   // Anthropic tools[].cache_control，保真但不转发上游
+	Custom       bool            // Responses API custom tool：上游按单自由文本参数映射
 }
 
 // GenParams 是生成参数。
@@ -116,9 +117,11 @@ type Request struct {
 	Params       GenParams
 	Stream       bool
 	Beta         bool
-	Hints        Hints
-	Absorbed     []string // 被兼容层吸收或剥离的字段名
-	RawProtocol  any      // 原请求原文，未知字段不得静默丢弃
+	// StoreResponse 为 Responses API 的 store 语义：成功后由服务端保存会话状态。
+	StoreResponse bool
+	Hints         Hints
+	Absorbed      []string // 被兼容层吸收或剥离的字段名
+	RawProtocol   any      // 原请求原文，未知字段不得静默丢弃
 }
 
 // Usage 是统一后的用量口径。

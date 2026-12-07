@@ -5,12 +5,18 @@ MiniMax / DeepSeek 模型池中选择模型；管理面只有 CLI + loopback 管
 
 完整设计见 [DESIGN.md](DESIGN.md)。本 README 只描述**当前代码已实现的范围**。
 
-## 当前实现范围（M1 + M2）
+## 当前实现范围（M1 + M2 + M3）
 
 已实现：
 
 - `POST /v1/chat/completions` 与并列别名 `POST /chat/completions`（裸 origin 客户端兜底）
 - `POST /v1/messages` 与 `POST /v1/messages/count_tokens`（Claude Code / MiniMax Code）
+- `POST /v1/responses`（Codex CLI）：`instructions` / `input` items / function 与 custom tool /
+  `reasoning.effort` / `previous_response_id` 会话展开 / `store`
+- Responses 流式事件：`response.created`、`response.in_progress`、`output_item.added`、
+  `content_part.added`、`output_text.delta/done`、`function_call_arguments.delta/done`、
+  `custom_tool_call_input.delta/done`、`output_item.done`、`response.completed`
+- 非 Anthropic 上游无法复现的 `reasoning.encrypted_content` 入站丢弃、出站不生成
 - 非流式与 SSE 流式；Chat 与 Anthropic 两套事件序列；上游 `ping` 原样转发
 - Anthropic 完整流式序列：`message_start` → `content_block_start/delta/stop` →
   `message_delta` → `message_stop`，不输出 `[DONE]`
@@ -36,9 +42,9 @@ MiniMax / DeepSeek 模型池中选择模型；管理面只有 CLI + loopback 管
 
 **尚未实现**（按 DESIGN 路线图）：
 
-- M3 OpenAI Responses / Codex（含 `previous_response_id` 会话状态）
 - M4 额度闸门（Redis Lua 预扣 / `remains` 同步 / 在线校准 / 冷却）、三维限流、
   按 Agent 的并发隔离压测
+- Responses 会话状态目前是进程内内存存储（重启丢失）；Redis 实现随 M4 接入
 - P1 L1 缓存、上下文裁剪、Prometheus 指标、SQLite 用量明细
 - `config set --base`（保留注释的基线编辑）、`config diff`
 
@@ -104,7 +110,21 @@ curl -sS http://127.0.0.1:8080/v1/chat/completions \
 - 单次请求固定模型：`-H "X-GW-Model: deepseek/deepseek-v4-pro"`，
   或把 `model` 写成 `provider/model`。
 
-`llmgw agent snippet codex` 生成的 Codex 片段依赖 M3 的 Responses 协议，当前仅作接入参考。
+Codex CLI（Responses 协议，base_url 带 `/v1`）：
+
+```toml
+# ~/.codex/config.toml，顶层字段必须写在所有 [表] 之前
+model = "auto"
+model_provider = "gateway"
+
+[model_providers.gateway]
+name = "llmgw"
+base_url = "http://127.0.0.1:8080/v1"
+env_key = "GATEWAY_API_KEY"
+wire_api = "responses"
+```
+
+`llmgw agent snippet codex` 会按当前监听地址生成同样片段。
 
 ## CLI 管理
 
@@ -131,6 +151,7 @@ internal/identity/     虚拟 Key 与认证头归一化
 internal/protocol/ir/  统一内部表示
 internal/protocol/chat Chat Completions 解码 / 编码 / SSE
 internal/protocol/messages Anthropic Messages 解码 / 编码 / SSE 事件序列
+internal/protocol/responses OpenAI Responses 解码 / 编码 / SSE / 会话存储
 internal/provider/     上游 Chat Completions 客户端与错误分类
 internal/router/       别名与 pin 解析、复杂度、硬过滤、效用打分
 internal/cost/         峰谷定价与成本计算
@@ -150,3 +171,5 @@ internal/telemetry/    决策日志
 - 冻结前缀依赖上游自动前缀缓存，决策日志已记录 `cache_read_tokens`，尚未做稳定性断言。
 - Anthropic `tool_choice` 与 server-side tool 在网关侧吸收并记入 `Absorbed`，不转发上游。
 - thinking 块回写时不带真实签名（非 Anthropic 上游无法生成），仅在流式事件中转发文本。
+- Responses 的 reasoning 事件只转发 summary 文本；custom tool 的流式输入在网关侧缓冲后在完成时一次输出。
+- Responses 会话状态按 client 隔离；内存实现重启即丢，`previous_response_id` 会明确报错而不是静默重开。

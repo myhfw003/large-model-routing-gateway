@@ -16,6 +16,7 @@ import (
 	"github.com/yourorg/large-model-routing-gateway/internal/protocol/chat"
 	"github.com/yourorg/large-model-routing-gateway/internal/protocol/ir"
 	"github.com/yourorg/large-model-routing-gateway/internal/protocol/messages"
+	"github.com/yourorg/large-model-routing-gateway/internal/protocol/responses"
 	"github.com/yourorg/large-model-routing-gateway/internal/provider"
 	"github.com/yourorg/large-model-routing-gateway/internal/router"
 	"github.com/yourorg/large-model-routing-gateway/internal/telemetry"
@@ -89,16 +90,34 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 	}
 	decision.PinConflict = res.PinConflict
 
+	var outMessages []ir.Message
+	var responseID string
 	if req.Stream {
-		s.stream(w, r, req, decision, cfg, started)
+		outMessages, responseID = s.stream(w, r, req, decision, cfg, started)
+	} else {
+		outMessages, responseID = s.complete(w, r, req, decision, cfg, started)
+	}
+
+	if req.Protocol == "responses" && req.StoreResponse && responseID != "" {
+		s.saveSession(r, req, responseID, outMessages)
+	}
+}
+
+// saveSession 保存 Responses API 的展开历史与本轮输出，按 clientID 隔离（§4.6）。
+func (s *Server) saveSession(r *http.Request, req *ir.Request, id string, output []ir.Message) {
+	if s.responses == nil {
 		return
 	}
-	s.complete(w, r, req, decision, cfg, started)
+	msgs := make([]ir.Message, 0, len(req.Messages)+len(output))
+	msgs = append(msgs, req.Messages...)
+	msgs = append(msgs, output...)
+	ttl := s.cfg.Get().Redis.ResponsesTTL.Std()
+	s.responses.Put(r.Context(), clientName(r), responses.Session{ID: id, Messages: msgs}, ttl)
 }
 
 // complete 执行非流式调用，失败时按兜底链重试（§5.6）。
 func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Request,
-	decision *router.Decision, cfg *config.Config, started time.Time) {
+	decision *router.Decision, cfg *config.Config, started time.Time) ([]ir.Message, string) {
 
 	ctx := r.Context()
 	attempts := 0
@@ -131,7 +150,7 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Reques
 	if resp == nil {
 		s.logFailure(r, req, decision, started, attempts, lastErr)
 		writeUpstreamError(w, lastErr, req.Protocol)
-		return
+		return nil, ""
 	}
 
 	applyActualModel(decision, used)
@@ -140,27 +159,38 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Reques
 
 	var data []byte
 	var err error
+	var outputMessages []ir.Message
+	var responseID string
 	switch req.Protocol {
 	case "messages":
 		data, err = messages.EncodeResponse(resp, req.ClientModel)
+	case "responses":
+		var encoded *responses.Encoded
+		encoded, err = responses.EncodeResponse(resp, req)
+		if err == nil {
+			data = encoded.Body
+			responseID = encoded.ID
+			outputMessages = encoded.Messages
+		}
 	default:
 		data, err = chat.EncodeResponse(resp, req.ClientModel)
 	}
 	if err != nil {
 		s.logFailure(r, req, decision, started, attempts, err)
 		writeErrorFor(w, req.Protocol, http.StatusInternalServerError, "server_error", "响应编码失败", "encode_error")
-		return
+		return nil, ""
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
 
 	s.logSuccess(r, req, decision, started, resp.Usage, attempts, 0)
+	return outputMessages, responseID
 }
 
 // stream 执行流式调用。上游在写出首字节前的失败可换候选；一旦开始转发不再 failover。
 func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
-	decision *router.Decision, cfg *config.Config, started time.Time) {
+	decision *router.Decision, cfg *config.Config, started time.Time) ([]ir.Message, string) {
 
 	streamCtx, cancel := context.WithCancel(r.Context())
 	defer cancel()
@@ -194,7 +224,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 	if ch == nil {
 		s.logFailure(r, req, decision, started, attempts, lastErr)
 		writeUpstreamError(w, lastErr, req.Protocol)
-		return
+		return nil, ""
 	}
 
 	applyActualModel(decision, used)
@@ -202,7 +232,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 	if !ok {
 		s.logFailure(r, req, decision, started, attempts, fmt.Errorf("ResponseWriter 不支持 Flush"))
 		writeErrorFor(w, req.Protocol, http.StatusInternalServerError, "server_error", "不支持流式响应", "stream_unsupported")
-		return
+		return nil, ""
 	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -218,6 +248,8 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 	switch req.Protocol {
 	case "messages":
 		enc = messages.NewStreamEncoder(w, flusher.Flush, req.ClientModel, token.EstimateRequest(req))
+	case "responses":
+		enc = responses.NewStreamEncoder(w, flusher.Flush, req)
 	default:
 		enc = chat.NewStreamEncoder(w, flusher.Flush, req.ClientModel)
 	}
@@ -241,7 +273,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 		select {
 		case <-r.Context().Done():
 			s.logCancelled(r, req, decision, started, attempts, usage, ttft)
-			return
+			return nil, ""
 		case ev, open := <-ch:
 			if !open {
 				// 上游流结束：若此前首包超时触发了取消，按失败处理。
@@ -252,21 +284,27 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 						timeoutErr := fmt.Errorf("上游首包超时（%s）", cfg.Server.FirstByteTimeout.Std())
 						s.logFailure(r, req, decision, started, attempts, timeoutErr)
 						writeStreamError(w, flusher, req.Protocol, "upstream_timeout", "上游首包超时")
-						return
+						return nil, ""
 					default:
 					}
 				}
 				if err := enc.Close(); err != nil {
 					s.logCancelled(r, req, decision, started, attempts, usage, ttft)
-					return
+					return nil, ""
 				}
 				s.health.RecordSuccess(used.ID, time.Since(started))
 				s.logSuccess(r, req, decision, started, usage, attempts, ttft)
-				return
+				if info, ok := enc.(interface {
+					ResponseID() string
+					StoredMessages() []ir.Message
+				}); ok {
+					return info.StoredMessages(), info.ResponseID()
+				}
+				return nil, ""
 			}
 			if ev.Kind == ir.EventStart {
 				if err := enc.Write(ev); err != nil {
-					return
+					return nil, ""
 				}
 				continue
 			}
@@ -281,7 +319,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 				}
 				s.logFailure(r, req, decision, started, attempts, ev.Err)
 				writeStreamError(w, flusher, req.Protocol, "upstream_error", "上游流式响应中断")
-				return
+				return nil, ""
 			}
 			if ev.Kind == ir.EventUsage && ev.Usage != nil {
 				usage = *ev.Usage
@@ -290,13 +328,26 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 				// 客户端断开或写失败：立即停止上游。
 				cancel()
 				s.logCancelled(r, req, decision, started, attempts, usage, ttft)
-				return
+				return nil, ""
 			}
 		}
 	}
 }
 
 func writeStreamError(w http.ResponseWriter, flusher http.Flusher, protocol, typ, msg string) {
+	if protocol == "responses" {
+		out := map[string]any{
+			"type": "response.failed",
+			"response": map[string]any{
+				"status": "failed",
+				"error":  map[string]string{"code": typ, "message": msg},
+			},
+		}
+		data, _ := json.Marshal(out)
+		_, _ = fmt.Fprintf(w, "event: response.failed\ndata: %s\n\n", data)
+		flusher.Flush()
+		return
+	}
 	if protocol == "messages" {
 		var out anthropicErrorResponse
 		out.Type = "error"

@@ -18,6 +18,7 @@ import (
 	"github.com/yourorg/large-model-routing-gateway/internal/cost"
 	"github.com/yourorg/large-model-routing-gateway/internal/health"
 	"github.com/yourorg/large-model-routing-gateway/internal/identity"
+	"github.com/yourorg/large-model-routing-gateway/internal/protocol/responses"
 	"github.com/yourorg/large-model-routing-gateway/internal/provider"
 	"github.com/yourorg/large-model-routing-gateway/internal/server"
 	"github.com/yourorg/large-model-routing-gateway/internal/telemetry"
@@ -123,6 +124,7 @@ func cmdServe(args []string) error {
 		Providers: providers,
 		Health:    breaker,
 		Decisions: decisions,
+		Responses: responses.NewMemoryStore(),
 	})
 	if err != nil {
 		return err

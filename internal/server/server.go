@@ -15,6 +15,7 @@ import (
 	"github.com/yourorg/large-model-routing-gateway/internal/config"
 	"github.com/yourorg/large-model-routing-gateway/internal/health"
 	"github.com/yourorg/large-model-routing-gateway/internal/identity"
+	"github.com/yourorg/large-model-routing-gateway/internal/protocol/responses"
 	"github.com/yourorg/large-model-routing-gateway/internal/provider"
 	"github.com/yourorg/large-model-routing-gateway/internal/router"
 	"github.com/yourorg/large-model-routing-gateway/internal/telemetry"
@@ -27,6 +28,7 @@ type Deps struct {
 	Providers *provider.Registry
 	Health    *health.Registry
 	Decisions *telemetry.DecisionLogger
+	Responses responses.Store
 }
 
 // Server 持有进程内共享依赖，每个请求独立处理（§4.14）。
@@ -36,6 +38,7 @@ type Server struct {
 	providers *provider.Registry
 	health    *health.Registry
 	decisions *telemetry.DecisionLogger
+	responses responses.Store
 	engine    *router.Engine
 	agents    atomic.Pointer[agent.Registry]
 
@@ -49,6 +52,7 @@ func New(d Deps) (*Server, error) {
 		providers: d.Providers,
 		health:    d.Health,
 		decisions: d.Decisions,
+		responses: d.Responses,
 		engine:    router.NewEngine(),
 	}
 	s.keys.Store(d.Keys)
@@ -99,6 +103,7 @@ func (s *Server) routes() http.Handler {
 		r.Post("/chat/completions", s.handleChat)
 		r.Post("/v1/messages", s.handleMessages)
 		r.Post("/v1/messages/count_tokens", s.handleCountTokens)
+		r.Post("/v1/responses", s.handleResponses)
 		r.Get("/v1/models", s.handleModels)
 	})
 	return r
