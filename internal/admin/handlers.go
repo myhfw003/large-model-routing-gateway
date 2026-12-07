@@ -569,7 +569,7 @@ func (s *Server) commitOverrides(overrides map[string]any, apply bool) error {
 func restartRequired(path string) bool {
 	for _, prefix := range []string{
 		"server.addr", "admin.addr", "admin.token_env", "admin.overrides_file",
-		"redis.", "protocols.", "telemetry.decision_log",
+		"redis.", "protocols.", "telemetry.decision_log", "telemetry.metrics_addr",
 	} {
 		if path == prefix || strings.HasPrefix(path, prefix) {
 			return true

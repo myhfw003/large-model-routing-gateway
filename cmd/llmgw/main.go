@@ -13,14 +13,17 @@ import (
 	"os/signal"
 	"runtime"
 	"syscall"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 
 	"github.com/yourorg/large-model-routing-gateway/internal/admin"
+	"github.com/yourorg/large-model-routing-gateway/internal/cache"
 	"github.com/yourorg/large-model-routing-gateway/internal/config"
 	"github.com/yourorg/large-model-routing-gateway/internal/cost"
 	"github.com/yourorg/large-model-routing-gateway/internal/health"
 	"github.com/yourorg/large-model-routing-gateway/internal/identity"
+	"github.com/yourorg/large-model-routing-gateway/internal/metrics"
 	"github.com/yourorg/large-model-routing-gateway/internal/protocol/responses"
 	"github.com/yourorg/large-model-routing-gateway/internal/provider"
 	"github.com/yourorg/large-model-routing-gateway/internal/quota"
@@ -29,7 +32,7 @@ import (
 )
 
 var (
-	version   = "0.4.0"
+	version   = "0.5.0"
 	buildTime = "unknown"
 )
 
@@ -126,9 +129,13 @@ func cmdServe(args []string) error {
 	store := config.NewStore(cfg)
 	breaker := health.New()
 	quotaManager, rdb := setupQuota(ctx, cfg, store, providers.HTTPClient())
+	prom := metrics.New()
+	startMetricsServer(ctx, cfg.Telemetry.MetricsAddr, prom, quotaManager, breaker)
 	var responseStore responses.Store = responses.NewMemoryStore()
+	var l1Cache cache.Cache = cache.NewMemory()
 	if rdb != nil {
 		responseStore = responses.NewRedisStore(rdb)
+		l1Cache = cache.NewRedis(rdb)
 	}
 	srv, err := server.New(server.Deps{
 		Config:    store,
@@ -138,6 +145,8 @@ func cmdServe(args []string) error {
 		Decisions: decisions,
 		Responses: responseStore,
 		Quota:     quotaManager,
+		Cache:     l1Cache,
+		Metrics:   prom,
 	})
 	if err != nil {
 		return err
@@ -241,6 +250,49 @@ func setupQuota(ctx context.Context, cfg *config.Config, store *config.Store, ht
 	m := quota.NewManager(store, backend, mode, os.Getenv, httpClient)
 	go m.RunSync(ctx)
 	return m, rdb
+}
+
+// startMetricsServer 在独立端口暴露 /metrics，并定期刷新额度/熔断 gauge。
+func startMetricsServer(ctx context.Context, addr string, m *metrics.Metrics, qm *quota.Manager, breaker *health.Registry) {
+	if addr == "" {
+		return
+	}
+	srv := &http.Server{Addr: addr, Handler: m.Handler(), ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		log.Printf("Prometheus 指标监听 %s", addr)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Printf("指标服务退出: %v", err)
+		}
+	}()
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+	go func() {
+		refresh := func() {
+			for _, st := range qm.Statuses(ctx) {
+				if st.Snapshot != nil {
+					m.SetQuota(st.Plan, st.Snapshot.PctRemaining)
+				}
+			}
+			for model, status := range breaker.Snapshot() {
+				m.SetBreaker(model, !status.Healthy)
+			}
+		}
+		refresh()
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				refresh()
+			}
+		}
+	}()
 }
 
 func watchSIGHUP(ctx context.Context, reload func() error) {

@@ -5,10 +5,17 @@ MiniMax / DeepSeek 模型池中选择模型；管理面只有 CLI + loopback 管
 
 完整设计见 [DESIGN.md](DESIGN.md)。本 README 只描述**当前代码已实现的范围**。
 
-## 当前实现范围（M1 ~ M4）
+## 当前实现范围（M1 ~ M4 + P1 部分）
 
 已实现：
 
+- L1 精确缓存：缓存键含 clientID + agent + 规范化请求；命中直接返回，不消耗推理与额度；
+  `X-GW-Cache: off` 可绕过，响应头 `hit` / `miss`
+- 上下文裁剪：请求超过上下文上限时从最旧 user 轮次裁剪并清理孤立 tool 消息，
+  裁剪动作写入决策日志 `absorbed`
+- 决策日志记录 `prefix_hash` 与 `absorbed`，可对照上游 `cache_read_tokens` 验证稳定前缀
+- Prometheus 指标：请求数/耗时/TTFT、token、成本、缓存命中、额度余量、熔断状态，
+  独立监听 `telemetry.metrics_addr`（默认 `:9090`）
 - 订阅额度三层：官方 `remains` 快照同步、百分比闸门、在途预扣 + 结算/回滚、
   EWMA 在线校准、额度耗尽冷却；Redis Lua 原子预扣，未配置 Redis 时退回进程内存储
 - 限流：按 `(clientID, agent)` 的 RPM / TPM 滑动窗口与并发上限（`isolation.limits`）
@@ -46,7 +53,8 @@ MiniMax / DeepSeek 模型池中选择模型；管理面只有 CLI + loopback 管
 
 **尚未实现**（按 DESIGN 路线图）：
 
-- P1 L1 精确缓存、上下文裁剪、Prometheus 指标、SQLite 用量明细、影子流量
+- P1 SQLite 用量明细、影子流量与质量回归脚本、分时段调度
+- P2 L2 语义缓存、分类器路由、级联升级
 - `config set --base`（保留注释的基线编辑）、`config diff`
 - 额度耗尽后的同模型按量 Key 切换（当前按 DESIGN §5.3/§6.5 由路由改选按量模型）
 
@@ -72,6 +80,7 @@ export REDIS_PASSWORD=...                # 可选
 
 未设置任何虚拟 Key 且 `server.allow_anonymous: false` 时网关拒绝启动。
 管理 API 仅在设置 `GW_ADMIN_TOKEN` 后启动（默认 `127.0.0.1:1007`）。
+Prometheus 指标默认监听 `:9090`，访问 `http://127.0.0.1:9090/metrics`。
 
 ## 客户端接入
 
@@ -165,6 +174,8 @@ internal/cost/         峰谷定价与成本计算
 internal/health/       连续失败熔断与延迟窗口
 internal/quota/        额度快照同步、Redis/内存后端、预扣结算、校准、冷却
 internal/limit/        RPM / TPM / 并发限流
+internal/cache/        L1 精确缓存与稳定前缀哈希
+internal/metrics/      Prometheus 指标
 internal/agent/        Agent Profile 识别
 internal/server/       业务 HTTP 面与请求生命周期
 internal/admin/        loopback 管理 API 与审计
@@ -185,3 +196,5 @@ internal/telemetry/    决策日志
 - thinking 块回写时不带真实签名（非 Anthropic 上游无法生成），仅在流式事件中转发文本。
 - Responses 的 reasoning 事件只转发 summary 文本；custom tool 的流式输入在网关侧缓冲后在完成时一次输出。
 - Responses 会话状态按 client 隔离；内存实现重启即丢，`previous_response_id` 会明确报错而不是静默重开。
+- L1 缓存只缓存非流式成功响应；流式请求不写缓存。缓存命中仍受 RPM/TPM 限流约束。
+- 缓存不区分 `temperature > 0`，同一规范化请求会复用上一次响应；需要多样性时用 `X-GW-Cache: off`。

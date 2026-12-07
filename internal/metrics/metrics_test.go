@@ -1,0 +1,54 @@
+package metrics
+
+import (
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/yourorg/large-model-routing-gateway/internal/protocol/ir"
+)
+
+func TestMetricsExposition(t *testing.T) {
+	m := New()
+	m.ObserveRequest("chat", "codex", "model-a", "strong", "ok", 150*time.Millisecond, 80*time.Millisecond)
+	m.ObserveUsage("model-a", ir.Usage{InputTokens: 10, OutputTokens: 5, CacheReadTokens: 3})
+	m.ObserveCost("model-a", "deepseek", 0.0012)
+	m.CacheHit("messages")
+	m.SetQuota("plan", 42)
+	m.SetBreaker("model-a", true)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/metrics", nil)
+	m.Handler().ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("状态码 = %d", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		"llmgw_requests_total",
+		`protocol="chat"`,
+		"llmgw_request_duration_seconds",
+		"llmgw_ttft_seconds",
+		"llmgw_tokens_total",
+		`type="cache_read"`,
+		"llmgw_cost_yuan_total",
+		"llmgw_cache_hits_total",
+		"llmgw_quota_remaining_percent",
+		"llmgw_circuit_open",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("指标输出缺少 %q", want)
+		}
+	}
+}
+
+func TestNilMetricsSafe(t *testing.T) {
+	var m *Metrics
+	m.ObserveRequest("chat", "a", "m", "strong", "ok", time.Second, 0)
+	m.ObserveUsage("m", ir.Usage{})
+	m.ObserveCost("m", "p", 1)
+	m.CacheHit("chat")
+	m.SetQuota("p", 1)
+	m.SetBreaker("m", true)
+}

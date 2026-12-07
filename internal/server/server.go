@@ -12,10 +12,12 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/yourorg/large-model-routing-gateway/internal/agent"
+	"github.com/yourorg/large-model-routing-gateway/internal/cache"
 	"github.com/yourorg/large-model-routing-gateway/internal/config"
 	"github.com/yourorg/large-model-routing-gateway/internal/health"
 	"github.com/yourorg/large-model-routing-gateway/internal/identity"
 	"github.com/yourorg/large-model-routing-gateway/internal/limit"
+	"github.com/yourorg/large-model-routing-gateway/internal/metrics"
 	"github.com/yourorg/large-model-routing-gateway/internal/protocol/responses"
 	"github.com/yourorg/large-model-routing-gateway/internal/provider"
 	"github.com/yourorg/large-model-routing-gateway/internal/quota"
@@ -32,6 +34,8 @@ type Deps struct {
 	Decisions *telemetry.DecisionLogger
 	Responses responses.Store
 	Quota     *quota.Manager
+	Cache     cache.Cache
+	Metrics   *metrics.Metrics
 }
 
 // Server 持有进程内共享依赖，每个请求独立处理（§4.14）。
@@ -43,6 +47,8 @@ type Server struct {
 	decisions *telemetry.DecisionLogger
 	responses responses.Store
 	quota     *quota.Manager
+	cache     cache.Cache
+	metrics   *metrics.Metrics
 	engine    *router.Engine
 	agents    atomic.Pointer[agent.Registry]
 	limiter   *limit.Limiter
@@ -59,6 +65,8 @@ func New(d Deps) (*Server, error) {
 		decisions: d.Decisions,
 		responses: d.Responses,
 		quota:     d.Quota,
+		cache:     d.Cache,
+		metrics:   d.Metrics,
 		engine:    router.NewEngine(),
 		limiter:   limit.New(),
 	}

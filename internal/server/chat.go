@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/yourorg/large-model-routing-gateway/internal/cache"
 	"github.com/yourorg/large-model-routing-gateway/internal/config"
 	"github.com/yourorg/large-model-routing-gateway/internal/cost"
 	"github.com/yourorg/large-model-routing-gateway/internal/protocol/chat"
@@ -92,6 +93,19 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 	req.Model = res.Target
 	req.Pin = res.Pin
 
+	// 上下文超限时裁剪历史，而不是把长会话误判为不可服务（§4.13）。
+	s.trimForContext(req, cfg)
+
+	// L1 精确缓存：命中直接返回，不参与路由、不消耗推理与额度（§7.2）。
+	cacheKey := ""
+	if !req.Stream && s.cache != nil && cfg.Cache.L1Exact.Enabled && !req.Hints.CacheOff {
+		cacheKey = cache.Key(clientName(r), req.AgentProfile, req)
+		if entry, ok := s.cache.Get(r.Context(), cacheKey); ok {
+			s.serveCached(w, r, req, entry, started)
+			return
+		}
+	}
+
 	decision, err := s.engine.Decide(req, cfg, s.health, s.quota, time.Now())
 	if err != nil {
 		s.logFailure(r, req, decision, started, 0, err)
@@ -105,7 +119,7 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 	if req.Stream {
 		outMessages, responseID = s.stream(w, r, req, decision, cfg, started)
 	} else {
-		outMessages, responseID = s.complete(w, r, req, decision, cfg, started)
+		outMessages, responseID = s.complete(w, r, req, decision, cfg, started, cacheKey)
 	}
 
 	if req.Protocol == "responses" && req.StoreResponse && responseID != "" {
@@ -127,7 +141,7 @@ func (s *Server) saveSession(r *http.Request, req *ir.Request, id string, output
 
 // complete 执行非流式调用，失败时按兜底链重试（§5.6）。
 func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Request,
-	decision *router.Decision, cfg *config.Config, started time.Time) ([]ir.Message, string) {
+	decision *router.Decision, cfg *config.Config, started time.Time, cacheKey string) ([]ir.Message, string) {
 
 	ctx := r.Context()
 	attempts := 0
@@ -203,6 +217,10 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Reques
 		s.logFailure(r, req, decision, started, attempts, err)
 		writeErrorFor(w, req.Protocol, http.StatusInternalServerError, "server_error", "响应编码失败", "encode_error")
 		return nil, ""
+	}
+	if cacheKey != "" {
+		s.cache.Set(r.Context(), cacheKey, cache.Entry{Body: data, Decision: *decision}, cfg.Cache.L1Exact.TTL.Std())
+		w.Header().Set("X-GW-Cache", "miss")
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
@@ -549,8 +567,18 @@ func (s *Server) logOutcome(r *http.Request, req *ir.Request, decision *router.D
 		Status:         status,
 		Error:          errMsg,
 		PinConflict:    decision.PinConflict,
+		PrefixHash:     cache.PrefixHash(req),
+		Absorbed:       req.Absorbed,
 	}
 	if err := s.decisions.Log(rec); err != nil {
 		log.Printf("写决策日志失败: %v", err)
+	}
+	if s.metrics != nil {
+		s.metrics.ObserveRequest(req.Protocol, req.AgentProfile, decision.Model, decision.Tier,
+			status, time.Since(started), ttft)
+		if status == "ok" {
+			s.metrics.ObserveUsage(decision.Model, usage)
+			s.metrics.ObserveCost(decision.Model, decision.Provider, costYuan)
+		}
 	}
 }

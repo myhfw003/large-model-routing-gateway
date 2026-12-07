@@ -32,6 +32,9 @@ type DecisionRecord struct {
 	Status         string          `json:"status"` // ok | error | cancelled
 	Error          string          `json:"error,omitempty"`
 	PinConflict    bool            `json:"pin_conflict,omitempty"`
+	CacheHit       bool            `json:"cache_hit,omitempty"`
+	PrefixHash     string          `json:"prefix_hash,omitempty"`
+	Absorbed       []string        `json:"absorbed,omitempty"`
 }
 
 // DecisionLogger 串行写入 JSON Lines 文件。并发安全。

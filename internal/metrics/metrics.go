@@ -1,0 +1,123 @@
+// Package metrics 暴露 Prometheus 指标（§8）。
+package metrics
+
+import (
+	"net/http"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	"github.com/yourorg/large-model-routing-gateway/internal/protocol/ir"
+)
+
+// Metrics 持有网关的全部指标，使用独立 Registry 便于测试。
+type Metrics struct {
+	reg       *prometheus.Registry
+	requests  *prometheus.CounterVec
+	duration  *prometheus.HistogramVec
+	ttft      *prometheus.HistogramVec
+	tokens    *prometheus.CounterVec
+	cost      *prometheus.CounterVec
+	cacheHits *prometheus.CounterVec
+	quota     *prometheus.GaugeVec
+	breaker   *prometheus.GaugeVec
+}
+
+// New 创建并注册指标。
+func New() *Metrics {
+	m := &Metrics{
+		reg: prometheus.NewRegistry(),
+		requests: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "llmgw_requests_total", Help: "请求数（按协议/Agent/模型/状态）",
+		}, []string{"protocol", "agent", "model", "tier", "status"}),
+		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name: "llmgw_request_duration_seconds", Help: "请求总耗时",
+			Buckets: prometheus.DefBuckets,
+		}, []string{"protocol", "agent"}),
+		ttft: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name: "llmgw_ttft_seconds", Help: "流式首包耗时",
+			Buckets: []float64{0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30},
+		}, []string{"model"}),
+		tokens: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "llmgw_tokens_total", Help: "token 用量",
+		}, []string{"model", "type"}),
+		cost: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "llmgw_cost_yuan_total", Help: "成本（元）",
+		}, []string{"model", "provider"}),
+		cacheHits: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "llmgw_cache_hits_total", Help: "L1 缓存命中数",
+		}, []string{"protocol"}),
+		quota: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "llmgw_quota_remaining_percent", Help: "订阅窗口剩余百分比",
+		}, []string{"plan"}),
+		breaker: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "llmgw_circuit_open", Help: "熔断状态（1=打开）",
+		}, []string{"model"}),
+	}
+	m.reg.MustRegister(m.requests, m.duration, m.ttft, m.tokens, m.cost, m.cacheHits, m.quota, m.breaker)
+	return m
+}
+
+// Handler 返回 /metrics handler。
+func (m *Metrics) Handler() http.Handler {
+	return promhttp.HandlerFor(m.reg, promhttp.HandlerOpts{})
+}
+
+// ObserveRequest 记录一次请求结果。
+func (m *Metrics) ObserveRequest(protocol, agent, model, tier, status string, dur, ttftDur time.Duration) {
+	if m == nil {
+		return
+	}
+	m.requests.WithLabelValues(protocol, agent, model, tier, status).Inc()
+	m.duration.WithLabelValues(protocol, agent).Observe(dur.Seconds())
+	if ttftDur > 0 {
+		m.ttft.WithLabelValues(model).Observe(ttftDur.Seconds())
+	}
+}
+
+// ObserveUsage 记录 token 用量。
+func (m *Metrics) ObserveUsage(model string, u ir.Usage) {
+	if m == nil {
+		return
+	}
+	m.tokens.WithLabelValues(model, "input").Add(float64(u.InputTokens))
+	m.tokens.WithLabelValues(model, "output").Add(float64(u.OutputTokens))
+	m.tokens.WithLabelValues(model, "cache_read").Add(float64(u.CacheReadTokens))
+}
+
+// ObserveCost 记录成本。
+func (m *Metrics) ObserveCost(model, provider string, yuan float64) {
+	if m == nil || yuan <= 0 {
+		return
+	}
+	m.cost.WithLabelValues(model, provider).Add(yuan)
+}
+
+// CacheHit 记录缓存命中。
+func (m *Metrics) CacheHit(protocol string) {
+	if m == nil {
+		return
+	}
+	m.cacheHits.WithLabelValues(protocol).Inc()
+}
+
+// SetQuota 设置额度 gauge。
+func (m *Metrics) SetQuota(plan string, pct float64) {
+	if m == nil {
+		return
+	}
+	m.quota.WithLabelValues(plan).Set(pct)
+}
+
+// SetBreaker 设置熔断 gauge。
+func (m *Metrics) SetBreaker(model string, open bool) {
+	if m == nil {
+		return
+	}
+	v := 0.0
+	if open {
+		v = 1
+	}
+	m.breaker.WithLabelValues(model).Set(v)
+}
