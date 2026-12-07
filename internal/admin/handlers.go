@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,10 +44,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"breakers":     s.deps.Health.Snapshot(),
 		"decision_log": s.deps.DecisionsPath,
 		"admin_addr":   s.deps.AdminAddr,
-		"quota": map[string]any{
-			"available": false,
-			"detail":    "订阅额度闸门（§6）在 M4 接入；当前不做预扣、校准与冷却",
-		},
+		"quota":        s.quotaView(r.Context()),
 	})
 }
 
@@ -368,10 +366,95 @@ func (s *Server) setPin(scope, model string) error {
 }
 
 func (s *Server) handleQuota(w http.ResponseWriter, r *http.Request) {
-	writeAdminJSON(w, http.StatusOK, map[string]any{
-		"available": false,
-		"detail":    "订阅额度闸门（§6）在 M4 接入；当前不做预扣、在线校准与冷却",
+	writeAdminJSON(w, http.StatusOK, s.quotaView(r.Context()))
+}
+
+func (s *Server) handleQuotaSet(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Quota == nil {
+		writeAdminError(w, http.StatusNotImplemented, "额度管理器未启用")
+		return
+	}
+	var body struct {
+		Plan         string   `json:"plan"`
+		PctRemaining *float64 `json:"pct_remaining"`
+	}
+	if err := s.decodeBody(r, &body); err != nil {
+		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if body.PctRemaining == nil {
+		writeAdminError(w, http.StatusBadRequest, "pct_remaining 必填")
+		return
+	}
+	plan, err := s.resolvePlan(body.Plan)
+	if err != nil {
+		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.deps.Quota.ManualSet(r.Context(), plan, *body.PctRemaining, time.Now()); err != nil {
+		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.audit.write(auditEntry{
+		Remote: r.RemoteAddr, Command: "quota set", Path: plan,
+		New: *body.PctRemaining, Result: "成功",
 	})
+	writeAdminJSON(w, http.StatusOK, s.quotaView(r.Context()))
+}
+
+func (s *Server) handleQuotaCooldownClear(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Quota == nil {
+		writeAdminError(w, http.StatusNotImplemented, "额度管理器未启用")
+		return
+	}
+	plan := r.URL.Query().Get("plan")
+	if plan == "" {
+		var body struct {
+			Plan string `json:"plan"`
+		}
+		_ = s.decodeBody(r, &body)
+		plan = body.Plan
+	}
+	resolved, err := s.resolvePlan(plan)
+	if err != nil {
+		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.deps.Quota.ClearCooldown(r.Context(), resolved); err != nil {
+		writeAdminError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit.write(auditEntry{
+		Remote: r.RemoteAddr, Command: "quota cooldown clear", Path: resolved, Result: "成功",
+	})
+	writeAdminJSON(w, http.StatusOK, s.quotaView(r.Context()))
+}
+
+func (s *Server) quotaView(ctx context.Context) map[string]any {
+	if s.deps.Quota == nil {
+		return map[string]any{"available": false, "detail": "额度管理器未启用"}
+	}
+	return map[string]any{
+		"available": true,
+		"mode":      s.deps.Quota.Mode(),
+		"plans":     s.deps.Quota.Statuses(ctx),
+	}
+}
+
+func (s *Server) resolvePlan(name string) (string, error) {
+	plans := s.deps.Config.Get().Plans
+	if name != "" {
+		if _, ok := plans[name]; !ok {
+			return "", fmt.Errorf("套餐 %q 不存在", name)
+		}
+		return name, nil
+	}
+	if len(plans) == 1 {
+		for n := range plans {
+			return n, nil
+		}
+	}
+	return "", fmt.Errorf("存在多个套餐时 plan 必填")
 }
 
 func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {

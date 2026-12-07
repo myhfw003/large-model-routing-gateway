@@ -140,6 +140,8 @@ func cmdStatus(args []string) error {
 		Quota struct {
 			Available bool   `json:"available"`
 			Detail    string `json:"detail"`
+			Mode      string `json:"mode"`
+			Plans     []any  `json:"plans"`
 		} `json:"quota"`
 	}
 	if err := json.Unmarshal(data, &st); err != nil {
@@ -154,7 +156,11 @@ func cmdStatus(args []string) error {
 	if len(st.Pins.Clients) > 0 {
 		fmt.Printf("Key pin: %v\n", st.Pins.Clients)
 	}
-	fmt.Printf("额度: available=%v，%s\n", st.Quota.Available, st.Quota.Detail)
+	if st.Quota.Available {
+		fmt.Printf("额度: mode=%s，%d 个套餐（详情用 llmgw quota status）\n", st.Quota.Mode, len(st.Quota.Plans))
+	} else {
+		fmt.Printf("额度: available=false，%s\n", st.Quota.Detail)
+	}
 	return nil
 }
 
@@ -379,26 +385,108 @@ func cmdQuota(args []string) error {
 		return err
 	}
 	sub := "status"
-	if len(args) > 0 {
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		sub = args[0]
 	}
-	if sub != "status" {
-		return &exitError{Code: 1, Msg: "额度手动校准与冷却清除在 M4 接入（依赖 Redis 与 remains 同步）"}
+	switch sub {
+	case "status":
+		data, err := c.do(http.MethodGet, "/admin/quota", nil)
+		if err != nil {
+			return err
+		}
+		if hasFlag(args, "--json") {
+			return printJSON(data)
+		}
+		printQuota(data)
+		return nil
+	case "set":
+		pct := argOr(args, 1)
+		if pct == "" {
+			return &exitError{Code: 1, Msg: "用法: llmgw quota set <pct> [--plan NAME]"}
+		}
+		var value float64
+		if _, err := fmt.Sscanf(pct, "%f", &value); err != nil {
+			return &exitError{Code: 1, Msg: "pct 必须是数字"}
+		}
+		body := map[string]any{"pct_remaining": value}
+		if plan := flagValue(args, "--plan"); plan != "" {
+			body["plan"] = plan
+		}
+		data, err := c.do(http.MethodPut, "/admin/quota", body)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("已校准剩余百分比为 %.0f%%\n", value)
+		_ = data
+		return nil
+	case "cooldown":
+		if len(args) < 2 || args[1] != "clear" {
+			return &exitError{Code: 1, Msg: "用法: llmgw quota cooldown clear [--plan NAME]"}
+		}
+		path := "/admin/quota/cooldown/clear"
+		if plan := flagValue(args, "--plan"); plan != "" {
+			path += "?plan=" + url.QueryEscape(plan)
+		}
+		if _, err := c.do(http.MethodPost, path, map[string]any{}); err != nil {
+			return err
+		}
+		fmt.Println("额度冷却已清除")
+		return nil
 	}
-	data, err := c.do(http.MethodGet, "/admin/quota", nil)
-	if err != nil {
-		return err
-	}
-	if hasFlag(args, "--json") {
-		return printJSON(data)
-	}
+	return &exitError{Code: 1, Msg: "未知 quota 子命令: " + sub}
+}
+
+func printQuota(data json.RawMessage) {
 	var q struct {
 		Available bool   `json:"available"`
 		Detail    string `json:"detail"`
+		Mode      string `json:"mode"`
+		Plans     []struct {
+			Plan     string `json:"plan"`
+			Mode     string `json:"mode"`
+			Snapshot *struct {
+				PctRemaining float64   `json:"pct_remaining"`
+				WindowStart  time.Time `json:"window_start"`
+				ResetAt      time.Time `json:"reset_at"`
+				SyncedAt     time.Time `json:"synced_at"`
+			} `json:"snapshot"`
+			InflightPct float64            `json:"inflight_pct"`
+			Cooldown    *time.Time         `json:"cooldown_until"`
+			SyncError   string             `json:"sync_error"`
+			Consumption map[string]float64 `json:"consumption"`
+		} `json:"plans"`
 	}
-	_ = json.Unmarshal(data, &q)
-	fmt.Printf("available=%v\n%s\n", q.Available, q.Detail)
-	return nil
+	if err := json.Unmarshal(data, &q); err != nil {
+		fmt.Println(string(data))
+		return
+	}
+	if !q.Available {
+		fmt.Printf("额度管理不可用: %s\n", q.Detail)
+		return
+	}
+	fmt.Printf("额度模式: %s\n", q.Mode)
+	for _, p := range q.Plans {
+		fmt.Printf("套餐 %s:\n", p.Plan)
+		if p.Snapshot != nil {
+			fmt.Printf("  剩余 %.0f%%，窗口 %s ~ %s，同步于 %s\n",
+				p.Snapshot.PctRemaining,
+				p.Snapshot.WindowStart.Local().Format("01-02 15:04"),
+				p.Snapshot.ResetAt.Local().Format("01-02 15:04"),
+				p.Snapshot.SyncedAt.Local().Format("15:04:05"))
+		} else {
+			fmt.Println("  尚无官方余量快照")
+		}
+		fmt.Printf("  在途 %.2f%%\n", p.InflightPct)
+		if p.Cooldown != nil {
+			fmt.Printf("  冷却至 %s\n", p.Cooldown.Local().Format("15:04:05"))
+		}
+		if p.SyncError != "" {
+			fmt.Printf("  同步错误: %s\n", p.SyncError)
+		}
+		for model, v := range p.Consumption {
+			fmt.Printf("  校准 %s: %.0f tokens/window\n", model, v)
+		}
+	}
 }
 
 func cmdAgent(args []string) error {

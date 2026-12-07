@@ -1,0 +1,411 @@
+// Package quota 实现订阅额度的三层管理：
+// 官方余量百分比闸门 + 在途预扣 + 在线校准（§6）。
+package quota
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/yourorg/large-model-routing-gateway/internal/config"
+)
+
+// Snapshot 是官方余量接口的一次快照。
+type Snapshot struct {
+	PctRemaining float64   `json:"pct_remaining"` // 0~100，官方整数百分比
+	WindowStart  time.Time `json:"window_start"`
+	ResetAt      time.Time `json:"reset_at"`
+	SyncedAt     time.Time `json:"synced_at"`
+}
+
+// Backend 是额度状态的存储后端：Redis（生产）或内存（单进程/测试）。
+type Backend interface {
+	GetSnapshot(ctx context.Context, plan string) (Snapshot, bool, error)
+	SetSnapshot(ctx context.Context, plan string, s Snapshot) error
+
+	InflightPct(ctx context.Context, plan string, now time.Time) (float64, error)
+	Reserve(ctx context.Context, plan, token string, pct, estPct, safetyPct float64, ttl time.Duration, now time.Time) (bool, error)
+	Settle(ctx context.Context, plan, token string, pct float64) error
+	Release(ctx context.Context, plan, token string) error
+
+	GetCooldown(ctx context.Context, plan string) (time.Time, bool, error)
+	SetCooldown(ctx context.Context, plan string, until time.Time) error
+	ClearCooldown(ctx context.Context, plan string) error
+
+	GetConsumption(ctx context.Context, plan, model string) (float64, bool, error)
+	SetConsumption(ctx context.Context, plan, model string, tokensPerWindow float64) error
+
+	Close() error
+}
+
+// Manager 实现 router.QuotaGate，并负责同步、结算与在线校准。
+type Manager struct {
+	cfg     *config.Store
+	backend Backend
+	mode    string // redis | memory | unavailable
+	getenv  func(string) string
+	http    HTTPDoer
+
+	mu       sync.Mutex
+	lastSnap map[string]Snapshot
+	pending  map[string]map[string]int64
+	syncErr  map[string]string
+	lastSync map[string]time.Time
+}
+
+// HTTPDoer 便于测试替换 HTTP 客户端。
+type HTTPDoer interface {
+	Do(*http.Request) (*http.Response, error)
+}
+
+// NewManager 创建额度管理器。backend 为 nil 时视为「额度存储不可用」，
+// 所有订阅模型都会被闸门拒绝（§15）。
+func NewManager(cfg *config.Store, backend Backend, mode string, getenv func(string) string, client HTTPDoer) *Manager {
+	if getenv == nil {
+		getenv = func(string) string { return "" }
+	}
+	if mode == "" {
+		if backend == nil {
+			mode = "unavailable"
+		} else {
+			mode = "memory"
+		}
+	}
+	return &Manager{
+		cfg: cfg, backend: backend, mode: mode, getenv: getenv, http: client,
+		lastSnap: make(map[string]Snapshot),
+		pending:  make(map[string]map[string]int64),
+		syncErr:  make(map[string]string),
+		lastSync: make(map[string]time.Time),
+	}
+}
+
+// Mode 返回额度后端模式。
+func (m *Manager) Mode() string { return m.mode }
+
+// Allowed 是路由硬过滤使用的额度闸门（§6.2）。
+func (m *Manager) Allowed(model config.ModelConfig, estTokens int, now time.Time) (bool, string) {
+	if model.Plan == "" {
+		return true, ""
+	}
+	plan, ok := m.planConfig(model.Plan)
+	if !ok {
+		return false, "套餐 " + model.Plan + " 未配置"
+	}
+	if !plan.Sync.Enabled {
+		return false, "额度同步未启用"
+	}
+	if m.backend == nil {
+		return false, "额度存储不可用（Redis）"
+	}
+
+	if until, ok, err := m.backend.GetCooldown(context.Background(), model.Plan); err != nil {
+		return false, "读取额度冷却失败: " + err.Error()
+	} else if ok && now.Before(until) {
+		return false, fmt.Sprintf("额度冷却至 %s", until.Format(time.RFC3339))
+	}
+
+	snap, ok, err := m.backend.GetSnapshot(context.Background(), model.Plan)
+	if err != nil {
+		return false, "读取额度快照失败: " + err.Error()
+	}
+	if !ok {
+		return false, "尚无官方余量快照"
+	}
+
+	safety, hardStop := m.gateParams(plan, snap, now)
+	if hardStop != "" {
+		return false, hardStop
+	}
+	consumption, err := m.consumption(context.Background(), model.Plan, model.ID, plan)
+	if err != nil {
+		return false, err.Error()
+	}
+	estPct := estPctFor(estTokens, consumption)
+	inflight, err := m.backend.InflightPct(context.Background(), model.Plan, now)
+	if err != nil {
+		return false, "读取在途额度失败: " + err.Error()
+	}
+	if snap.PctRemaining-inflight-safety < estPct {
+		return false, fmt.Sprintf("剩余 %.0f%%，在途 %.2f%%，安全余量 %.0f%%，本次需要 %.2f%%",
+			snap.PctRemaining, inflight, safety, estPct)
+	}
+	return true, ""
+}
+
+// Reserve 原子检查并预扣在途额度。失败返回原因，调用方应顺延兜底链（§3.2 第 5 步）。
+func (m *Manager) Reserve(ctx context.Context, model config.ModelConfig, estTokens int, now time.Time) (token, reason string, ok bool) {
+	if model.Plan == "" {
+		return "", "", true
+	}
+	plan, found := m.planConfig(model.Plan)
+	if !found {
+		return "", "套餐 " + model.Plan + " 未配置", false
+	}
+	if m.backend == nil {
+		return "", "额度存储不可用（Redis）", false
+	}
+	snap, found, err := m.backend.GetSnapshot(ctx, model.Plan)
+	if err != nil {
+		return "", "读取额度快照失败: " + err.Error(), false
+	}
+	if !found {
+		return "", "尚无官方余量快照", false
+	}
+	safety, hardStop := m.gateParams(plan, snap, now)
+	if hardStop != "" {
+		return "", hardStop, false
+	}
+	consumption, err := m.consumption(ctx, model.Plan, model.ID, plan)
+	if err != nil {
+		return "", err.Error(), false
+	}
+	estPct := estPctFor(estTokens, consumption)
+
+	token = newToken()
+	reserved, err := m.backend.Reserve(ctx, model.Plan, token, snap.PctRemaining, estPct, safety, reservationTTL, now)
+	if err != nil {
+		return "", "额度预扣失败: " + err.Error(), false
+	}
+	if !reserved {
+		return "", "在途额度不足，闸门未通过", false
+	}
+	return token, "", true
+}
+
+// Settle 用真实用量修正在途值，并累积校准样本。
+func (m *Manager) Settle(ctx context.Context, plan, modelID, token string, totalTokens int) {
+	if m.backend == nil || token == "" || totalTokens <= 0 {
+		return
+	}
+	pcfg, ok := m.planConfig(plan)
+	if !ok {
+		return
+	}
+	consumption, err := m.consumption(ctx, plan, modelID, pcfg)
+	if err != nil {
+		return
+	}
+	pct := float64(totalTokens) / consumption * 100
+	if err := m.backend.Settle(ctx, plan, token, pct); err != nil {
+		return
+	}
+	m.mu.Lock()
+	if m.pending[plan] == nil {
+		m.pending[plan] = make(map[string]int64)
+	}
+	m.pending[plan][modelID] += int64(totalTokens)
+	m.mu.Unlock()
+}
+
+// Release 全额回滚在途预扣。
+func (m *Manager) Release(ctx context.Context, plan, token string) {
+	if m.backend == nil || token == "" {
+		return
+	}
+	_ = m.backend.Release(ctx, plan, token)
+}
+
+// MarkExhausted 在上游返回额度耗尽类 429 时把窗口标记为冷却（§6.5）。
+func (m *Manager) MarkExhausted(ctx context.Context, plan string, now time.Time) {
+	if m.backend == nil {
+		return
+	}
+	until := now.Add(5 * time.Minute)
+	if snap, ok, err := m.backend.GetSnapshot(ctx, plan); err == nil && ok && snap.ResetAt.After(now) {
+		until = snap.ResetAt
+	}
+	_ = m.backend.SetCooldown(ctx, plan, until)
+}
+
+// ManualSet 手动校准剩余百分比（控制台读数），保留窗口边界。
+func (m *Manager) ManualSet(ctx context.Context, plan string, pct float64, now time.Time) error {
+	if m.backend == nil {
+		return fmt.Errorf("额度存储不可用")
+	}
+	if pct < 0 || pct > 100 {
+		return fmt.Errorf("pct 必须在 0 到 100 之间")
+	}
+	snap, ok, err := m.backend.GetSnapshot(ctx, plan)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		snap = Snapshot{WindowStart: now, ResetAt: now.Add(5 * time.Hour)}
+	}
+	snap.PctRemaining = pct
+	snap.SyncedAt = now
+	if err := m.backend.SetSnapshot(ctx, plan, snap); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.lastSnap[plan] = snap
+	m.mu.Unlock()
+	return nil
+}
+
+// ClearCooldown 清除额度冷却。
+func (m *Manager) ClearCooldown(ctx context.Context, plan string) error {
+	if m.backend == nil {
+		return fmt.Errorf("额度存储不可用")
+	}
+	return m.backend.ClearCooldown(ctx, plan)
+}
+
+// Status 返回全部套餐的额度状态，供 /admin/status 与 CLI 使用。
+type Status struct {
+	Plan        string             `json:"plan"`
+	Mode        string             `json:"mode"`
+	Snapshot    *Snapshot          `json:"snapshot,omitempty"`
+	InflightPct float64            `json:"inflight_pct"`
+	Cooldown    *time.Time         `json:"cooldown_until,omitempty"`
+	SyncError   string             `json:"sync_error,omitempty"`
+	LastSync    *time.Time         `json:"last_sync,omitempty"`
+	Consumption map[string]float64 `json:"consumption,omitempty"`
+}
+
+// Statuses 汇总各套餐状态。
+func (m *Manager) Statuses(ctx context.Context) []Status {
+	cfg := m.cfg.Get()
+	out := make([]Status, 0, len(cfg.Plans))
+	for name, plan := range cfg.Plans {
+		st := Status{Plan: name, Mode: m.mode, Consumption: map[string]float64{}}
+		if m.backend != nil {
+			if snap, ok, err := m.backend.GetSnapshot(ctx, name); err == nil && ok {
+				st.Snapshot = &snap
+			}
+			if inflight, err := m.backend.InflightPct(ctx, name, time.Now()); err == nil {
+				st.InflightPct = inflight
+			}
+			if until, ok, err := m.backend.GetCooldown(ctx, name); err == nil && ok {
+				st.Cooldown = &until
+			}
+			for model, fallback := range plan.Consumption {
+				v := fallback
+				if got, ok, err := m.backend.GetConsumption(ctx, name, model); err == nil && ok && got > 0 {
+					v = got
+				}
+				st.Consumption[model] = v
+			}
+		} else {
+			for model, v := range plan.Consumption {
+				st.Consumption[model] = v
+			}
+		}
+		m.mu.Lock()
+		if t, ok := m.lastSync[name]; ok {
+			tt := t
+			st.LastSync = &tt
+		}
+		st.SyncError = m.syncErr[name]
+		m.mu.Unlock()
+		out = append(out, st)
+	}
+	return out
+}
+
+// ApplySnapshot 写入官方快照，并用两次快照之间的真实用量做 EWMA 校准（§6.2）。
+func (m *Manager) ApplySnapshot(ctx context.Context, plan string, snap Snapshot) {
+	if m.backend == nil {
+		return
+	}
+	_ = m.backend.SetSnapshot(ctx, plan, snap)
+
+	m.mu.Lock()
+	prev, had := m.lastSnap[plan]
+	pending := m.pending[plan]
+	if !had || !prev.WindowStart.Equal(snap.WindowStart) {
+		m.pending[plan] = make(map[string]int64)
+	} else {
+		delta := prev.PctRemaining - snap.PctRemaining
+		if delta >= 1 && len(pending) > 0 {
+			for model, tokens := range pending {
+				observed := float64(tokens) / delta * 100
+				current := m.configuredConsumption(plan, model)
+				if current > 0 {
+					observed = 0.3*observed + 0.7*current
+				}
+				_ = m.backend.SetConsumption(ctx, plan, model, observed)
+			}
+			m.pending[plan] = make(map[string]int64)
+		}
+	}
+	m.lastSnap[plan] = snap
+	m.lastSync[plan] = snap.SyncedAt
+	m.syncErr[plan] = ""
+	m.mu.Unlock()
+}
+
+func (m *Manager) noteSyncError(plan string, err error) {
+	m.mu.Lock()
+	m.syncErr[plan] = err.Error()
+	m.mu.Unlock()
+}
+
+func (m *Manager) planConfig(name string) (config.PlanConfig, bool) {
+	p, ok := m.cfg.Get().Plans[name]
+	return p, ok
+}
+
+func (m *Manager) consumption(ctx context.Context, plan, model string, pcfg config.PlanConfig) (float64, error) {
+	if m.backend != nil {
+		if v, ok, err := m.backend.GetConsumption(ctx, plan, model); err != nil {
+			return 0, fmt.Errorf("读取额度校准值失败: %w", err)
+		} else if ok && v > 0 {
+			return v, nil
+		}
+	}
+	if v := pcfg.Consumption[model]; v > 0 {
+		return v, nil
+	}
+	return 0, fmt.Errorf("模型 %s 缺少 tokens_per_window 校准值", model)
+}
+
+func (m *Manager) configuredConsumption(plan, model string) float64 {
+	p, ok := m.planConfig(plan)
+	if !ok {
+		return 0
+	}
+	if v := p.Consumption[model]; v > 0 {
+		return v
+	}
+	return 0
+}
+
+// gateParams 返回安全余量与硬停止原因。
+func (m *Manager) gateParams(plan config.PlanConfig, snap Snapshot, now time.Time) (safety float64, hardStop string) {
+	stale := now.Sub(snap.SyncedAt)
+	safety = plan.Window.SafetyPct
+	if stale > plan.Sync.StaleAfter.Std() {
+		safety = plan.Window.StaleSafetyPct
+	}
+	if plan.Window.HardStopAfter.Std() > 0 && stale > plan.Window.HardStopAfter.Std() {
+		return safety, fmt.Sprintf("额度快照超过 %s 未同步", plan.Window.HardStopAfter.Std())
+	}
+	return safety, ""
+}
+
+func estPctFor(estTokens int, tokensPerWindow float64) float64 {
+	if estTokens <= 0 || tokensPerWindow <= 0 {
+		return 0.01
+	}
+	pct := float64(estTokens) / tokensPerWindow * 100
+	if pct < 0.01 {
+		pct = 0.01
+	}
+	return pct
+}
+
+const reservationTTL = 10 * time.Minute
+
+func newToken() string {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("res_%d", time.Now().UnixNano())
+	}
+	return "res_" + hex.EncodeToString(b[:])
+}

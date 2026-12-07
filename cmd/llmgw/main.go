@@ -8,10 +8,13 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"runtime"
 	"syscall"
+
+	"github.com/redis/go-redis/v9"
 
 	"github.com/yourorg/large-model-routing-gateway/internal/admin"
 	"github.com/yourorg/large-model-routing-gateway/internal/config"
@@ -20,12 +23,13 @@ import (
 	"github.com/yourorg/large-model-routing-gateway/internal/identity"
 	"github.com/yourorg/large-model-routing-gateway/internal/protocol/responses"
 	"github.com/yourorg/large-model-routing-gateway/internal/provider"
+	"github.com/yourorg/large-model-routing-gateway/internal/quota"
 	"github.com/yourorg/large-model-routing-gateway/internal/server"
 	"github.com/yourorg/large-model-routing-gateway/internal/telemetry"
 )
 
 var (
-	version   = "0.1.0-m1"
+	version   = "0.4.0"
 	buildTime = "unknown"
 )
 
@@ -97,6 +101,9 @@ func cmdServe(args []string) error {
 		return err
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	base, err := loadConfig(*cfgPath)
 	if err != nil {
 		return err
@@ -118,13 +125,19 @@ func cmdServe(args []string) error {
 
 	store := config.NewStore(cfg)
 	breaker := health.New()
+	quotaManager, rdb := setupQuota(ctx, cfg, store, providers.HTTPClient())
+	var responseStore responses.Store = responses.NewMemoryStore()
+	if rdb != nil {
+		responseStore = responses.NewRedisStore(rdb)
+	}
 	srv, err := server.New(server.Deps{
 		Config:    store,
 		Keys:      keys,
 		Providers: providers,
 		Health:    breaker,
 		Decisions: decisions,
-		Responses: responses.NewMemoryStore(),
+		Responses: responseStore,
+		Quota:     quotaManager,
 	})
 	if err != nil {
 		return err
@@ -155,9 +168,6 @@ func cmdServe(args []string) error {
 	}
 	logStartup(cfg, keys, *cfgPath)
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
 	go watchSIGHUP(ctx, reload)
 
 	var adminSrv *admin.Server
@@ -172,6 +182,7 @@ func cmdServe(args []string) error {
 			OverridesPath:    cfg.Admin.OverridesFile,
 			Version:          version,
 			Health:           breaker,
+			Quota:            quotaManager,
 			DecisionsPath:    cfg.Telemetry.DecisionLog,
 			AdminAddr:        cfg.Admin.Addr,
 			Token:            token,
@@ -195,6 +206,41 @@ func cmdServe(args []string) error {
 	}
 
 	return srv.ListenAndServe(ctx)
+}
+
+// setupQuota 选择额度后端：REDIS_ADDR 已设置则用 Redis，否则进程内存储。
+// Redis 配置了但连不上时使用 unavailable 模式，闸门会拒绝订阅模型（§15）。
+func setupQuota(ctx context.Context, cfg *config.Config, store *config.Store, httpClient *http.Client) (*quota.Manager, *redis.Client) {
+	var backend quota.Backend
+	var rdb *redis.Client
+	mode := "memory"
+
+	addr := os.Getenv(cfg.Redis.AddrEnv)
+	if addr == "" {
+		backend = quota.NewMemoryBackend()
+		log.Printf("告警: %s 未设置，额度管理使用进程内存储（仅单进程；重启丢失在途预扣）", cfg.Redis.AddrEnv)
+	} else {
+		client := redis.NewClient(&redis.Options{
+			Addr:     addr,
+			Password: os.Getenv(cfg.Redis.PasswordEnv),
+			DB:       cfg.Redis.DB,
+			PoolSize: cfg.Redis.PoolSize,
+		})
+		if err := client.Ping(ctx).Err(); err != nil {
+			log.Printf("告警: Redis 不可用（%v），订阅模型将被额度闸门拒绝", err)
+			_ = client.Close()
+			mode = "unavailable"
+		} else {
+			rdb = client
+			backend = quota.NewRedisBackend(client)
+			mode = "redis"
+			log.Printf("额度存储: Redis %s（db=%d）", addr, cfg.Redis.DB)
+		}
+	}
+
+	m := quota.NewManager(store, backend, mode, os.Getenv, httpClient)
+	go m.RunSync(ctx)
+	return m, rdb
 }
 
 func watchSIGHUP(ctx context.Context, reload func() error) {

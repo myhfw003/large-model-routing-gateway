@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/yourorg/large-model-routing-gateway/internal/identity"
 )
@@ -62,6 +63,40 @@ func writeAuthError(w http.ResponseWriter, protocol, msg string) {
 	w.Header().Set("WWW-Authenticate", `Bearer realm="llmgw"`)
 	writeErrorFor(w, protocol, http.StatusUnauthorized, "authentication_error", msg, "invalid_api_key")
 }
+
+// rateLimit 按 (clientID, agent) 做 RPM 与并发限制（§4.14）。
+func (s *Server) rateLimit(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cfg := s.cfg.Get()
+		agents := s.agentRegistry()
+		agentName := agents.Identify(
+			r.URL.Path,
+			r.Header.Get(agents.IdentifyHeader()),
+			r.UserAgent(),
+			r.Header.Get("anthropic-beta"),
+		)
+		key := limitKey(clientName(r), agentName)
+		per := cfg.Isolation.Limits.PerAgent
+
+		release, ok := s.limiter.Acquire(key, per.Concurrent, cfg.Isolation.Limits.Global.Concurrent)
+		if !ok {
+			writeErrorFor(w, protocolForPath(r.URL.Path), http.StatusTooManyRequests,
+				"rate_limit_exceeded", "并发请求数超过限制", "rate_limit_exceeded")
+			return
+		}
+		defer release()
+
+		if !s.limiter.AllowRequests(key, per.RPM, time.Now()) {
+			w.Header().Set("Retry-After", "60")
+			writeErrorFor(w, protocolForPath(r.URL.Path), http.StatusTooManyRequests,
+				"rate_limit_exceeded", "请求速率超过每分钟限额", "rate_limit_exceeded")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func limitKey(client, agent string) string { return client + "\x00" + agent }
 
 // protocolForPath 在认证失败等早期阶段按路径推断入站协议。
 func protocolForPath(path string) string {

@@ -11,6 +11,7 @@ import (
 
 	"github.com/yourorg/large-model-routing-gateway/internal/config"
 	"github.com/yourorg/large-model-routing-gateway/internal/health"
+	"github.com/yourorg/large-model-routing-gateway/internal/quota"
 )
 
 const baseYAML = `
@@ -27,8 +28,18 @@ pricing:
   models:
     model-a: { peak: { in: 2, out: 8, cache_hit: 0.04 }, off: { in: 1, out: 4, cache_hit: 0.02 } }
     model-b: { peak: { in: 2, out: 8, cache_hit: 0.04 }, off: { in: 1, out: 4, cache_hit: 0.02 } }
+plans:
+  plan:
+    sync:
+      enabled: true
+      url: "https://example.invalid/remains"
+      key_env: MM_KEY
+      interval: 30s
+      stale_after: 2m
+    window: { name: general_5h, api_model_name: general, safety_pct: 3, stale_safety_pct: 10, hard_stop_after: 10m }
+    consumption: { model-a: 1000000 }
 models:
-  - { id: model-a, provider: deepseek, tier: strong, quality: 0.9, capabilities: [tools, json], context_limit: 100000, max_output: 8000 }
+  - { id: model-a, provider: deepseek, tier: strong, quality: 0.9, capabilities: [tools, json], context_limit: 100000, max_output: 8000, plan: plan }
   - { id: model-b, provider: deepseek, tier: strong, quality: 0.9, capabilities: [tools, json], context_limit: 100000, max_output: 8000 }
 model_aliases:
   claude-sonnet-4-6: auto:strong
@@ -91,6 +102,7 @@ func newHarness(t *testing.T) *harness {
 		OverridesPath: overrides,
 		Version:       "test",
 		Health:        health.New(),
+		Quota:         quota.NewManager(store, quota.NewMemoryBackend(), "memory", func(string) string { return "k" }, nil),
 		Token:         "admin-token",
 		AdminAddr:     "127.0.0.1:1007",
 		AuditPath:     auditPath,
@@ -326,18 +338,48 @@ func TestAdminDecisionsTail(t *testing.T) {
 	}
 }
 
-func TestAdminQuotaReportsUnavailable(t *testing.T) {
+func TestAdminQuotaStatusAndManualSet(t *testing.T) {
 	h := newHarness(t)
+
 	rec := h.request(t, http.MethodGet, "/admin/quota", "admin-token", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("状态码 = %d", rec.Code)
 	}
 	var q struct {
-		Available bool `json:"available"`
+		Available bool   `json:"available"`
+		Mode      string `json:"mode"`
+		Plans     []struct {
+			Plan string `json:"plan"`
+		} `json:"plans"`
 	}
-	_ = json.Unmarshal(rec.Body.Bytes(), &q)
-	if q.Available {
-		t.Error("M1 阶段额度闸门应为 available=false")
+	if err := json.Unmarshal(rec.Body.Bytes(), &q); err != nil {
+		t.Fatal(err)
+	}
+	if !q.Available || q.Mode != "memory" || len(q.Plans) != 1 || q.Plans[0].Plan != "plan" {
+		t.Fatalf("额度状态错误: %+v", q)
+	}
+
+	rec = h.request(t, http.MethodPut, "/admin/quota", "admin-token",
+		map[string]any{"pct_remaining": 42})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("手动校准状态码 = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	rec = h.request(t, http.MethodGet, "/admin/quota", "admin-token", nil)
+	var after struct {
+		Plans []struct {
+			Snapshot *struct {
+				PctRemaining float64 `json:"pct_remaining"`
+			} `json:"snapshot"`
+		} `json:"plans"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &after)
+	if len(after.Plans) != 1 || after.Plans[0].Snapshot == nil || after.Plans[0].Snapshot.PctRemaining != 42 {
+		t.Errorf("手动校准未生效: %+v", after)
+	}
+
+	rec = h.request(t, http.MethodPost, "/admin/quota/cooldown/clear", "admin-token", map[string]any{})
+	if rec.Code != http.StatusOK {
+		t.Errorf("冷却清除状态码 = %d", rec.Code)
 	}
 }
 

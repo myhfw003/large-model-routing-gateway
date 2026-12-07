@@ -15,8 +15,10 @@ import (
 	"github.com/yourorg/large-model-routing-gateway/internal/config"
 	"github.com/yourorg/large-model-routing-gateway/internal/health"
 	"github.com/yourorg/large-model-routing-gateway/internal/identity"
+	"github.com/yourorg/large-model-routing-gateway/internal/limit"
 	"github.com/yourorg/large-model-routing-gateway/internal/protocol/responses"
 	"github.com/yourorg/large-model-routing-gateway/internal/provider"
+	"github.com/yourorg/large-model-routing-gateway/internal/quota"
 	"github.com/yourorg/large-model-routing-gateway/internal/router"
 	"github.com/yourorg/large-model-routing-gateway/internal/telemetry"
 )
@@ -29,6 +31,7 @@ type Deps struct {
 	Health    *health.Registry
 	Decisions *telemetry.DecisionLogger
 	Responses responses.Store
+	Quota     *quota.Manager
 }
 
 // Server 持有进程内共享依赖，每个请求独立处理（§4.14）。
@@ -39,8 +42,10 @@ type Server struct {
 	health    *health.Registry
 	decisions *telemetry.DecisionLogger
 	responses responses.Store
+	quota     *quota.Manager
 	engine    *router.Engine
 	agents    atomic.Pointer[agent.Registry]
+	limiter   *limit.Limiter
 
 	handler http.Handler
 }
@@ -53,7 +58,9 @@ func New(d Deps) (*Server, error) {
 		health:    d.Health,
 		decisions: d.Decisions,
 		responses: d.Responses,
+		quota:     d.Quota,
 		engine:    router.NewEngine(),
+		limiter:   limit.New(),
 	}
 	s.keys.Store(d.Keys)
 	s.agents.Store(agent.New(d.Config.Get()))
@@ -98,6 +105,7 @@ func (s *Server) routes() http.Handler {
 
 	r.Group(func(r chi.Router) {
 		r.Use(s.authenticate)
+		r.Use(s.rateLimit)
 		// /chat/completions 是裸 origin 客户端的并列别名，不做路径重写（§4.2）。
 		r.Post("/v1/chat/completions", s.handleChat)
 		r.Post("/chat/completions", s.handleChat)

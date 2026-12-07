@@ -5,10 +5,14 @@ MiniMax / DeepSeek 模型池中选择模型；管理面只有 CLI + loopback 管
 
 完整设计见 [DESIGN.md](DESIGN.md)。本 README 只描述**当前代码已实现的范围**。
 
-## 当前实现范围（M1 + M2 + M3）
+## 当前实现范围（M1 ~ M4）
 
 已实现：
 
+- 订阅额度三层：官方 `remains` 快照同步、百分比闸门、在途预扣 + 结算/回滚、
+  EWMA 在线校准、额度耗尽冷却；Redis Lua 原子预扣，未配置 Redis 时退回进程内存储
+- 限流：按 `(clientID, agent)` 的 RPM / TPM 滑动窗口与并发上限（`isolation.limits`）
+- Responses 会话按 client 隔离保存：Redis 实现，未配置 Redis 时进程内存储
 - `POST /v1/chat/completions` 与并列别名 `POST /chat/completions`（裸 origin 客户端兜底）
 - `POST /v1/messages` 与 `POST /v1/messages/count_tokens`（Claude Code / MiniMax Code）
 - `POST /v1/responses`（Codex CLI）：`instructions` / `input` items / function 与 custom tool /
@@ -42,11 +46,9 @@ MiniMax / DeepSeek 模型池中选择模型；管理面只有 CLI + loopback 管
 
 **尚未实现**（按 DESIGN 路线图）：
 
-- M4 额度闸门（Redis Lua 预扣 / `remains` 同步 / 在线校准 / 冷却）、三维限流、
-  按 Agent 的并发隔离压测
-- Responses 会话状态目前是进程内内存存储（重启丢失）；Redis 实现随 M4 接入
-- P1 L1 缓存、上下文裁剪、Prometheus 指标、SQLite 用量明细
+- P1 L1 精确缓存、上下文裁剪、Prometheus 指标、SQLite 用量明细、影子流量
 - `config set --base`（保留注释的基线编辑）、`config diff`
+- 额度耗尽后的同模型按量 Key 切换（当前按 DESIGN §5.3/§6.5 由路由改选按量模型）
 
 ## 构建与运行
 
@@ -60,7 +62,9 @@ export GW_KEY_CLAUDE=sk-cc               # 可选：给每个 Agent 一个虚拟
 export GATEWAY_API_KEY=sk-generic        # 至少一个虚拟 Key
 export DEEPSEEK_API_KEY=sk-...           # 上游按量 Key
 export MINIMAX_SUB_KEY=sk-...            # MiniMax 订阅 Key
-export MINIMAX_PAYG_KEY=sk-...           # MiniMax 按量 Key（额度耗尽后使用）
+export MINIMAX_PAYG_KEY=sk-...           # MiniMax 按量 Key（保留）
+export REDIS_ADDR=127.0.0.1:6379         # 可选；额度与会话状态用 Redis 持久化
+export REDIS_PASSWORD=...                # 可选
 
 ./llmgw doctor -c configs/config.yaml
 ./llmgw serve -c configs/config.yaml
@@ -138,6 +142,9 @@ llmgw config set routing.alpha 0.75                      # 写 overrides 并热�
 llmgw config get routing.mode
 llmgw agent snippet claude-code
 llmgw decision tail -n 20 --agent codex
+llmgw quota status
+llmgw quota set 72                       # 按控制台读数手动校准剩余百分比
+llmgw quota cooldown clear               # 清除额度耗尽冷却
 ```
 
 退出码：0 成功、1 参数/校验错误、2 管理 API 不可达、3 未授权。
@@ -156,6 +163,8 @@ internal/provider/     上游 Chat Completions 客户端与错误分类
 internal/router/       别名与 pin 解析、复杂度、硬过滤、效用打分
 internal/cost/         峰谷定价与成本计算
 internal/health/       连续失败熔断与延迟窗口
+internal/quota/        额度快照同步、Redis/内存后端、预扣结算、校准、冷却
+internal/limit/        RPM / TPM / 并发限流
 internal/agent/        Agent Profile 识别
 internal/server/       业务 HTTP 面与请求生命周期
 internal/admin/        loopback 管理 API 与审计
@@ -166,8 +175,11 @@ internal/telemetry/    决策日志
 
 - token 估算为启发式（CJK 按字、ASCII 按 4 字符），仅用于复杂度与预估值；
   实际计费以响应 usage 为准。
-- 订阅额度闸门未启用：当前订阅模型按「额度内」处理，`MarginalCost=0`。
-- 上游额度耗尽类 429 的识别按关键词保守判断，M4 用真实响应校准。
+- 未设置 `REDIS_ADDR` 时额度与会话状态走进程内存储，仅适合单进程；重启会丢失在途预扣。
+  配置了 Redis 但连接失败时进入 `unavailable` 模式，额度闸门拒绝订阅模型（不盲目放行）。
+- 上游额度耗尽类 429 的识别按关键词保守判断，需用真实响应继续校准。
+- 额度内订阅模型 `EffectiveCost=0`；实际扣减以官方百分比快照为准，本地只做在途估算与校准。
+- `quota.mode` 会出现在 `llmgw status` 与 `/admin/status`：`redis` / `memory` / `unavailable`。
 - 冻结前缀依赖上游自动前缀缓存，决策日志已记录 `cache_read_tokens`，尚未做稳定性断言。
 - Anthropic `tool_choice` 与 server-side tool 在网关侧吸收并记入 `Absorbed`，不转发上游。
 - thinking 块回写时不带真实签名（非 Anthropic 上游无法生成），仅在流式事件中转发文本。

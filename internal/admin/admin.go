@@ -19,6 +19,7 @@ import (
 	"github.com/yourorg/large-model-routing-gateway/internal/config"
 	"github.com/yourorg/large-model-routing-gateway/internal/health"
 	"github.com/yourorg/large-model-routing-gateway/internal/identity"
+	"github.com/yourorg/large-model-routing-gateway/internal/quota"
 )
 
 // Deps 是管理 API 的依赖。
@@ -29,6 +30,7 @@ type Deps struct {
 	Version          string
 	Health           *health.Registry
 	Keys             *identity.KeyRing
+	Quota            *quota.Manager
 	DecisionsPath    string
 	AdminAddr        string
 	Token            string
@@ -71,6 +73,8 @@ func New(d Deps) (*Server, error) {
 	r.Put("/admin/pin", s.handlePinSet)
 	r.Delete("/admin/pin", s.handlePinDelete)
 	r.Get("/admin/quota", s.handleQuota)
+	r.Put("/admin/quota", s.handleQuotaSet)
+	r.Post("/admin/quota/cooldown/clear", s.handleQuotaCooldownClear)
 	r.Get("/admin/agents", s.handleAgents)
 	r.Get("/admin/decisions", s.handleDecisions)
 	r.Get("/admin/keys", s.handleKeys)

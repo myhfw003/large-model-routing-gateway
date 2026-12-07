@@ -67,6 +67,16 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 	}
 	clientPin := pinForClient(cfg, clientName(r))
 
+	// TPM 按「请求模型」维度预扣估算 token；实际模型维度在结算日志中体现（§3.2）。
+	tpm := cfg.Isolation.Limits.PerAgent.TPM
+	if !s.limiter.AllowTokens(limitKey(clientName(r), req.AgentProfile), tpm, token.EstimateRequest(req), time.Now()) {
+		err := fmt.Errorf("请求 token 超过每分钟限额")
+		s.logFailure(r, req, nil, started, 0, err)
+		writeErrorFor(w, req.Protocol, http.StatusTooManyRequests, "rate_limit_exceeded",
+			err.Error(), "rate_limit_exceeded")
+		return
+	}
+
 	res, err := router.Resolve(cfg, router.ResolveInput{
 		HeaderModel: r.Header.Get("X-GW-Model"),
 		BodyModel:   req.Model,
@@ -82,7 +92,7 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 	req.Model = res.Target
 	req.Pin = res.Pin
 
-	decision, err := s.engine.Decide(req, cfg, s.health, nil, time.Now())
+	decision, err := s.engine.Decide(req, cfg, s.health, s.quota, time.Now())
 	if err != nil {
 		s.logFailure(r, req, decision, started, 0, err)
 		writeRouterError(w, err, req.Protocol)
@@ -127,18 +137,27 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Reques
 
 	for _, m := range attemptModels(cfg, decision) {
 		attempts++
+		res, err := s.reserve(ctx, m, decision.EstimatedTokens, time.Now())
+		if err != nil {
+			lastErr = err
+			continue
+		}
 		up, err := s.providers.UpstreamFor(m, m.Plan != "")
 		if err != nil {
+			s.releaseReservation(ctx, res)
 			lastErr = err
 			continue
 		}
 		resp, err = s.providers.Chat(ctx, up, req)
 		if err == nil {
+			s.settleReservation(ctx, res, resp.Usage)
 			used = m
 			s.health.RecordSuccess(m.ID, time.Since(started))
 			break
 		}
 		lastErr = err
+		s.releaseReservation(ctx, res)
+		s.markQuotaExhausted(ctx, m, err)
 		if ctx.Err() == nil {
 			s.health.RecordFailure(m.ID, time.Now())
 		}
@@ -149,7 +168,12 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Reques
 
 	if resp == nil {
 		s.logFailure(r, req, decision, started, attempts, lastErr)
-		writeUpstreamError(w, lastErr, req.Protocol)
+		if isQuotaDenied(lastErr) {
+			writeErrorFor(w, req.Protocol, http.StatusTooManyRequests, "insufficient_quota",
+				quotaDeniedMessage(lastErr), router.CodeQuotaExhausted)
+		} else {
+			writeUpstreamError(w, lastErr, req.Protocol)
+		}
 		return nil, ""
 	}
 
@@ -199,11 +223,19 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 	var ch <-chan ir.Event
 	var used config.ModelConfig
 	var lastErr error
+	var res *reservation
 
 	for _, m := range attemptModels(cfg, decision) {
 		attempts++
+		res, lastErr = s.reserve(streamCtx, m, decision.EstimatedTokens, time.Now())
+		if lastErr != nil {
+			res = nil
+			continue
+		}
 		up, err := s.providers.UpstreamFor(m, m.Plan != "")
 		if err != nil {
+			s.releaseReservation(streamCtx, res)
+			res = nil
 			lastErr = err
 			continue
 		}
@@ -212,7 +244,10 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 			used = m
 			break
 		}
+		s.releaseReservation(streamCtx, res)
+		res = nil
 		lastErr = err
+		s.markQuotaExhausted(streamCtx, m, err)
 		if r.Context().Err() == nil {
 			s.health.RecordFailure(m.ID, time.Now())
 		}
@@ -223,7 +258,12 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 
 	if ch == nil {
 		s.logFailure(r, req, decision, started, attempts, lastErr)
-		writeUpstreamError(w, lastErr, req.Protocol)
+		if isQuotaDenied(lastErr) {
+			writeErrorFor(w, req.Protocol, http.StatusTooManyRequests, "insufficient_quota",
+				quotaDeniedMessage(lastErr), router.CodeQuotaExhausted)
+		} else {
+			writeUpstreamError(w, lastErr, req.Protocol)
+		}
 		return nil, ""
 	}
 
@@ -272,6 +312,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 	for {
 		select {
 		case <-r.Context().Done():
+			s.settleIfUsed(streamCtx, res, usage)
 			s.logCancelled(r, req, decision, started, attempts, usage, ttft)
 			return nil, ""
 		case ev, open := <-ch:
@@ -281,6 +322,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 					select {
 					case <-timedOut:
 						s.health.RecordFailure(used.ID, time.Now())
+						s.releaseReservation(streamCtx, res)
 						timeoutErr := fmt.Errorf("上游首包超时（%s）", cfg.Server.FirstByteTimeout.Std())
 						s.logFailure(r, req, decision, started, attempts, timeoutErr)
 						writeStreamError(w, flusher, req.Protocol, "upstream_timeout", "上游首包超时")
@@ -289,9 +331,11 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 					}
 				}
 				if err := enc.Close(); err != nil {
+					s.settleIfUsed(streamCtx, res, usage)
 					s.logCancelled(r, req, decision, started, attempts, usage, ttft)
 					return nil, ""
 				}
+				s.settleReservation(streamCtx, res, usage)
 				s.health.RecordSuccess(used.ID, time.Since(started))
 				s.logSuccess(r, req, decision, started, usage, attempts, ttft)
 				if info, ok := enc.(interface {
@@ -314,6 +358,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 				ttft = time.Since(started)
 			}
 			if ev.Kind == ir.EventError {
+				s.releaseReservation(streamCtx, res)
 				if r.Context().Err() == nil {
 					s.health.RecordFailure(used.ID, time.Now())
 				}
@@ -327,6 +372,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 			if err := enc.Write(ev); err != nil {
 				// 客户端断开或写失败：立即停止上游。
 				cancel()
+				s.settleIfUsed(streamCtx, res, usage)
 				s.logCancelled(r, req, decision, started, attempts, usage, ttft)
 				return nil, ""
 			}
