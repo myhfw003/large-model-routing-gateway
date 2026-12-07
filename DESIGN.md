@@ -81,19 +81,19 @@
 
 ```mermaid
 flowchart TB
-    C[业务应用 / SDK / Agents<br/>model=auto] --> P[协议层 + Agent 兼容层<br/>Chat Completions | Messages | Responses]
-    P --> IR[统一内部表示 IR<br/>Request / Event / Usage]
-    IR --> A[接入准入<br/>认证 · 限流 · L1 缓存]
-    A --> R[路由引擎<br/>特征 → 复杂度 → 候选过滤 → 效用打分]
-    R --> E[执行层<br/>Provider 适配器 · 熔断 · failover]
-    E --> U[上游厂商<br/>DeepSeek / MiniMax / 其他]
-    U --> S[结算层<br/>token · 成本 · 额度回写 · 决策日志]
+    C["业务应用 / SDK / Agents<br/>model=auto"] --> P["协议层 + Agent 兼容层<br/>Chat Completions / Messages / Responses"]
+    P --> IR["统一内部表示 IR<br/>Request / Event / Usage"]
+    IR --> A["接入准入<br/>认证 · 限流 · L1 缓存"]
+    A --> R["路由引擎<br/>特征 → 复杂度 → 候选过滤 → 效用打分"]
+    R --> E["执行层<br/>Provider 适配器 · 熔断 · failover"]
+    E --> U["上游厂商<br/>DeepSeek / MiniMax / 其他"]
+    U --> S["结算层<br/>token · 成本 · 额度回写 · 决策日志"]
     S --> P
-    Q[(Redis<br/>配额 / 限流 / 缓存 / Responses 会话)] -.-> A
+    Q[("Redis<br/>配额 / 限流 / 缓存 / Responses 会话")] -.-> A
     Q -.-> R
     Q -.-> S
-    Y[config.yaml<br/>SIGHUP 热加载] -.-> R
-    M[Prometheus / JSON 日志] -.-> S
+    Y["config.yaml<br/>SIGHUP 热加载"] -.-> R
+    M["Prometheus / JSON 日志"] -.-> S
 ```
 
 ### 3.2 请求生命周期（顺序不可颠倒）
@@ -513,10 +513,10 @@ isolation:
 
 ```mermaid
 flowchart LR
-    S1[提取特征<br/>token·轮数·工具·时段] --> S2[复杂度评分<br/>阈值 α → C0/C1/C2]
-    S2 --> S3[硬过滤<br/>质量下限·能力·健康·额度·预算]
-    S3 --> S4[效用打分<br/>质量−成本+订阅加权−时延]
-    S4 --> S5[决策输出<br/>可解释 + fallback 链]
+    S1["提取特征<br/>token · 轮数 · 工具 · 时段"] --> S2["复杂度评分<br/>阈值 α → C0 / C1 / C2"]
+    S2 --> S3["硬过滤<br/>质量下限 · 能力 · 健康 · 额度 · 预算"]
+    S3 --> S4["效用打分<br/>质量 − 成本 + 订阅加权 − 时延"]
+    S4 --> S5["决策输出<br/>可解释 + fallback 链"]
 ```
 
 ### 5.2 特征与复杂度评分
