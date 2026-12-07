@@ -1,0 +1,113 @@
+package config
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"sync/atomic"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Load 读取并校验配置文件。未知字段会报错，避免拼写错误被静默忽略。
+func Load(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("读取配置 %s: %w", path, err)
+	}
+	cfg, err := Parse(data)
+	if err != nil {
+		return nil, fmt.Errorf("配置 %s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// Parse 解析并校验配置内容。
+func Parse(data []byte) (*Config, error) {
+	var cfg Config
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil {
+		return nil, fmt.Errorf("解析 YAML: %w", err)
+	}
+	cfg.applyDefaults()
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("校验失败:\n%w", err)
+	}
+	return &cfg, nil
+}
+
+// applyDefaults 填充省略项。默认值只在字段为零值时生效。
+func (c *Config) applyDefaults() {
+	s := &c.Server
+	if s.ReadTimeout == 0 {
+		s.ReadTimeout = Duration(30 * time.Second)
+	}
+	if s.FirstByteTimeout == 0 {
+		s.FirstByteTimeout = Duration(30 * time.Second)
+	}
+	if s.MaxBodyBytes == 0 {
+		s.MaxBodyBytes = 10 << 20 // 10 MiB
+	}
+	if s.MaxConcurrentStreams == 0 {
+		s.MaxConcurrentStreams = 64
+	}
+
+	r := &c.Redis
+	if r.PoolSize == 0 {
+		r.PoolSize = 32
+	}
+	if r.ResponsesTTL == 0 {
+		r.ResponsesTTL = Duration(720 * time.Hour)
+	}
+
+	if c.Routing.MaxAttempts == 0 {
+		c.Routing.MaxAttempts = 2
+	}
+
+	a := &c.Admin
+	if a.Addr == "" {
+		a.Addr = "127.0.0.1:1007"
+	}
+	if a.TokenEnv == "" {
+		a.TokenEnv = "GW_ADMIN_TOKEN"
+	}
+	if a.OverridesFile == "" {
+		a.OverridesFile = "data/overrides.yaml"
+	}
+	if a.AuditLog == "" {
+		a.AuditLog = "logs/admin-audit.jsonl"
+	}
+	if a.MaxBodyBytes == 0 {
+		a.MaxBodyBytes = 1 << 20
+	}
+
+	if c.Agents.IdentifyHeader == "" {
+		c.Agents.IdentifyHeader = "X-GW-Agent"
+	}
+	if c.Agents.UnknownModel == "" {
+		c.Agents.UnknownModel = UnknownRoute
+	}
+	if len(c.Agents.AuthHeaders) == 0 {
+		c.Agents.AuthHeaders = []string{"x-api-key", "authorization"}
+	}
+}
+
+// Store 持有当前生效的配置快照。读路径无锁，热加载时整体替换。
+type Store struct {
+	ptr atomic.Pointer[Config]
+}
+
+// NewStore 以一份已校验的配置创建快照。
+func NewStore(c *Config) *Store {
+	s := &Store{}
+	s.ptr.Store(c)
+	return s
+}
+
+// Get 返回当前配置快照。调用方不得修改返回值。
+func (s *Store) Get() *Config { return s.ptr.Load() }
+
+// Set 整体替换配置快照。
+func (s *Store) Set(c *Config) { s.ptr.Store(c) }

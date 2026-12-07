@@ -1,0 +1,352 @@
+package admin
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/yourorg/large-model-routing-gateway/internal/config"
+	"github.com/yourorg/large-model-routing-gateway/internal/health"
+)
+
+const baseYAML = `
+server:
+  addr: "127.0.0.1:8080"
+  api_keys:
+    - { name: generic, env: GATEWAY_API_KEY }
+providers:
+  deepseek:
+    base_url: "https://api.deepseek.com"
+    api_key_env: DEEPSEEK_API_KEY
+pricing:
+  peak_hours: "Mon-Fri 09:00-12:00,14:00-18:00 Asia/Shanghai"
+  models:
+    model-a: { peak: { in: 2, out: 8, cache_hit: 0.04 }, off: { in: 1, out: 4, cache_hit: 0.02 } }
+    model-b: { peak: { in: 2, out: 8, cache_hit: 0.04 }, off: { in: 1, out: 4, cache_hit: 0.02 } }
+models:
+  - { id: model-a, provider: deepseek, tier: strong, quality: 0.9, capabilities: [tools, json], context_limit: 100000, max_output: 8000 }
+  - { id: model-b, provider: deepseek, tier: strong, quality: 0.9, capabilities: [tools, json], context_limit: 100000, max_output: 8000 }
+model_aliases:
+  claude-sonnet-4-6: auto:strong
+agents:
+  profiles:
+    - name: openai-generic
+      protocol: chat
+      base_url_hint: v1
+routing:
+  mode: strong_only
+  complexity:
+    thresholds: { c0: 0.35, c1: 0.70 }
+  min_quality: { c0: 0.0, c1: 0.75, c2: 0.90 }
+  fallback: [model-b]
+  max_attempts: 2
+telemetry:
+  decision_log: "DECISION_LOG"
+`
+
+type harness struct {
+	handler     http.Handler
+	store       *config.Store
+	basePath    string
+	overrides   string
+	auditPath   string
+	decisionLog string
+	srv         *Server
+}
+
+func newHarness(t *testing.T) *harness {
+	t.Helper()
+	dir := t.TempDir()
+	basePath := filepath.Join(dir, "config.yaml")
+	overrides := filepath.Join(dir, "overrides.yaml")
+	auditPath := filepath.Join(dir, "admin-audit.jsonl")
+	decisionLog := filepath.Join(dir, "decision.jsonl")
+
+	yaml := strings.Replace(baseYAML, "DECISION_LOG", decisionLog, 1)
+	if err := os.WriteFile(basePath, []byte(yaml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.LoadLayered(basePath, overrides)
+	if err != nil {
+		t.Fatalf("LoadLayered: %v", err)
+	}
+	store := config.NewStore(cfg)
+	reload := func() error {
+		next, err := config.LoadLayered(basePath, overrides)
+		if err != nil {
+			return err
+		}
+		store.Set(next)
+		return nil
+	}
+
+	srv, err := New(Deps{
+		Config:        store,
+		BasePath:      basePath,
+		OverridesPath: overrides,
+		Version:       "test",
+		Health:        health.New(),
+		Token:         "admin-token",
+		AdminAddr:     "127.0.0.1:1007",
+		AuditPath:     auditPath,
+		DecisionsPath: decisionLog,
+		Reload:        reload,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	return &harness{
+		handler: srv.Handler(), store: store, basePath: basePath,
+		overrides: overrides, auditPath: auditPath, decisionLog: decisionLog, srv: srv,
+	}
+}
+
+func (h *harness) request(t *testing.T, method, path, token string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	var reader *strings.Reader
+	if body == nil {
+		reader = strings.NewReader("")
+	} else {
+		data, _ := json.Marshal(body)
+		reader = strings.NewReader(string(data))
+	}
+	req := httptest.NewRequest(method, path, reader)
+	req.RemoteAddr = "127.0.0.1:34567"
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	rec := httptest.NewRecorder()
+	h.handler.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestAdminAuth(t *testing.T) {
+	h := newHarness(t)
+
+	rec := h.request(t, http.MethodGet, "/admin/status", "", nil)
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("无 token 状态码 = %d，期望 401", rec.Code)
+	}
+	rec = h.request(t, http.MethodGet, "/admin/status", "wrong", nil)
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("错误 token 状态码 = %d，期望 401", rec.Code)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/status", nil)
+	req.RemoteAddr = "192.0.2.10:1234"
+	req.Header.Set("Authorization", "Bearer admin-token")
+	rec = httptest.NewRecorder()
+	h.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("非回环来源状态码 = %d，期望 403", rec.Code)
+	}
+
+	if data, err := os.ReadFile(h.auditPath); err != nil || len(data) == 0 {
+		t.Errorf("失败尝试应写入审计日志: err=%v", err)
+	}
+}
+
+func TestAdminStatusAndConfigGet(t *testing.T) {
+	h := newHarness(t)
+
+	rec := h.request(t, http.MethodGet, "/admin/status", "admin-token", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d", rec.Code)
+	}
+	var st map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st["routing_mode"] != "strong_only" {
+		t.Errorf("routing_mode = %v", st["routing_mode"])
+	}
+
+	rec = h.request(t, http.MethodGet, "/admin/config?path=routing.mode", "admin-token", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("config get 状态码 = %d", rec.Code)
+	}
+	var got struct {
+		Value string `json:"value"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &got)
+	if got.Value != "strong_only" {
+		t.Errorf("routing.mode = %q", got.Value)
+	}
+
+	rec = h.request(t, http.MethodGet, "/admin/config?path=no.such.path", "admin-token", nil)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("不存在路径状态码 = %d，期望 404", rec.Code)
+	}
+}
+
+func TestAdminConfigSetHotAndRollback(t *testing.T) {
+	h := newHarness(t)
+
+	rec := h.request(t, http.MethodPut, "/admin/config", "admin-token",
+		map[string]any{"path": "routing.alpha", "value": 0.77})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("config set 状态码 = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	if got := h.store.Get().Routing.Alpha; got != 0.77 {
+		t.Errorf("热加载后 alpha = %v，期望 0.77", got)
+	}
+	if data, err := os.ReadFile(h.overrides); err != nil || !strings.Contains(string(data), "alpha") {
+		t.Errorf("overrides 应写入 alpha: err=%v data=%s", err, data)
+	}
+
+	// 非法值：校验失败必须回滚覆盖文件且不生效。
+	rec = h.request(t, http.MethodPut, "/admin/config", "admin-token",
+		map[string]any{"path": "routing.mode", "value": "cheapest"})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("非法 routing.mode 状态码 = %d，期望 400", rec.Code)
+	}
+	if got := h.store.Get().Routing.Mode; got != "strong_only" {
+		t.Errorf("校验失败后路由模式 = %q，应保持 strong_only", got)
+	}
+	data, _ := os.ReadFile(h.overrides)
+	if strings.Contains(string(data), "cheapest") {
+		t.Errorf("校验失败后 overrides 不应保留非法值: %s", data)
+	}
+
+	// 重启项：写入覆盖但返回 restart_required。
+	rec = h.request(t, http.MethodPut, "/admin/config", "admin-token",
+		map[string]any{"path": "server.addr", "value": "127.0.0.1:9999"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("重启项状态码 = %d", rec.Code)
+	}
+	var resp struct {
+		RestartRequired bool `json:"restart_required"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	if !resp.RestartRequired {
+		t.Error("server.addr 应标记 restart_required")
+	}
+	if h.store.Get().Server.Addr != "127.0.0.1:8080" {
+		t.Errorf("重启项不应热生效，当前 addr=%s", h.store.Get().Server.Addr)
+	}
+}
+
+func TestAdminModelToggle(t *testing.T) {
+	h := newHarness(t)
+
+	rec := h.request(t, http.MethodPost, "/admin/models/deepseek/model-a", "admin-token",
+		map[string]any{"enabled": false})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	m, ok := h.store.Get().ModelByRef("deepseek", "model-a")
+	if !ok || m.IsEnabled() {
+		t.Errorf("model-a 应被停用: %+v", m)
+	}
+	if rec := h.request(t, http.MethodPost, "/admin/models/deepseek/nope", "admin-token",
+		map[string]any{"enabled": true}); rec.Code != http.StatusNotFound {
+		t.Errorf("不存在的模型状态码 = %d，期望 404", rec.Code)
+	}
+}
+
+func TestAdminPinScopes(t *testing.T) {
+	h := newHarness(t)
+
+	rec := h.request(t, http.MethodPut, "/admin/pin", "admin-token",
+		map[string]any{"scope": "agent:openai-generic", "model": "deepseek/model-b"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pin set 状态码 = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	cfg := h.store.Get()
+	if cfg.Agents.Profiles[0].Pin != "deepseek/model-b" {
+		t.Errorf("Agent pin 未生效: %+v", cfg.Agents.Profiles[0])
+	}
+
+	rec = h.request(t, http.MethodPut, "/admin/pin", "admin-token",
+		map[string]any{"scope": "global", "model": "deepseek/model-a"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("global pin 状态码 = %d", rec.Code)
+	}
+	if cfg := h.store.Get(); cfg.Routing.Pin.Model != "deepseek/model-a" {
+		t.Errorf("全局 pin 未生效: %q", cfg.Routing.Pin.Model)
+	}
+
+	rec = h.request(t, http.MethodGet, "/admin/pin", "admin-token", nil)
+	var pins map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &pins)
+	if pins["global"] != "deepseek/model-a" {
+		t.Errorf("pin 列表 global = %v", pins["global"])
+	}
+
+	// 不存在的模型必须 400。
+	rec = h.request(t, http.MethodPut, "/admin/pin", "admin-token",
+		map[string]any{"scope": "global", "model": "deepseek/nope"})
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("非法 pin 状态码 = %d，期望 400", rec.Code)
+	}
+
+	rec = h.request(t, http.MethodDelete, "/admin/pin?scope=global", "admin-token", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pin delete 状态码 = %d", rec.Code)
+	}
+	if cfg := h.store.Get(); cfg.Routing.Pin.Model != "" {
+		t.Errorf("取消 pin 后仍为 %q", cfg.Routing.Pin.Model)
+	}
+}
+
+func TestAdminDecisionsTail(t *testing.T) {
+	h := newHarness(t)
+	lines := `{"agent":"codex","request_id":"r1","status":"ok","decision":{"model":"model-a"}}
+{"agent":"claude-code","request_id":"r2","status":"ok","decision":{"model":"model-b"}}
+{"agent":"codex","request_id":"r3","status":"error","decision":{"model":"model-a"}}
+`
+	if err := os.WriteFile(h.decisionLog, []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := h.request(t, http.MethodGet, "/admin/decisions?tail=2&agent=codex", "admin-token", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d", rec.Code)
+	}
+	var resp struct {
+		Decisions []map[string]any `json:"decisions"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Decisions) != 2 {
+		t.Fatalf("返回 %d 条，期望 2", len(resp.Decisions))
+	}
+	if resp.Decisions[0]["request_id"] != "r1" || resp.Decisions[1]["request_id"] != "r3" {
+		t.Errorf("返回顺序/过滤错误（应按时间正序）: %+v", resp.Decisions)
+	}
+}
+
+func TestAdminQuotaReportsUnavailable(t *testing.T) {
+	h := newHarness(t)
+	rec := h.request(t, http.MethodGet, "/admin/quota", "admin-token", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d", rec.Code)
+	}
+	var q struct {
+		Available bool `json:"available"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &q)
+	if q.Available {
+		t.Error("M1 阶段额度闸门应为 available=false")
+	}
+}
+
+func TestAdminAuditOnSuccess(t *testing.T) {
+	h := newHarness(t)
+	h.request(t, http.MethodPut, "/admin/config", "admin-token",
+		map[string]any{"path": "routing.alpha", "value": 0.5})
+	data, err := os.ReadFile(h.auditPath)
+	if err != nil || !strings.Contains(string(data), "config set") {
+		t.Errorf("成功变更应写审计日志: err=%v data=%s", err, data)
+	}
+}

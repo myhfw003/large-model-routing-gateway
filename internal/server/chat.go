@@ -1,0 +1,428 @@
+package server
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/yourorg/large-model-routing-gateway/internal/config"
+	"github.com/yourorg/large-model-routing-gateway/internal/cost"
+	"github.com/yourorg/large-model-routing-gateway/internal/protocol/chat"
+	"github.com/yourorg/large-model-routing-gateway/internal/protocol/ir"
+	"github.com/yourorg/large-model-routing-gateway/internal/provider"
+	"github.com/yourorg/large-model-routing-gateway/internal/router"
+	"github.com/yourorg/large-model-routing-gateway/internal/telemetry"
+)
+
+func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
+	cfg := s.cfg.Get()
+	if !cfg.Protocols.ChatCompletions.Enabled {
+		writeErrorJSON(w, http.StatusNotFound, "not_found_error", "Chat Completions 协议未启用", "protocol_disabled")
+		return
+	}
+
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, cfg.Server.MaxBodyBytes))
+	if err != nil {
+		writeErrorJSON(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "请求体读取失败或超过大小限制", "body_too_large")
+		return
+	}
+	req, err := chat.Decode(body)
+	if err != nil {
+		writeErrorJSON(w, http.StatusBadRequest, "invalid_request_error", err.Error(), "invalid_request")
+		return
+	}
+	s.process(w, r, req, cfg)
+}
+
+// process 是三种协议共用的请求生命周期（§3.2）。
+func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request, cfg *config.Config) {
+	started := time.Now()
+	req.RequestID = requestID(r)
+	req.Hints = hintsFromHeaders(r)
+
+	agents := s.agentRegistry()
+	headerName := agents.IdentifyHeader()
+	req.AgentProfile = agents.Identify(
+		r.URL.Path,
+		r.Header.Get(headerName),
+		r.UserAgent(),
+		r.Header.Get("anthropic-beta"),
+	)
+
+	var agentPin string
+	if p, ok := agents.Get(req.AgentProfile); ok {
+		agentPin = p.Pin
+		if req.Hints.Quality == "" {
+			req.Hints.Quality = p.DefaultHints.Quality
+		}
+	}
+	clientPin := pinForClient(cfg, clientName(r))
+
+	res, err := router.Resolve(cfg, router.ResolveInput{
+		HeaderModel: r.Header.Get("X-GW-Model"),
+		BodyModel:   req.Model,
+		AgentPin:    agentPin,
+		ClientPin:   clientPin,
+		PinOff:      req.Hints.PinOff,
+	})
+	if err != nil {
+		s.logFailure(r, req, nil, started, 0, err)
+		writeRouterError(w, err)
+		return
+	}
+	req.Model = res.Target
+	req.Pin = res.Pin
+
+	decision, err := s.engine.Decide(req, cfg, s.health, nil, time.Now())
+	if err != nil {
+		s.logFailure(r, req, decision, started, 0, err)
+		writeRouterError(w, err)
+		return
+	}
+	decision.PinConflict = res.PinConflict
+
+	if req.Stream {
+		s.stream(w, r, req, decision, cfg, started)
+		return
+	}
+	s.complete(w, r, req, decision, cfg, started)
+}
+
+// complete 执行非流式调用，失败时按兜底链重试（§5.6）。
+func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Request,
+	decision *router.Decision, cfg *config.Config, started time.Time) {
+
+	ctx := r.Context()
+	attempts := 0
+	var resp *ir.Response
+	var used config.ModelConfig
+	var lastErr error
+
+	for _, m := range attemptModels(cfg, decision) {
+		attempts++
+		up, err := s.providers.UpstreamFor(m, m.Plan != "")
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		resp, err = s.providers.Chat(ctx, up, req)
+		if err == nil {
+			used = m
+			s.health.RecordSuccess(m.ID, time.Since(started))
+			break
+		}
+		lastErr = err
+		if ctx.Err() == nil {
+			s.health.RecordFailure(m.ID, time.Now())
+		}
+		if ctx.Err() != nil || !provider.IsRetryable(err) {
+			break
+		}
+	}
+
+	if resp == nil {
+		s.logFailure(r, req, decision, started, attempts, lastErr)
+		writeUpstreamError(w, lastErr)
+		return
+	}
+
+	applyActualModel(decision, used)
+	w.Header().Set("X-GW-Decision", decisionHeader(decision))
+	w.Header().Set("X-GW-Attempt", strconv.Itoa(attempts))
+
+	data, err := chat.EncodeResponse(resp, req.ClientModel)
+	if err != nil {
+		s.logFailure(r, req, decision, started, attempts, err)
+		writeErrorJSON(w, http.StatusInternalServerError, "server_error", "响应编码失败", "encode_error")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+
+	s.logSuccess(r, req, decision, started, resp.Usage, attempts, 0)
+}
+
+// stream 执行流式调用。上游在写出首字节前的失败可换候选；一旦开始转发不再 failover。
+func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
+	decision *router.Decision, cfg *config.Config, started time.Time) {
+
+	streamCtx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	attempts := 0
+	var ch <-chan ir.Event
+	var used config.ModelConfig
+	var lastErr error
+
+	for _, m := range attemptModels(cfg, decision) {
+		attempts++
+		up, err := s.providers.UpstreamFor(m, m.Plan != "")
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		ch, err = s.providers.ChatStream(streamCtx, up, req)
+		if err == nil {
+			used = m
+			break
+		}
+		lastErr = err
+		if r.Context().Err() == nil {
+			s.health.RecordFailure(m.ID, time.Now())
+		}
+		if r.Context().Err() != nil || !provider.IsRetryable(err) {
+			break
+		}
+	}
+
+	if ch == nil {
+		s.logFailure(r, req, decision, started, attempts, lastErr)
+		writeUpstreamError(w, lastErr)
+		return
+	}
+
+	applyActualModel(decision, used)
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		s.logFailure(r, req, decision, started, attempts, fmt.Errorf("ResponseWriter 不支持 Flush"))
+		writeErrorJSON(w, http.StatusInternalServerError, "server_error", "不支持流式响应", "stream_unsupported")
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.Header().Set("X-GW-Decision", decisionHeader(decision))
+	w.Header().Set("X-GW-Attempt", strconv.Itoa(attempts))
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	enc := chat.NewStreamEncoder(w, flusher.Flush, req.ClientModel)
+
+	// 首包超时：只统计上游第一个真实事件（start 由网关自己产生，不算）。
+	timedOut := make(chan struct{}, 1)
+	timer := time.AfterFunc(cfg.Server.FirstByteTimeout.Std(), func() {
+		select {
+		case timedOut <- struct{}{}:
+		default:
+		}
+		cancel()
+	})
+	defer timer.Stop()
+
+	var usage ir.Usage
+	var ttft time.Duration
+	firstByte := false
+
+	for {
+		select {
+		case <-r.Context().Done():
+			s.logCancelled(r, req, decision, started, attempts, usage, ttft)
+			return
+		case ev, open := <-ch:
+			if !open {
+				// 上游流结束：若此前首包超时触发了取消，按失败处理。
+				if !firstByte {
+					select {
+					case <-timedOut:
+						s.health.RecordFailure(used.ID, time.Now())
+						timeoutErr := fmt.Errorf("上游首包超时（%s）", cfg.Server.FirstByteTimeout.Std())
+						s.logFailure(r, req, decision, started, attempts, timeoutErr)
+						writeStreamError(w, flusher, "upstream_timeout", "上游首包超时")
+						return
+					default:
+					}
+				}
+				if err := enc.Close(); err != nil {
+					s.logCancelled(r, req, decision, started, attempts, usage, ttft)
+					return
+				}
+				s.health.RecordSuccess(used.ID, time.Since(started))
+				s.logSuccess(r, req, decision, started, usage, attempts, ttft)
+				return
+			}
+			if ev.Kind == ir.EventStart {
+				if err := enc.Write(ev); err != nil {
+					return
+				}
+				continue
+			}
+			if !firstByte {
+				firstByte = true
+				timer.Stop()
+				ttft = time.Since(started)
+			}
+			if ev.Kind == ir.EventError {
+				if r.Context().Err() == nil {
+					s.health.RecordFailure(used.ID, time.Now())
+				}
+				s.logFailure(r, req, decision, started, attempts, ev.Err)
+				writeStreamError(w, flusher, "upstream_error", "上游流式响应中断")
+				return
+			}
+			if ev.Kind == ir.EventUsage && ev.Usage != nil {
+				usage = *ev.Usage
+			}
+			if err := enc.Write(ev); err != nil {
+				// 客户端断开或写失败：立即停止上游。
+				cancel()
+				s.logCancelled(r, req, decision, started, attempts, usage, ttft)
+				return
+			}
+		}
+	}
+}
+
+func writeStreamError(w http.ResponseWriter, flusher http.Flusher, typ, msg string) {
+	data, _ := json.Marshal(errorResponse{Error: errorDetail{Message: msg, Type: typ, Code: typ}})
+	_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
+	flusher.Flush()
+}
+
+// attemptModels 生成「首选 + 兜底链」，并按 max_attempts 截断。
+func attemptModels(cfg *config.Config, decision *router.Decision) []config.ModelConfig {
+	refs := append([]string{decision.Provider + "/" + decision.Model}, decision.Fallback...)
+	max := cfg.Routing.MaxAttempts
+	if max < 1 {
+		max = 1
+	}
+	out := make([]config.ModelConfig, 0, len(refs))
+	seen := make(map[string]bool, len(refs))
+	for _, ref := range refs {
+		p, id, ok := config.ParseRef(ref)
+		if !ok {
+			continue
+		}
+		m, ok := cfg.ModelByRef(p, id)
+		if !ok || seen[m.Ref()] {
+			continue
+		}
+		seen[m.Ref()] = true
+		out = append(out, m)
+		if len(out) >= max {
+			break
+		}
+	}
+	return out
+}
+
+func applyActualModel(decision *router.Decision, used config.ModelConfig) {
+	if decision.Model == used.ID && decision.Provider == used.Provider {
+		return
+	}
+	original := decision.Model
+	decision.Model = used.ID
+	decision.Provider = used.Provider
+	decision.Tier = used.Tier
+	decision.Reason = fmt.Sprintf("%s；首选 %s 失败，已兜底到 %s", decision.Reason, original, used.ID)
+}
+
+func decisionHeader(d *router.Decision) string {
+	data, err := json.Marshal(d)
+	if err != nil {
+		return ""
+	}
+	return base64.StdEncoding.EncodeToString(data)
+}
+
+func hintsFromHeaders(r *http.Request) ir.Hints {
+	h := ir.Hints{
+		Quality:    r.Header.Get("X-GW-Quality"),
+		CacheOff:   r.Header.Get("X-GW-Cache") == "off",
+		Deferrable: truthy(r.Header.Get("X-GW-Deferrable")),
+		Trace:      truthy(r.Header.Get("X-GW-Trace")),
+		PinOff:     r.Header.Get("X-GW-Pin") == "off",
+	}
+	if v := r.Header.Get("X-GW-Max-Cost"); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 {
+			h.MaxCost = f
+		}
+	}
+	return h
+}
+
+func truthy(v string) bool {
+	return v == "1" || v == "true" || v == "TRUE"
+}
+
+func pinForClient(cfg *config.Config, client string) string {
+	if client == "" {
+		return ""
+	}
+	for _, k := range cfg.Server.APIKeys {
+		if k.Name == client {
+			return k.Pin
+		}
+	}
+	return ""
+}
+
+func (s *Server) logSuccess(r *http.Request, req *ir.Request, decision *router.Decision,
+	started time.Time, usage ir.Usage, attempts int, ttft time.Duration) {
+	s.logOutcome(r, req, decision, started, usage, attempts, ttft, "ok", "")
+}
+
+func (s *Server) logFailure(r *http.Request, req *ir.Request, decision *router.Decision,
+	started time.Time, attempts int, err error) {
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+	s.logOutcome(r, req, decision, started, ir.Usage{}, attempts, 0, "error", msg)
+}
+
+func (s *Server) logCancelled(r *http.Request, req *ir.Request, decision *router.Decision,
+	started time.Time, attempts int, usage ir.Usage, ttft time.Duration) {
+	s.logOutcome(r, req, decision, started, usage, attempts, ttft, "cancelled", "client cancelled")
+}
+
+func (s *Server) logOutcome(r *http.Request, req *ir.Request, decision *router.Decision,
+	started time.Time, usage ir.Usage, attempts int, ttft time.Duration, status, errMsg string) {
+
+	if decision == nil {
+		decision = &router.Decision{RequestedModel: req.ClientModel, Reason: errMsg}
+	}
+	cfg := s.cfg.Get()
+	now := time.Now()
+	costYuan := 0.0
+	if status == "ok" {
+		if m, ok := cfg.ModelByRef(decision.Provider, decision.Model); ok {
+			if v, ok := cost.EffectiveCost(m, cfg.Pricing, s.engine.Schedule(cfg), now, usage); ok {
+				costYuan = v
+			}
+		}
+	}
+
+	rec := telemetry.DecisionRecord{
+		TS:             now,
+		RequestID:      req.RequestID,
+		Client:         clientName(r),
+		Agent:          req.AgentProfile,
+		Protocol:       req.Protocol,
+		RequestedModel: req.ClientModel,
+		Decision:       *decision,
+		Attempts:       attempts,
+		InputTokens:    usage.InputTokens,
+		OutputTokens:   usage.OutputTokens,
+		CacheRead:      usage.CacheReadTokens,
+		TotalTokens:    usage.TotalTokens,
+		UsageEstimated: usage.Estimated,
+		TTFTMs:         ttft.Milliseconds(),
+		DurationMs:     time.Since(started).Milliseconds(),
+		Cost:           costYuan,
+		Status:         status,
+		Error:          errMsg,
+		PinConflict:    decision.PinConflict,
+	}
+	if err := s.decisions.Log(rec); err != nil {
+		log.Printf("写决策日志失败: %v", err)
+	}
+}

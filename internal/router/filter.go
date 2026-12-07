@@ -1,0 +1,144 @@
+package router
+
+import (
+	"fmt"
+	"sort"
+	"time"
+
+	"github.com/yourorg/large-model-routing-gateway/internal/config"
+	"github.com/yourorg/large-model-routing-gateway/internal/cost"
+	"github.com/yourorg/large-model-routing-gateway/internal/protocol/ir"
+)
+
+// Health 是路由过滤所需的健康状态视图。
+type Health interface {
+	Healthy(modelID string, now time.Time) bool
+	LatencyP95(modelID string) time.Duration
+}
+
+// QuotaGate 是订阅额度闸门。M4 接入 Redis 实现；nil 表示不限制。
+type QuotaGate interface {
+	// Allowed 判断模型当前是否放行；第二个返回值是拒绝原因（写入决策日志）。
+	Allowed(m config.ModelConfig, estTokens int, now time.Time) (bool, string)
+}
+
+// ModelScore 是单个候选模型的打分明细，RejectReason 非空表示被硬过滤（§5.5）。
+type ModelScore struct {
+	Model        string  `json:"model"`
+	Provider     string  `json:"provider"`
+	Tier         string  `json:"tier"`
+	Utility      float64 `json:"utility"`
+	Cost         float64 `json:"cost"`
+	Quality      float64 `json:"quality"`
+	LatencyMS    int64   `json:"latency_ms"`
+	RejectReason string  `json:"reject_reason,omitempty"`
+}
+
+// constraints 是硬过滤与打分的输入。
+type constraints struct {
+	Tier           string // strong / light / ""（不限）
+	MinQuality     float64
+	EstTokens      int
+	ExpectedOutput int
+	MaxCost        float64
+}
+
+// evaluate 对模型池做硬过滤与效用打分（§5.3 / §5.4）。
+//
+// 返回的 accepted 已按 utility 降序排列；rejected 保留落选原因，方便回放调参。
+func evaluate(req *ir.Request, cfg *config.Config, c constraints, h Health, q QuotaGate,
+	schedule *cost.Schedule, now time.Time) (accepted []ModelScore, rejected []ModelScore) {
+
+	w := cfg.Routing.Weights
+	for _, m := range cfg.Models {
+		if reason := hardFilter(m, req, cfg, c, h, q, schedule, now); reason != "" {
+			rejected = append(rejected, ModelScore{
+				Model: m.ID, Provider: m.Provider, Tier: m.Tier, RejectReason: reason,
+			})
+			continue
+		}
+
+		usage := ir.Usage{InputTokens: c.EstTokens, OutputTokens: c.ExpectedOutput}
+		est, _ := cost.EffectiveCost(m, cfg.Pricing, schedule, now, usage)
+		latency := time.Duration(0)
+		if h != nil {
+			latency = h.LatencyP95(m.ID)
+		}
+
+		sub := 0.0
+		if m.Plan != "" {
+			sub = 1
+		}
+		utility := w.Quality*m.Quality -
+			w.Cost*normalizeCost(est) +
+			w.Subscription*sub -
+			w.Latency*normalizeLatency(latency)
+
+		accepted = append(accepted, ModelScore{
+			Model: m.ID, Provider: m.Provider, Tier: m.Tier,
+			Utility: utility, Cost: est, Quality: m.Quality,
+			LatencyMS: latency.Milliseconds(),
+		})
+	}
+
+	sort.SliceStable(accepted, func(i, j int) bool {
+		if accepted[i].Utility == accepted[j].Utility {
+			return accepted[i].Cost < accepted[j].Cost
+		}
+		return accepted[i].Utility > accepted[j].Utility
+	})
+	return accepted, rejected
+}
+
+// hardFilter 按 §5.3 的顺序返回第一个剔除原因；空字符串表示通过。
+func hardFilter(m config.ModelConfig, req *ir.Request, cfg *config.Config, c constraints,
+	h Health, q QuotaGate, schedule *cost.Schedule, now time.Time) string {
+	if !m.IsEnabled() {
+		return "模型已停用"
+	}
+	if c.Tier != "" && m.Tier != c.Tier {
+		return fmt.Sprintf("tier=%s 不满足约束 %s", m.Tier, c.Tier)
+	}
+	if m.Quality < c.MinQuality {
+		return fmt.Sprintf("quality=%.2f 低于下限 %.2f", m.Quality, c.MinQuality)
+	}
+
+	if req.HasImage() && !m.HasCapability("vision") {
+		return "缺少能力 vision"
+	}
+	if len(req.Tools) > 0 && !m.HasCapability("tools") {
+		return "缺少能力 tools"
+	}
+	if req.Params.JSONMode && !m.HasCapability("json") {
+		return "缺少能力 json"
+	}
+
+	total := c.EstTokens + c.ExpectedOutput
+	if m.ContextLimit > 0 && total > m.ContextLimit {
+		return fmt.Sprintf("上下文超限：需要 %d，上限 %d", total, m.ContextLimit)
+	}
+	if m.MaxOutput > 0 && req.Params.MaxOutputTokens > m.MaxOutput {
+		return fmt.Sprintf("max_output=%d 超过模型上限 %d", req.Params.MaxOutputTokens, m.MaxOutput)
+	}
+
+	if h != nil && !h.Healthy(m.ID, now) {
+		return "熔断打开"
+	}
+	if q != nil {
+		if ok, reason := q.Allowed(m, c.EstTokens, now); !ok {
+			return "额度闸门未通过：" + reason
+		}
+	}
+
+	if c.MaxCost > 0 {
+		usage := ir.Usage{InputTokens: c.EstTokens, OutputTokens: c.ExpectedOutput}
+		est, ok := cost.EffectiveCost(m, cfg.Pricing, schedule, now, usage)
+		if !ok {
+			return "缺少定价，无法校验预算"
+		}
+		if est > c.MaxCost {
+			return fmt.Sprintf("预估成本 %.4f 超过预算 %.4f", est, c.MaxCost)
+		}
+	}
+	return ""
+}

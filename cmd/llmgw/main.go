@@ -1,0 +1,323 @@
+// Command llmgw 是网关的唯一二进制：serve 启动服务，其余子命令是管理客户端。
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"runtime"
+	"syscall"
+
+	"github.com/yourorg/large-model-routing-gateway/internal/admin"
+	"github.com/yourorg/large-model-routing-gateway/internal/config"
+	"github.com/yourorg/large-model-routing-gateway/internal/cost"
+	"github.com/yourorg/large-model-routing-gateway/internal/health"
+	"github.com/yourorg/large-model-routing-gateway/internal/identity"
+	"github.com/yourorg/large-model-routing-gateway/internal/provider"
+	"github.com/yourorg/large-model-routing-gateway/internal/server"
+	"github.com/yourorg/large-model-routing-gateway/internal/telemetry"
+)
+
+var (
+	version   = "0.1.0-m1"
+	buildTime = "unknown"
+)
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "错误:", err)
+		code := 1
+		var ee *exitError
+		if errors.As(err, &ee) {
+			code = ee.Code
+		}
+		os.Exit(code)
+	}
+}
+
+func run(args []string) error {
+	if len(args) == 0 {
+		usage()
+		return nil
+	}
+	switch args[0] {
+	case "serve":
+		return cmdServe(args[1:])
+	case "version":
+		fmt.Printf("llmgw %s\n构建时间: %s\nGo 版本: %s\n", version, buildTime, runtime.Version())
+		return nil
+	case "doctor":
+		return cmdDoctor(args[1:])
+	case "status", "config", "model", "quota", "agent", "decision", "key":
+		return cmdAdmin(args)
+	case "-h", "--help", "help":
+		usage()
+		return nil
+	default:
+		usage()
+		return &exitError{Code: 1, Msg: fmt.Sprintf("未知子命令 %q", args[0])}
+	}
+}
+
+func usage() {
+	fmt.Print(`llmgw —— 大模型路由网关
+
+用法:
+  llmgw serve [-c configs/config.yaml]   启动网关
+  llmgw doctor [-c ...] [--json]         启动前自检
+  llmgw version                          版本信息
+
+管理命令（经 loopback 管理 API，待实现）:
+  status · config get|set|unset|reload · model list|show|enable|disable|pin|unpin|pins
+  quota status|set|cooldown clear · agent list|snippet · decision tail · key list
+`)
+}
+
+func loadConfig(path string) (*config.Config, error) {
+	cfg, err := config.Load(path)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := cost.ParseSchedule(cfg.Pricing.PeakHours); err != nil {
+		return nil, fmt.Errorf("pricing.peak_hours 无法解析: %w", err)
+	}
+	return cfg, nil
+}
+
+func cmdServe(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	cfgPath := fs.String("c", "configs/config.yaml", "配置文件路径")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	base, err := loadConfig(*cfgPath)
+	if err != nil {
+		return err
+	}
+	cfg, err := config.LoadLayered(*cfgPath, base.Admin.OverridesFile)
+	if err != nil {
+		return err
+	}
+	keys, keyWarnings, err := identity.NewKeyRing(cfg, os.Getenv)
+	if err != nil {
+		return err
+	}
+	providers, providerWarnings := provider.NewRegistry(cfg, os.Getenv)
+	decisions, err := telemetry.NewDecisionLogger(cfg.Telemetry.DecisionLog)
+	if err != nil {
+		return fmt.Errorf("打开决策日志: %w", err)
+	}
+	defer decisions.Close()
+
+	store := config.NewStore(cfg)
+	breaker := health.New()
+	srv, err := server.New(server.Deps{
+		Config:    store,
+		Keys:      keys,
+		Providers: providers,
+		Health:    breaker,
+		Decisions: decisions,
+	})
+	if err != nil {
+		return err
+	}
+
+	// reload 是所有热加载路径的唯一入口：基线 ⊕ overrides → 校验 → 原子替换。
+	reload := func() error {
+		next, err := config.LoadLayered(*cfgPath, store.Get().Admin.OverridesFile)
+		if err != nil {
+			return err
+		}
+		if _, err := cost.ParseSchedule(next.Pricing.PeakHours); err != nil {
+			return fmt.Errorf("pricing.peak_hours 无法解析: %w", err)
+		}
+		newKeys, warnings, err := identity.NewKeyRing(next, os.Getenv)
+		if err != nil {
+			return err
+		}
+		srv.Reload(next, newKeys)
+		for _, w := range warnings {
+			log.Printf("告警: %s", w)
+		}
+		return nil
+	}
+
+	for _, w := range append(keyWarnings, providerWarnings...) {
+		log.Printf("告警: %s", w)
+	}
+	logStartup(cfg, keys, *cfgPath)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	go watchSIGHUP(ctx, reload)
+
+	var adminSrv *admin.Server
+	token := os.Getenv(cfg.Admin.TokenEnv)
+	if cfg.Admin.AdminEnabled() && token != "" {
+		if cfg.Admin.AllowNonLoopback {
+			log.Printf("高危告警: admin.allow_non_loopback=true，管理 API 将接受非回环来源（%s）", cfg.Admin.Addr)
+		}
+		adminSrv, err = admin.New(admin.Deps{
+			Config:           store,
+			BasePath:         *cfgPath,
+			OverridesPath:    cfg.Admin.OverridesFile,
+			Version:          version,
+			Health:           breaker,
+			DecisionsPath:    cfg.Telemetry.DecisionLog,
+			AdminAddr:        cfg.Admin.Addr,
+			Token:            token,
+			AllowNonLoopback: cfg.Admin.AllowNonLoopback,
+			AuditPath:        cfg.Admin.AuditLog,
+			Reload:           reload,
+		})
+		if err != nil {
+			return fmt.Errorf("启动管理 API: %w", err)
+		}
+		defer adminSrv.Close()
+		go func() {
+			if err := adminSrv.ListenAndServe(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("管理 API 退出: %v", err)
+			}
+		}()
+	} else if !cfg.Admin.AdminEnabled() {
+		log.Printf("管理 API 已禁用（admin.enabled=false），仅业务面可用")
+	} else {
+		log.Printf("管理 API 未启动：环境变量 %s 未设置（fail-safe）", cfg.Admin.TokenEnv)
+	}
+
+	return srv.ListenAndServe(ctx)
+}
+
+func watchSIGHUP(ctx context.Context, reload func() error) {
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-hup:
+			if err := reload(); err != nil {
+				log.Printf("SIGHUP 重新加载失败，保留旧配置: %v", err)
+				continue
+			}
+			log.Printf("SIGHUP: 配置已重新加载")
+		}
+	}
+}
+
+func logStartup(cfg *config.Config, keys *identity.KeyRing, cfgPath string) {
+	log.Printf("llmgw %s 已加载配置 %s", version, cfgPath)
+	log.Printf("模型池: %d 个；虚拟 Key: %v", len(cfg.Models), keys.Names())
+	log.Printf("路由模式: %s；兜底链: %v", cfg.Routing.Mode, cfg.Routing.Fallback)
+	log.Printf("Agent 接入地址:")
+	log.Printf("  Anthropic 系（Claude Code 等，裸 origin）: ANTHROPIC_BASE_URL=http://%s", cfg.Server.Addr)
+	log.Printf("  OpenAI 系（Codex / WorkBuddy / Cline 等，带 /v1）: base_url=http://%s/v1", cfg.Server.Addr)
+	log.Printf("管理 API: 设置 %s 后监听 %s（仅回环）", cfg.Admin.TokenEnv, cfg.Admin.Addr)
+}
+
+func cmdDoctor(args []string) error {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	cfgPath := fs.String("c", "configs/config.yaml", "配置文件路径")
+	jsonOut := fs.Bool("json", false, "输出 JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	type check struct {
+		Name   string `json:"name"`
+		OK     bool   `json:"ok"`
+		Detail string `json:"detail"`
+	}
+	var checks []check
+	fail := false
+	add := func(name string, ok bool, detail string) {
+		checks = append(checks, check{Name: name, OK: ok, Detail: detail})
+		if !ok {
+			fail = true
+		}
+	}
+
+	cfg, err := loadConfig(*cfgPath)
+	if err != nil {
+		add("配置", false, err.Error())
+	} else {
+		add("配置", true, fmt.Sprintf("已加载 %d 个模型", len(cfg.Models)))
+	}
+
+	if cfg != nil {
+		_, warnings, err := identity.NewKeyRing(cfg, os.Getenv)
+		if err != nil {
+			add("虚拟 Key", false, err.Error())
+		} else {
+			detail := "虚拟 Key 可用"
+			if len(warnings) > 0 {
+				detail += fmt.Sprintf("；%d 条告警: %v", len(warnings), warnings)
+			}
+			add("虚拟 Key", true, detail)
+		}
+
+		_, pWarnings := provider.NewRegistry(cfg, os.Getenv)
+		add("上游密钥", len(pWarnings) == 0, detailOrOK(pWarnings, "所有引用的环境变量均已设置"))
+
+		logger, err := telemetry.NewDecisionLogger(cfg.Telemetry.DecisionLog)
+		if err != nil {
+			add("决策日志", false, err.Error())
+		} else {
+			_ = logger.Close()
+			add("决策日志", true, cfg.Telemetry.DecisionLog)
+		}
+
+		if os.Getenv("GW_ADMIN_TOKEN") == "" {
+			add("管理 Token", false, "GW_ADMIN_TOKEN 未设置，管理 API 将不启动（fail-safe）")
+		} else {
+			add("管理 Token", true, "GW_ADMIN_TOKEN 已设置")
+		}
+	}
+
+	if *jsonOut {
+		fmt.Println(mustJSON(checks))
+	} else {
+		for _, c := range checks {
+			mark := "OK "
+			if !c.OK {
+				mark = "FAIL"
+			}
+			fmt.Printf("[%s] %s: %s\n", mark, c.Name, c.Detail)
+		}
+	}
+	if fail {
+		return fmt.Errorf("自检未通过")
+	}
+	return nil
+}
+
+func detailOrOK(warnings []string, okDetail string) string {
+	if len(warnings) == 0 {
+		return okDetail
+	}
+	out := ""
+	for i, w := range warnings {
+		if i > 0 {
+			out += "；"
+		}
+		out += w
+	}
+	return out
+}
+
+func mustJSON(v any) string {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return "{}"
+	}
+	return string(data)
+}

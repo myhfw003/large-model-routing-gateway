@@ -1,0 +1,135 @@
+// Package server 是网关的业务监听面：协议解码 → 准入 → 路由 → 上游执行 → 编码回写。
+package server
+
+import (
+	"context"
+	"log"
+	"net"
+	"net/http"
+	"sync/atomic"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/yourorg/large-model-routing-gateway/internal/agent"
+	"github.com/yourorg/large-model-routing-gateway/internal/config"
+	"github.com/yourorg/large-model-routing-gateway/internal/health"
+	"github.com/yourorg/large-model-routing-gateway/internal/identity"
+	"github.com/yourorg/large-model-routing-gateway/internal/provider"
+	"github.com/yourorg/large-model-routing-gateway/internal/router"
+	"github.com/yourorg/large-model-routing-gateway/internal/telemetry"
+)
+
+// Deps 是 Server 的依赖集合。
+type Deps struct {
+	Config    *config.Store
+	Keys      *identity.KeyRing
+	Providers *provider.Registry
+	Health    *health.Registry
+	Decisions *telemetry.DecisionLogger
+}
+
+// Server 持有进程内共享依赖，每个请求独立处理（§4.14）。
+type Server struct {
+	cfg       *config.Store
+	keys      atomic.Pointer[identity.KeyRing]
+	providers *provider.Registry
+	health    *health.Registry
+	decisions *telemetry.DecisionLogger
+	engine    *router.Engine
+	agents    atomic.Pointer[agent.Registry]
+
+	handler http.Handler
+}
+
+// New 组装路由与中间件。
+func New(d Deps) (*Server, error) {
+	s := &Server{
+		cfg:       d.Config,
+		providers: d.Providers,
+		health:    d.Health,
+		decisions: d.Decisions,
+		engine:    router.NewEngine(),
+	}
+	s.keys.Store(d.Keys)
+	s.agents.Store(agent.New(d.Config.Get()))
+	s.handler = s.routes()
+	return s, nil
+}
+
+// Reload 热替换配置快照、虚拟 Key 与 Agent Profile。keys 可以为 nil（沿用旧密钥环）。
+//
+// 需重启才生效的设置（§10.4）不从新快照采纳，避免「监听地址/协议开关悄悄变化」。
+func (s *Server) Reload(cfg *config.Config, keys *identity.KeyRing) {
+	old := s.cfg.Get()
+	cfg.Server.Addr = old.Server.Addr
+	cfg.Admin = old.Admin
+	cfg.Redis = old.Redis
+	cfg.Protocols = old.Protocols
+
+	s.cfg.Set(cfg)
+	if keys != nil {
+		s.keys.Store(keys)
+	}
+	s.providers.SetConfig(cfg)
+	s.agents.Store(agent.New(cfg))
+}
+
+func (s *Server) keyring() *identity.KeyRing { return s.keys.Load() }
+
+func (s *Server) agentRegistry() *agent.Registry { return s.agents.Load() }
+
+// Handler 返回 HTTP handler，便于测试与外部包装。
+func (s *Server) Handler() http.Handler { return s.handler }
+
+func (s *Server) routes() http.Handler {
+	r := chi.NewRouter()
+	r.Use(withRequestID)
+
+	r.Get("/healthz", s.handleHealthz)
+	r.Head("/api/hello", func(w http.ResponseWriter, _ *http.Request) {
+		// Claude Code 的连接预热探测：不参与认证与限流（§4.2）。
+		w.WriteHeader(http.StatusOK)
+	})
+
+	r.Group(func(r chi.Router) {
+		r.Use(s.authenticate)
+		// /chat/completions 是裸 origin 客户端的并列别名，不做路径重写（§4.2）。
+		r.Post("/v1/chat/completions", s.handleChat)
+		r.Post("/chat/completions", s.handleChat)
+		r.Get("/v1/models", s.handleModels)
+	})
+	return r
+}
+
+// ListenAndServe 在配置地址上服务，ctx 取消时优雅关闭。
+func (s *Server) ListenAndServe(ctx context.Context) error {
+	cfg := s.cfg.Get()
+	ln, err := net.Listen("tcp", cfg.Server.Addr)
+	if err != nil {
+		return err
+	}
+	log.Printf("llmgw 业务面监听 %s", ln.Addr())
+
+	srv := &http.Server{
+		Handler:      s.handler,
+		ReadTimeout:  cfg.Server.ReadTimeout.Std(),
+		WriteTimeout: 0, // SSE 长连接，不设全局写超时（§9）
+		IdleTimeout:  120 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Serve(ln) }()
+
+	select {
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			return err
+		}
+		return nil
+	case err := <-errCh:
+		return err
+	}
+}

@@ -1,0 +1,14 @@
+# 构建产物
+/llmgw
+/llmgw.exe
+/bin/
+
+# 运行时数据（overrides、SQLite、日志）
+/data/
+/logs/
+
+# 测试与编辑器
+*.test
+*.out
+.idea/
+.vscode/

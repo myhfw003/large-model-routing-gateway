@@ -1,0 +1,302 @@
+package router
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/yourorg/large-model-routing-gateway/internal/config"
+	"github.com/yourorg/large-model-routing-gateway/internal/cost"
+	"github.com/yourorg/large-model-routing-gateway/internal/protocol/ir"
+	"github.com/yourorg/large-model-routing-gateway/internal/token"
+)
+
+// Decision 是一次路由决策的可解释结果（§5.5）。
+type Decision struct {
+	Model           string       `json:"model"`
+	Provider        string       `json:"provider"`
+	Tier            string       `json:"tier"`
+	Mode            string       `json:"mode"`
+	PinSource       string       `json:"pin_source,omitempty"`
+	PinConflict     bool         `json:"pin_conflict,omitempty"`
+	RequestedModel  string       `json:"requested_model"`
+	Complexity      float64      `json:"complexity"`
+	Bucket          string       `json:"bucket,omitempty"`
+	Reason          string       `json:"reason"`
+	Scores          []ModelScore `json:"scores,omitempty"`
+	Fallback        []string     `json:"fallback,omitempty"`
+	EstimatedCost   float64      `json:"estimated_cost"`
+	EstimatedTokens int          `json:"estimated_tokens"`
+}
+
+// Engine 是无状态路由引擎的实现；唯一缓存是解析后的峰谷时段表。
+// 并发安全：Decide 不修改共享可变状态（§4.14）。
+type Engine struct {
+	mu           sync.Mutex
+	scheduleExpr string
+	schedule     *cost.Schedule
+}
+
+// NewEngine 创建路由引擎。
+func NewEngine() *Engine { return &Engine{} }
+
+// scheduleFor 解析并缓存峰谷时段表。表达式非法时退化为全天空闲价。
+func (e *Engine) scheduleFor(expr string) *cost.Schedule {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.scheduleExpr == expr && e.schedule != nil {
+		return e.schedule
+	}
+	s, err := cost.ParseSchedule(expr)
+	if err != nil {
+		s = nil
+	}
+	e.scheduleExpr = expr
+	e.schedule = s
+	return s
+}
+
+// Schedule 返回当前配置对应的峰谷时段表，供结算层复用。
+func (e *Engine) Schedule(cfg *config.Config) *cost.Schedule {
+	return e.scheduleFor(cfg.Pricing.PeakHours)
+}
+
+// Decide 执行五步流水线中的「复杂度分档 → 硬过滤 → 效用打分 → 决策输出」。
+//
+// req.Model 必须是 Resolve 解析后的档位；req.Pin 非 nil 时走固定模型直连。
+func (e *Engine) Decide(req *ir.Request, cfg *config.Config, h Health, q QuotaGate, now time.Time) (*Decision, error) {
+	est := token.EstimateRequest(req)
+	exp := expectedOutput(req)
+	schedule := e.scheduleFor(cfg.Pricing.PeakHours)
+
+	if req.Pin != nil {
+		return e.decidePinned(req, cfg, h, q, schedule, now, est, exp)
+	}
+	return e.decideAuto(req, cfg, h, q, schedule, now, est, exp)
+}
+
+func (e *Engine) decidePinned(req *ir.Request, cfg *config.Config, h Health, q QuotaGate,
+	schedule *cost.Schedule, now time.Time, est, exp int) (*Decision, error) {
+
+	pin := req.Pin
+	m, ok := cfg.ModelByRef(pin.Provider, pin.Model)
+	if !ok {
+		return nil, newError(CodeModelNotFound, "固定模型 %s/%s 不在模型池里", pin.Provider, pin.Model)
+	}
+	if !m.IsEnabled() {
+		return nil, newError(CodeModelUnavailable, "固定模型 %s 已停用", m.Ref())
+	}
+
+	c := constraints{Tier: m.Tier, EstTokens: est, ExpectedOutput: exp}
+	if reason := hardFilter(m, req, cfg, c, h, q, schedule, now); reason != "" {
+		switched := false
+		if reason == "熔断打开" && cfg.Routing.Pin.OnUnhealthy == "fallback" {
+			switched = true
+		}
+		if strings.HasPrefix(reason, "额度闸门") && cfg.Routing.Pin.OnQuotaExhausted == "fallback" {
+			switched = true
+		}
+		if !switched {
+			return nil, pinError(reason)
+		}
+
+		// 同档位兜底链，仍走 §5.3 硬过滤。
+		accepted, _ := evaluate(req, cfg, constraints{
+			Tier: m.Tier, MinQuality: 0, EstTokens: est,
+			ExpectedOutput: exp, MaxCost: req.Hints.MaxCost,
+		}, h, q, schedule, now)
+		if len(accepted) == 0 {
+			return nil, pinError(reason + "；同档位没有可用兜底模型")
+		}
+		chosen := accepted[0]
+		return &Decision{
+			Model: chosen.Model, Provider: chosen.Provider, Tier: chosen.Tier,
+			Mode: "pinned", PinSource: pin.Source, RequestedModel: req.ClientModel,
+			Reason: fmt.Sprintf("固定模型 %s 不可用（%s），按 fallback 策略切到同档位 %s",
+				m.Ref(), reason, chosen.Model),
+			Fallback:        fallbackRefs(cfg, accepted, chosen.Model),
+			EstimatedCost:   chosen.Cost,
+			EstimatedTokens: est,
+		}, nil
+	}
+
+	usage := ir.Usage{InputTokens: est, OutputTokens: exp}
+	estCost, _ := cost.EffectiveCost(m, cfg.Pricing, schedule, now, usage)
+	return &Decision{
+		Model: m.ID, Provider: m.Provider, Tier: m.Tier,
+		Mode: "pinned", PinSource: pin.Source, RequestedModel: req.ClientModel,
+		Reason:          fmt.Sprintf("请求固定到 %s（来源 %s），跳过复杂度评分与效用打分", m.Ref(), pin.Source),
+		EstimatedCost:   estCost,
+		EstimatedTokens: est,
+	}, nil
+}
+
+func (e *Engine) decideAuto(req *ir.Request, cfg *config.Config, h Health, q QuotaGate,
+	schedule *cost.Schedule, now time.Time, est, exp int) (*Decision, error) {
+
+	cx := ScoreComplexity(req, cfg, est)
+	c := constraints{EstTokens: est, ExpectedOutput: exp, MaxCost: req.Hints.MaxCost}
+
+	mode := cfg.Routing.Mode
+	switch req.Model {
+	case ir.AliasAutoCheap:
+		// auto:cheap 是客户端对后台小任务的显式选择，P0 也不跟随 strong_only（§5.4）。
+		c.Tier = config.TierLight
+		c.MinQuality = cfg.Routing.MinQuality.C1
+	case ir.AliasAutoStrong:
+		c.Tier = config.TierStrong
+		c.MinQuality = cfg.Routing.MinQuality.C2
+	default:
+		if mode == config.ModeComplexity {
+			switch cx.Bucket {
+			case BucketC0:
+				c.MinQuality = cfg.Routing.MinQuality.C0
+			case BucketC1:
+				c.MinQuality = cfg.Routing.MinQuality.C1
+			default:
+				c.Tier = config.TierStrong
+				c.MinQuality = cfg.Routing.MinQuality.C2
+			}
+		} else {
+			c.Tier = config.TierStrong
+			c.MinQuality = cfg.Routing.MinQuality.C2
+		}
+	}
+	if strings.EqualFold(req.Hints.Quality, "high") {
+		c.Tier = config.TierStrong
+		if c.MinQuality < cfg.Routing.MinQuality.C2 {
+			c.MinQuality = cfg.Routing.MinQuality.C2
+		}
+	}
+
+	accepted, rejected := evaluate(req, cfg, c, h, q, schedule, now)
+	if len(accepted) == 0 {
+		return &Decision{
+			Mode: mode, RequestedModel: req.ClientModel,
+			Complexity: cx.Score, Bucket: cx.Bucket,
+			Reason:          "没有满足约束的候选模型",
+			Scores:          append(accepted, rejected...),
+			EstimatedTokens: est,
+		}, newError(CodeNoCandidate, "没有满足约束的候选模型：%s", summarizeRejects(rejected))
+	}
+
+	chosen := accepted[0]
+	m, _ := cfg.ModelByRef(chosen.Provider, chosen.Model)
+
+	reason := fmt.Sprintf("%s（%s）utility=%.3f，质量 %.2f，预估成本 %.4f 元",
+		chosen.Model, chosen.Tier, chosen.Utility, chosen.Quality, chosen.Cost)
+	if m.Plan != "" {
+		reason += "，订阅额度内边际成本 0"
+	}
+	if mode == config.ModeComplexity {
+		reason += fmt.Sprintf("；复杂度 %.2f → %s", cx.Score, cx.Bucket)
+	} else {
+		reason += fmt.Sprintf("；复杂度 %.2f → %s（仅记录，strong_only 不参与选型）", cx.Score, cx.Bucket)
+	}
+
+	return &Decision{
+		Model: chosen.Model, Provider: chosen.Provider, Tier: chosen.Tier,
+		Mode: mode, RequestedModel: req.ClientModel,
+		Complexity: cx.Score, Bucket: cx.Bucket,
+		Reason:          reason,
+		Scores:          append(accepted, rejected...),
+		Fallback:        fallbackRefs(cfg, accepted, chosen.Model),
+		EstimatedCost:   chosen.Cost,
+		EstimatedTokens: est,
+	}, nil
+}
+
+// fallbackRefs 生成兜底链：配置顺序优先，再补上其余通过硬过滤的候选。
+// 每个条目都是 provider/model，避免跨厂商重名歧义。
+func fallbackRefs(cfg *config.Config, accepted []ModelScore, chosen string) []string {
+	remaining := make(map[string]ModelScore, len(accepted))
+	for _, s := range accepted {
+		if s.Model == chosen {
+			continue
+		}
+		remaining[s.Model] = s
+	}
+
+	var out []string
+	seen := map[string]bool{chosen: true}
+	add := func(id string) {
+		if seen[id] {
+			return
+		}
+		s, ok := remaining[id]
+		if !ok {
+			return
+		}
+		seen[id] = true
+		out = append(out, s.Provider+"/"+s.Model)
+	}
+	for _, id := range cfg.Routing.Fallback {
+		add(id)
+	}
+	rest := make([]ModelScore, 0, len(remaining))
+	for _, s := range remaining {
+		if !seen[s.Model] {
+			rest = append(rest, s)
+		}
+	}
+	sort.SliceStable(rest, func(i, j int) bool { return rest[i].Utility > rest[j].Utility })
+	for _, s := range rest {
+		add(s.Model)
+	}
+	return out
+}
+
+func pinError(reason string) *Error {
+	switch {
+	case reason == "熔断打开":
+		return newError(CodeModelUnavailable, "%s", reason)
+	case strings.HasPrefix(reason, "额度闸门"):
+		return newError(CodeQuotaExhausted, "%s", reason)
+	default:
+		return newError(CodeCapabilityMismatch, "%s", reason)
+	}
+}
+
+func summarizeRejects(rejected []ModelScore) string {
+	if len(rejected) == 0 {
+		return "模型池为空"
+	}
+	parts := make([]string, 0, len(rejected))
+	for _, r := range rejected {
+		if len(parts) == 5 {
+			parts = append(parts, "…")
+			break
+		}
+		parts = append(parts, fmt.Sprintf("%s: %s", r.Model, r.RejectReason))
+	}
+	return strings.Join(parts, "；")
+}
+
+func expectedOutput(req *ir.Request) int {
+	if n := req.Params.MaxOutputTokens; n > 0 {
+		if n < 512 {
+			return n
+		}
+	}
+	return 512
+}
+
+func normalizeCost(yuan float64) float64 {
+	if yuan <= 0 {
+		return 0
+	}
+	return yuan / (yuan + 0.05)
+}
+
+func normalizeLatency(d time.Duration) float64 {
+	if d <= 0 {
+		return 0
+	}
+	v := d.Seconds() / 30
+	if v > 1 {
+		return 1
+	}
+	return v
+}

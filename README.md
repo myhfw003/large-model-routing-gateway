@@ -1,0 +1,118 @@
+# llmgw —— 大模型路由网关
+
+Go 单进程网关：对内提供 OpenAI Chat Completions 兼容入口，按订阅额度、成本与质量在
+MiniMax / DeepSeek 模型池中选择模型；管理面只有 CLI + loopback 管理 API，不做 Web UI。
+
+完整设计见 [DESIGN.md](DESIGN.md)。本 README 只描述**当前代码已实现的范围**。
+
+## 当前实现范围（M1 主链路）
+
+已实现：
+
+- `POST /v1/chat/completions` 与并列别名 `POST /chat/completions`（裸 origin 客户端兜底）
+- 非流式与 SSE 流式；SSE 逐 chunk 透传，上游 `ping` 注释行原样转发
+- 统一 IR + Chat Completions 编解码（文本 / 图像 / 工具调用 / tool_result / reasoning_content）
+- 上游适配：DeepSeek 与 MiniMax 的 OpenAI 兼容端点；订阅 Key 与按量 Key 分离
+- 路由引擎：`strong_only` 模式（`auto` = strong 档）、`auto:cheap` = light 档、
+  硬过滤（档位 / 质量 / 能力 / 上下文 / 健康 / 预算）、效用打分、有序兜底链
+- 固定模型：`X-GW-Model`、请求体 `provider/model`、别名、Agent / 虚拟 Key / 全局 pin；
+  `X-GW-Pin: off` 跳过持久 pin；`X-GW-Model` 不转发上游
+- 模型别名与 `GET /v1/models`（内置档位 + 模型池 + `provider/model` + 全量别名）
+- 虚拟 Key 认证（`x-api-key` / `Authorization: Bearer`，冲突 401，常量时间比较）
+- 决策日志 JSONL、`X-GW-Decision` / `X-GW-Attempt` 响应头、`/healthz`、`HEAD /api/hello`
+- 管理面：loopback 管理 API + `llmgw` CLI
+  - `status`、`config get|set|unset|reload`、`model list|show|enable|disable|pin|unpin|pins`
+  - `quota status`（如实返回 M4 未接入）、`agent list|snippet`、`decision tail`、`key list`
+  - 基线 `config.yaml` ⊕ `data/overrides.yaml` 分层，原子写入，校验失败回滚，审计日志
+- SIGHUP 与 CLI 共用的热加载（需重启项不被热采纳）
+
+**尚未实现**（按 DESIGN 路线图）：
+
+- M2 Anthropic Messages / Claude Code 专有端点与字段吸收
+- M3 OpenAI Responses / Codex（含 `previous_response_id` 会话状态）
+- M4 额度闸门（Redis Lua 预扣 / `remains` 同步 / 在线校准 / 冷却）、三维限流、
+  按 Agent 的并发隔离压测
+- P1 L1 缓存、上下文裁剪、Prometheus 指标、SQLite 用量明细
+- `config set --base`（保留注释的基线编辑）、`config diff`
+
+## 构建与运行
+
+需要 Go 1.23+（本机使用 `~/sdk/go1.27.4/go/bin/go`）。
+
+```bash
+go build -o llmgw ./cmd/llmgw
+go test -race ./...
+
+export GW_KEY_CLAUDE=sk-cc               # 可选：给每个 Agent 一个虚拟 Key
+export GATEWAY_API_KEY=sk-generic        # 至少一个虚拟 Key
+export DEEPSEEK_API_KEY=sk-...           # 上游按量 Key
+export MINIMAX_SUB_KEY=sk-...            # MiniMax 订阅 Key
+export MINIMAX_PAYG_KEY=sk-...           # MiniMax 按量 Key（额度耗尽后使用）
+
+./llmgw doctor -c configs/config.yaml
+./llmgw serve -c configs/config.yaml
+```
+
+未设置任何虚拟 Key 且 `server.allow_anonymous: false` 时网关拒绝启动。
+管理 API 仅在设置 `GW_ADMIN_TOKEN` 后启动（默认 `127.0.0.1:1007`）。
+
+## 客户端接入
+
+OpenAI 兼容客户端（WorkBuddy / Cline / OpenCode / Qwen Code 等）：
+
+```bash
+curl -sS http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" -H 'content-type: application/json' \
+  -d '{"model":"auto","stream":false,"max_tokens":64,
+       "messages":[{"role":"user","content":"只回复 OK"}]}'
+```
+
+- base_url 必须带 `/v1`；`model` 填 `auto` / `auto:strong` / `auto:cheap`。
+- 未预置的模型名默认按 `auto` 路由（`agents.unknown_model: route`），不会 404。
+- 单次请求固定模型：`-H "X-GW-Model: deepseek/deepseek-v4-pro"`，
+  或把 `model` 写成 `provider/model`。
+
+Anthropic 系客户端（Claude Code）所需的 `/v1/messages` 属于 M2，本版本尚未提供。
+`llmgw agent snippet codex` 生成的 Codex 片段依赖 M3 的 Responses 协议，当前仅作接入参考。
+
+## CLI 管理
+
+```bash
+export GW_ADMIN_TOKEN=...
+llmgw status
+llmgw model list
+llmgw model pin deepseek/deepseek-v4-pro --agent codex   # 持久 pin，立即生效
+llmgw model pins
+llmgw config set routing.alpha 0.75                      # 写 overrides 并热生效
+llmgw config get routing.mode
+llmgw agent snippet claude-code
+llmgw decision tail -n 20 --agent codex
+```
+
+退出码：0 成功、1 参数/校验错误、2 管理 API 不可达、3 未授权。
+
+## 代码结构
+
+```
+cmd/llmgw/             serve / version / doctor / 管理 CLI
+internal/config/       配置加载、校验、分层 overrides、原子快照
+internal/identity/     虚拟 Key 与认证头归一化
+internal/protocol/ir/  统一内部表示
+internal/protocol/chat Chat Completions 解码 / 编码 / SSE
+internal/provider/     上游 Chat Completions 客户端与错误分类
+internal/router/       别名与 pin 解析、复杂度、硬过滤、效用打分
+internal/cost/         峰谷定价与成本计算
+internal/health/       连续失败熔断与延迟窗口
+internal/agent/        Agent Profile 识别
+internal/server/       业务 HTTP 面与请求生命周期
+internal/admin/        loopback 管理 API 与审计
+internal/telemetry/    决策日志
+```
+
+## 已知限制
+
+- token 估算为启发式（CJK 按字、ASCII 按 4 字符），仅用于复杂度与预估值；
+  实际计费以响应 usage 为准。
+- 订阅额度闸门未启用：当前订阅模型按「额度内」处理，`MarginalCost=0`。
+- 上游额度耗尽类 429 的识别按关键词保守判断，M4 用真实响应校准。
+- 冻结前缀依赖上游自动前缀缓存，决策日志已记录 `cache_read_tokens`，尚未做稳定性断言。

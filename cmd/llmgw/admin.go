@@ -1,0 +1,658 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// exitError 携带 CLI 退出码：0 成功、1 参数/校验错误、2 服务不可达、3 未授权。
+type exitError struct {
+	Code int
+	Msg  string
+}
+
+func (e *exitError) Error() string { return e.Msg }
+
+type adminClient struct {
+	base  string
+	token string
+	http  *http.Client
+}
+
+func newAdminClient() (*adminClient, error) {
+	base := os.Getenv("GW_ADMIN_ADDR")
+	if base == "" {
+		base = "http://127.0.0.1:1007"
+	}
+	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+		base = "http://" + base
+	}
+	token := os.Getenv("GW_ADMIN_TOKEN")
+	if token == "" {
+		return nil, &exitError{Code: 3, Msg: "环境变量 GW_ADMIN_TOKEN 未设置"}
+	}
+	return &adminClient{base: strings.TrimRight(base, "/"), token: token, http: &http.Client{Timeout: 15 * time.Second}}, nil
+}
+
+func (c *adminClient) do(method, path string, body any) (json.RawMessage, error) {
+	var reader io.Reader
+	if body != nil {
+		data, err := json.Marshal(body)
+		if err != nil {
+			return nil, &exitError{Code: 1, Msg: err.Error()}
+		}
+		reader = bytes.NewReader(data)
+	}
+	req, err := http.NewRequest(method, c.base+path, reader)
+	if err != nil {
+		return nil, &exitError{Code: 1, Msg: err.Error()}
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, &exitError{Code: 2, Msg: fmt.Sprintf("管理 API 不可达（%s）: %v", c.base, err)}
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized:
+		return nil, &exitError{Code: 3, Msg: "管理 API 未授权：请检查 GW_ADMIN_TOKEN"}
+	case resp.StatusCode >= 400:
+		var e struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(data, &e)
+		msg := e.Error
+		if msg == "" {
+			msg = strings.TrimSpace(string(data))
+		}
+		return nil, &exitError{Code: 1, Msg: fmt.Sprintf("管理 API 返回 %d: %s", resp.StatusCode, msg)}
+	}
+	return data, nil
+}
+
+func cmdAdmin(args []string) error {
+	if len(args) == 0 {
+		usage()
+		return nil
+	}
+	switch args[0] {
+	case "status":
+		return cmdStatus(args[1:])
+	case "config":
+		return cmdConfig(args[1:])
+	case "model":
+		return cmdModel(args[1:])
+	case "quota":
+		return cmdQuota(args[1:])
+	case "agent":
+		return cmdAgent(args[1:])
+	case "decision":
+		return cmdDecision(args[1:])
+	case "key":
+		return cmdKey(args[1:])
+	}
+	return &exitError{Code: 1, Msg: "未知管理子命令: " + args[0]}
+}
+
+func cmdStatus(args []string) error {
+	jsonOut := hasFlag(args, "--json")
+	c, err := newAdminClient()
+	if err != nil {
+		return err
+	}
+	data, err := c.do(http.MethodGet, "/admin/status", nil)
+	if err != nil {
+		return err
+	}
+	if jsonOut {
+		return printJSON(data)
+	}
+	var st struct {
+		Version       string  `json:"version"`
+		UptimeSeconds int     `json:"uptime_seconds"`
+		RoutingMode   string  `json:"routing_mode"`
+		Alpha         float64 `json:"alpha"`
+		Models        struct {
+			Total         int `json:"total"`
+			StrongEnabled int `json:"strong_enabled"`
+			LightEnabled  int `json:"light_enabled"`
+		} `json:"models"`
+		Pins struct {
+			Global       string            `json:"global"`
+			ApplyToCheap bool              `json:"apply_to_cheap"`
+			Agents       map[string]string `json:"agents"`
+			Clients      map[string]string `json:"clients"`
+		} `json:"pins"`
+		Quota struct {
+			Available bool   `json:"available"`
+			Detail    string `json:"detail"`
+		} `json:"quota"`
+	}
+	if err := json.Unmarshal(data, &st); err != nil {
+		return &exitError{Code: 1, Msg: err.Error()}
+	}
+	fmt.Printf("版本: %s\n运行时长: %ds\n路由模式: %s（alpha=%.2f）\n", st.Version, st.UptimeSeconds, st.RoutingMode, st.Alpha)
+	fmt.Printf("模型: 共 %d 个，strong 启用 %d，light 启用 %d\n", st.Models.Total, st.Models.StrongEnabled, st.Models.LightEnabled)
+	fmt.Printf("全局 pin: %s（apply_to_cheap=%v）\n", orNone(st.Pins.Global), st.Pins.ApplyToCheap)
+	if len(st.Pins.Agents) > 0 {
+		fmt.Printf("Agent pin: %v\n", st.Pins.Agents)
+	}
+	if len(st.Pins.Clients) > 0 {
+		fmt.Printf("Key pin: %v\n", st.Pins.Clients)
+	}
+	fmt.Printf("额度: available=%v，%s\n", st.Quota.Available, st.Quota.Detail)
+	return nil
+}
+
+func cmdConfig(args []string) error {
+	if len(args) == 0 {
+		return &exitError{Code: 1, Msg: "用法: llmgw config get|set|unset|reload"}
+	}
+	c, err := newAdminClient()
+	if err != nil {
+		return err
+	}
+	switch args[0] {
+	case "get":
+		path := argOr(args, 1)
+		if path == "" {
+			return &exitError{Code: 1, Msg: "用法: llmgw config get <path>"}
+		}
+		data, err := c.do(http.MethodGet, "/admin/config?path="+url.QueryEscape(path), nil)
+		if err != nil {
+			return err
+		}
+		if hasFlag(args, "--json") {
+			return printJSON(data)
+		}
+		var resp struct {
+			Value any `json:"value"`
+		}
+		if err := json.Unmarshal(data, &resp); err != nil {
+			return &exitError{Code: 1, Msg: err.Error()}
+		}
+		fmt.Println(formatValue(resp.Value))
+		return nil
+	case "set":
+		path := argOr(args, 1)
+		raw := argOr(args, 2)
+		if path == "" || raw == "" {
+			return &exitError{Code: 1, Msg: "用法: llmgw config set <path> <value>"}
+		}
+		var value any
+		if err := yaml.Unmarshal([]byte(raw), &value); err != nil {
+			return &exitError{Code: 1, Msg: "value 解析失败: " + err.Error()}
+		}
+		persist := "override"
+		if hasFlag(args, "--base") {
+			persist = "base"
+		}
+		data, err := c.do(http.MethodPut, "/admin/config", map[string]any{
+			"path": path, "value": value, "persist": persist,
+		})
+		if err != nil {
+			return err
+		}
+		var resp struct {
+			RestartRequired bool `json:"restart_required"`
+		}
+		_ = json.Unmarshal(data, &resp)
+		if resp.RestartRequired {
+			fmt.Printf("已写入覆盖 %s=%v；该项需重启网关生效\n", path, value)
+		} else {
+			fmt.Printf("已写入覆盖 %s=%v，已热生效\n", path, value)
+		}
+		return nil
+	case "unset":
+		path := argOr(args, 1)
+		if path == "" {
+			return &exitError{Code: 1, Msg: "用法: llmgw config unset <path>"}
+		}
+		data, err := c.do(http.MethodDelete, "/admin/config?path="+url.QueryEscape(path), nil)
+		if err != nil {
+			return err
+		}
+		var resp struct {
+			Deleted         bool `json:"deleted"`
+			RestartRequired bool `json:"restart_required"`
+		}
+		_ = json.Unmarshal(data, &resp)
+		fmt.Printf("已删除覆盖 %s（存在=%v，需重启=%v）\n", path, resp.Deleted, resp.RestartRequired)
+		return nil
+	case "reload":
+		if _, err := c.do(http.MethodPost, "/admin/config/reload", map[string]any{}); err != nil {
+			return err
+		}
+		fmt.Println("配置已重新加载")
+		return nil
+	}
+	return &exitError{Code: 1, Msg: "未知 config 子命令: " + args[0]}
+}
+
+func cmdModel(args []string) error {
+	if len(args) == 0 {
+		return &exitError{Code: 1, Msg: "用法: llmgw model list|show|enable|disable|pin|unpin|pins"}
+	}
+	c, err := newAdminClient()
+	if err != nil {
+		return err
+	}
+	switch args[0] {
+	case "list":
+		data, err := c.do(http.MethodGet, "/admin/models", nil)
+		if err != nil {
+			return err
+		}
+		if hasFlag(args, "--json") {
+			return printJSON(data)
+		}
+		var resp struct {
+			Models []struct {
+				Ref          string   `json:"ref"`
+				Tier         string   `json:"tier"`
+				Quality      float64  `json:"quality"`
+				ContextLimit int      `json:"context_limit"`
+				Capabilities []string `json:"capabilities"`
+				Enabled      bool     `json:"enabled"`
+			} `json:"models"`
+		}
+		if err := json.Unmarshal(data, &resp); err != nil {
+			return &exitError{Code: 1, Msg: err.Error()}
+		}
+		fmt.Printf("%-28s %-6s %-7s %-10s %-6s %s\n", "REF", "TIER", "QUALITY", "CONTEXT", "ENABLED", "CAPABILITIES")
+		for _, m := range resp.Models {
+			fmt.Printf("%-28s %-6s %-7.2f %-10d %-6v %s\n",
+				m.Ref, m.Tier, m.Quality, m.ContextLimit, m.Enabled, strings.Join(m.Capabilities, ","))
+		}
+		return nil
+	case "show":
+		ref := argOr(args, 1)
+		if ref == "" {
+			return &exitError{Code: 1, Msg: "用法: llmgw model show <provider/model>"}
+		}
+		data, err := c.do(http.MethodGet, "/admin/models", nil)
+		if err != nil {
+			return err
+		}
+		var resp struct {
+			Models []json.RawMessage `json:"models"`
+		}
+		_ = json.Unmarshal(data, &resp)
+		for _, raw := range resp.Models {
+			var m map[string]any
+			_ = json.Unmarshal(raw, &m)
+			if m["ref"] == ref {
+				return printJSON(raw)
+			}
+		}
+		return &exitError{Code: 1, Msg: "模型不存在: " + ref}
+	case "enable", "disable":
+		ref := argOr(args, 1)
+		if ref == "" {
+			return &exitError{Code: 1, Msg: "用法: llmgw model enable|disable <provider/model>"}
+		}
+		provider, id, ok := strings.Cut(ref, "/")
+		if !ok {
+			return &exitError{Code: 1, Msg: "ref 必须是 provider/model"}
+		}
+		enabled := args[0] == "enable"
+		path := "/admin/models/" + url.PathEscape(provider) + "/" + url.PathEscape(id)
+		if _, err := c.do(http.MethodPost, path, map[string]any{"enabled": enabled}); err != nil {
+			return err
+		}
+		fmt.Printf("模型 %s 已%s\n", ref, map[bool]string{true: "启用", false: "停用"}[enabled])
+		return nil
+	case "pin":
+		ref := argOr(args, 1)
+		if ref == "" {
+			return &exitError{Code: 1, Msg: "用法: llmgw model pin <provider/model> [--agent NAME|--client NAME]"}
+		}
+		scope := "global"
+		if v := flagValue(args, "--agent"); v != "" {
+			scope = "agent:" + v
+		} else if v := flagValue(args, "--client"); v != "" {
+			scope = "client:" + v
+		}
+		if _, err := c.do(http.MethodPut, "/admin/pin", map[string]any{"scope": scope, "model": ref}); err != nil {
+			return err
+		}
+		fmt.Printf("已固定 %s（作用域 %s）\n", ref, scope)
+		return nil
+	case "unpin":
+		scope := "global"
+		if v := flagValue(args, "--agent"); v != "" {
+			scope = "agent:" + v
+		} else if v := flagValue(args, "--client"); v != "" {
+			scope = "client:" + v
+		}
+		if _, err := c.do(http.MethodDelete, "/admin/pin?scope="+url.QueryEscape(scope), nil); err != nil {
+			return err
+		}
+		fmt.Printf("已取消 pin（作用域 %s）\n", scope)
+		return nil
+	case "pins":
+		data, err := c.do(http.MethodGet, "/admin/pin", nil)
+		if err != nil {
+			return err
+		}
+		if hasFlag(args, "--json") {
+			return printJSON(data)
+		}
+		var pins struct {
+			Global       string            `json:"global"`
+			ApplyToCheap bool              `json:"apply_to_cheap"`
+			Agents       map[string]string `json:"agents"`
+			Clients      map[string]string `json:"clients"`
+		}
+		if err := json.Unmarshal(data, &pins); err != nil {
+			return &exitError{Code: 1, Msg: err.Error()}
+		}
+		fmt.Printf("global: %s（apply_to_cheap=%v）\n", orNone(pins.Global), pins.ApplyToCheap)
+		for name, pin := range pins.Agents {
+			fmt.Printf("agent %s: %s\n", name, pin)
+		}
+		for name, pin := range pins.Clients {
+			fmt.Printf("client %s: %s\n", name, pin)
+		}
+		return nil
+	}
+	return &exitError{Code: 1, Msg: "未知 model 子命令: " + args[0]}
+}
+
+func cmdQuota(args []string) error {
+	c, err := newAdminClient()
+	if err != nil {
+		return err
+	}
+	sub := "status"
+	if len(args) > 0 {
+		sub = args[0]
+	}
+	if sub != "status" {
+		return &exitError{Code: 1, Msg: "额度手动校准与冷却清除在 M4 接入（依赖 Redis 与 remains 同步）"}
+	}
+	data, err := c.do(http.MethodGet, "/admin/quota", nil)
+	if err != nil {
+		return err
+	}
+	if hasFlag(args, "--json") {
+		return printJSON(data)
+	}
+	var q struct {
+		Available bool   `json:"available"`
+		Detail    string `json:"detail"`
+	}
+	_ = json.Unmarshal(data, &q)
+	fmt.Printf("available=%v\n%s\n", q.Available, q.Detail)
+	return nil
+}
+
+func cmdAgent(args []string) error {
+	if len(args) == 0 {
+		return &exitError{Code: 1, Msg: "用法: llmgw agent list|snippet <name>"}
+	}
+	c, err := newAdminClient()
+	if err != nil {
+		return err
+	}
+	switch args[0] {
+	case "list":
+		data, err := c.do(http.MethodGet, "/admin/agents", nil)
+		if err != nil {
+			return err
+		}
+		if hasFlag(args, "--json") {
+			return printJSON(data)
+		}
+		var resp struct {
+			Profiles []struct {
+				Name        string `json:"name"`
+				Protocol    string `json:"protocol"`
+				BaseURLHint string `json:"base_url_hint"`
+				Pin         string `json:"pin"`
+			} `json:"profiles"`
+		}
+		if err := json.Unmarshal(data, &resp); err != nil {
+			return &exitError{Code: 1, Msg: err.Error()}
+		}
+		fmt.Printf("%-16s %-10s %-10s %s\n", "NAME", "PROTOCOL", "BASE_URL", "PIN")
+		for _, p := range resp.Profiles {
+			fmt.Printf("%-16s %-10s %-10s %s\n", p.Name, p.Protocol, p.BaseURLHint, orNone(p.Pin))
+		}
+		return nil
+	case "snippet":
+		name := argOr(args, 1)
+		if name == "" {
+			return &exitError{Code: 1, Msg: "用法: llmgw agent snippet <claude-code|codex|workbuddy|minimax-code|openai-generic>"}
+		}
+		return printSnippet(c, name)
+	}
+	return &exitError{Code: 1, Msg: "未知 agent 子命令: " + args[0]}
+}
+
+func printSnippet(c *adminClient, name string) error {
+	addr, err := getConfigValue(c, "server.addr")
+	if err != nil {
+		return err
+	}
+	origin := "http://" + addr
+	switch name {
+	case "claude-code":
+		fmt.Printf(`# 注意：/v1/messages 协议在 M2 实现，当前版本尚未提供
+export ANTHROPIC_BASE_URL=%s
+export ANTHROPIC_AUTH_TOKEN=<网关虚拟 Key>
+export ANTHROPIC_MODEL=auto
+export ANTHROPIC_DEFAULT_SONNET_MODEL=auto
+export ANTHROPIC_DEFAULT_OPUS_MODEL=auto
+export ANTHROPIC_DEFAULT_HAIKU_MODEL=auto:cheap
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+`, origin)
+	case "minimax-code":
+		fmt.Printf(`# 注意：/v1/messages 协议在 M2 实现，当前版本尚未提供
+export ANTHROPIC_BASE_URL=%s
+export ANTHROPIC_AUTH_TOKEN=<网关虚拟 Key>
+export ANTHROPIC_MODEL=auto
+export ANTHROPIC_DEFAULT_SONNET_MODEL=auto
+export ANTHROPIC_DEFAULT_OPUS_MODEL=auto
+export ANTHROPIC_DEFAULT_HAIKU_MODEL=auto:cheap
+`, origin)
+	case "codex":
+		fmt.Printf(`# 注意：/v1/responses 协议在 M3 实现，当前版本尚未提供
+# ~/.codex/config.toml（顶层字段必须写在所有 [表] 之前）
+model = "auto"
+model_provider = "gateway"
+
+[model_providers.gateway]
+name = "llmgw"
+base_url = "%s/v1"
+env_key = "GATEWAY_API_KEY"
+wire_api = "responses"
+`, origin)
+	case "workbuddy":
+		fmt.Printf(`WorkBuddy「添加模型」→ 自定义供应商（仅支持 OpenAI 兼容）:
+  base_url: %s/v1
+  api_key:  <网关虚拟 Key>
+  model:    auto
+`, origin)
+	default:
+		fmt.Printf(`OpenAI 兼容客户端配置:
+  base_url: %s/v1
+  api_key:  <网关虚拟 Key>
+  model:    auto
+`, origin)
+	}
+	return nil
+}
+
+func getConfigValue(c *adminClient, path string) (string, error) {
+	data, err := c.do(http.MethodGet, "/admin/config?path="+url.QueryEscape(path), nil)
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		Value any `json:"value"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return "", &exitError{Code: 1, Msg: err.Error()}
+	}
+	return fmt.Sprint(resp.Value), nil
+}
+
+func cmdDecision(args []string) error {
+	if len(args) > 0 && args[0] != "tail" {
+		return &exitError{Code: 1, Msg: "用法: llmgw decision tail [-n 20] [--agent NAME]"}
+	}
+	c, err := newAdminClient()
+	if err != nil {
+		return err
+	}
+	n := "20"
+	if v := flagValue(args, "-n"); v != "" {
+		n = v
+	}
+	agent := flagValue(args, "--agent")
+	path := "/admin/decisions?tail=" + url.QueryEscape(n)
+	if agent != "" {
+		path += "&agent=" + url.QueryEscape(agent)
+	}
+	data, err := c.do(http.MethodGet, path, nil)
+	if err != nil {
+		return err
+	}
+	if hasFlag(args, "--json") {
+		return printJSON(data)
+	}
+	var resp struct {
+		Decisions []struct {
+			TS             time.Time `json:"ts"`
+			RequestID      string    `json:"request_id"`
+			Agent          string    `json:"agent"`
+			RequestedModel string    `json:"requested_model"`
+			Status         string    `json:"status"`
+			Cost           float64   `json:"cost"`
+			InputTokens    int       `json:"input_tokens"`
+			OutputTokens   int       `json:"output_tokens"`
+			Decision       struct {
+				Model    string `json:"model"`
+				Provider string `json:"provider"`
+				Reason   string `json:"reason"`
+			} `json:"decision"`
+			Error string `json:"error"`
+		} `json:"decisions"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return &exitError{Code: 1, Msg: err.Error()}
+	}
+	for _, d := range resp.Decisions {
+		line := fmt.Sprintf("%s %-12s %-10s %s→%s/%s status=%s in=%d out=%d cost=%.4f",
+			d.TS.Format("15:04:05"), orNone(d.Agent), d.Status,
+			d.RequestedModel, d.Decision.Provider, d.Decision.Model,
+			d.Status, d.InputTokens, d.OutputTokens, d.Cost)
+		if d.Error != "" {
+			line += " err=" + d.Error
+		}
+		fmt.Println(line)
+	}
+	return nil
+}
+
+func cmdKey(args []string) error {
+	c, err := newAdminClient()
+	if err != nil {
+		return err
+	}
+	data, err := c.do(http.MethodGet, "/admin/keys", nil)
+	if err != nil {
+		return err
+	}
+	if hasFlag(args, "--json") {
+		return printJSON(data)
+	}
+	var resp struct {
+		Keys []struct {
+			Name string `json:"name"`
+			Env  string `json:"env"`
+			Pin  string `json:"pin"`
+		} `json:"keys"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return &exitError{Code: 1, Msg: err.Error()}
+	}
+	fmt.Printf("%-16s %-20s %s\n", "NAME", "ENV", "PIN")
+	for _, k := range resp.Keys {
+		fmt.Printf("%-16s %-20s %s\n", k.Name, k.Env, orNone(k.Pin))
+	}
+	return nil
+}
+
+func printJSON(data json.RawMessage) error {
+	var buf bytes.Buffer
+	if err := json.Indent(&buf, data, "", "  "); err != nil {
+		fmt.Println(string(data))
+		return nil
+	}
+	fmt.Println(buf.String())
+	return nil
+}
+
+func formatValue(v any) string {
+	switch t := v.(type) {
+	case string:
+		return t
+	default:
+		data, err := json.Marshal(v)
+		if err != nil {
+			return fmt.Sprint(v)
+		}
+		return string(data)
+	}
+}
+
+func hasFlag(args []string, name string) bool {
+	for _, a := range args {
+		if a == name {
+			return true
+		}
+	}
+	return false
+}
+
+func flagValue(args []string, name string) string {
+	for i, a := range args {
+		if a == name && i+1 < len(args) {
+			return args[i+1]
+		}
+		if strings.HasPrefix(a, name+"=") {
+			return strings.TrimPrefix(a, name+"=")
+		}
+	}
+	return ""
+}
+
+func argOr(args []string, i int) string {
+	if i < len(args) && !strings.HasPrefix(args[i], "-") {
+		return args[i]
+	}
+	return ""
+}
+
+func orNone(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}

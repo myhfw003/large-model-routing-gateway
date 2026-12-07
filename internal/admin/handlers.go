@@ -1,0 +1,566 @@
+package admin
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"gopkg.in/yaml.v3"
+
+	"github.com/yourorg/large-model-routing-gateway/internal/config"
+)
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	cfg := s.deps.Config.Get()
+	enabledStrong, enabledLight := 0, 0
+	for _, m := range cfg.Models {
+		if !m.IsEnabled() {
+			continue
+		}
+		switch m.Tier {
+		case config.TierStrong:
+			enabledStrong++
+		case config.TierLight:
+			enabledLight++
+		}
+	}
+	writeAdminJSON(w, http.StatusOK, map[string]any{
+		"version":        s.deps.Version,
+		"uptime_seconds": int(time.Since(s.start).Seconds()),
+		"routing_mode":   cfg.Routing.Mode,
+		"alpha":          cfg.Routing.Alpha,
+		"models": map[string]any{
+			"total": len(cfg.Models), "strong_enabled": enabledStrong, "light_enabled": enabledLight,
+		},
+		"pins":         pinsView(cfg),
+		"breakers":     s.deps.Health.Snapshot(),
+		"decision_log": s.deps.DecisionsPath,
+		"admin_addr":   s.deps.AdminAddr,
+		"quota": map[string]any{
+			"available": false,
+			"detail":    "订阅额度闸门（§6）在 M4 接入；当前不做预扣、校准与冷却",
+		},
+	})
+}
+
+func (s *Server) handleConfigGet(w http.ResponseWriter, r *http.Request) {
+	cfg := s.deps.Config.Get()
+	m, err := config.ToMap(cfg)
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, "配置序列化失败")
+		return
+	}
+	path := r.URL.Query().Get("path")
+	if path == "" {
+		writeAdminJSON(w, http.StatusOK, m)
+		return
+	}
+	v, ok := config.GetPath(m, path)
+	if !ok {
+		writeAdminError(w, http.StatusNotFound, "路径不存在: "+path)
+		return
+	}
+	writeAdminJSON(w, http.StatusOK, map[string]any{"path": path, "value": v})
+}
+
+func (s *Server) handleConfigSet(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Path    string `json:"path"`
+		Value   any    `json:"value"`
+		Persist string `json:"persist"`
+	}
+	if err := s.decodeBody(r, &body); err != nil {
+		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if body.Path == "" {
+		writeAdminError(w, http.StatusBadRequest, "path 不能为空")
+		return
+	}
+	if body.Persist != "" && body.Persist != "override" {
+		writeAdminError(w, http.StatusNotImplemented, "persist=base 的注释保留编辑尚未实现，请使用 override")
+		return
+	}
+
+	overrides, err := config.ReadOverrides(s.deps.OverridesPath)
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := config.SetPath(overrides, body.Path, body.Value); err != nil {
+		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	restart := restartRequired(body.Path)
+	if err := s.commitOverrides(overrides, !restart); err != nil {
+		s.audit.write(auditEntry{
+			Remote: r.RemoteAddr, Command: "config set", Path: body.Path,
+			New: body.Value, Result: "失败", Error: err.Error(),
+		})
+		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.audit.write(auditEntry{
+		Remote: r.RemoteAddr, Command: "config set", Path: body.Path,
+		New: body.Value, Result: "成功",
+	})
+	writeAdminJSON(w, http.StatusOK, map[string]any{
+		"path": body.Path, "value": body.Value, "restart_required": restart,
+	})
+}
+
+func (s *Server) handleConfigDelete(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Query().Get("path")
+	if path == "" {
+		writeAdminError(w, http.StatusBadRequest, "path 不能为空")
+		return
+	}
+	overrides, err := config.ReadOverrides(s.deps.OverridesPath)
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	deleted, err := config.DeletePath(overrides, path)
+	if err != nil {
+		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	restart := restartRequired(path)
+	if err := s.commitOverrides(overrides, !restart); err != nil {
+		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.audit.write(auditEntry{
+		Remote: r.RemoteAddr, Command: "config unset", Path: path, Result: "成功",
+	})
+	writeAdminJSON(w, http.StatusOK, map[string]any{
+		"path": path, "deleted": deleted, "restart_required": restart,
+	})
+}
+
+func (s *Server) handleConfigReload(w http.ResponseWriter, r *http.Request) {
+	if err := s.deps.Reload(); err != nil {
+		s.audit.write(auditEntry{
+			Remote: r.RemoteAddr, Command: "config reload", Result: "失败", Error: err.Error(),
+		})
+		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.audit.write(auditEntry{Remote: r.RemoteAddr, Command: "config reload", Result: "成功"})
+	writeAdminJSON(w, http.StatusOK, map[string]any{"reloaded": true})
+}
+
+func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
+	cfg := s.deps.Config.Get()
+	type item struct {
+		Ref          string   `json:"ref"`
+		ID           string   `json:"id"`
+		Provider     string   `json:"provider"`
+		Tier         string   `json:"tier"`
+		Quality      float64  `json:"quality"`
+		Plan         string   `json:"plan,omitempty"`
+		ContextLimit int      `json:"context_limit"`
+		MaxOutput    int      `json:"max_output,omitempty"`
+		Capabilities []string `json:"capabilities,omitempty"`
+		Enabled      bool     `json:"enabled"`
+	}
+	out := make([]item, 0, len(cfg.Models))
+	for _, m := range cfg.Models {
+		out = append(out, item{
+			Ref: m.Ref(), ID: m.ID, Provider: m.Provider, Tier: m.Tier, Quality: m.Quality,
+			Plan: m.Plan, ContextLimit: m.ContextLimit, MaxOutput: m.MaxOutput,
+			Capabilities: m.Capabilities, Enabled: m.IsEnabled(),
+		})
+	}
+	writeAdminJSON(w, http.StatusOK, map[string]any{"models": out})
+}
+
+func (s *Server) handleModelToggle(w http.ResponseWriter, r *http.Request) {
+	provider := chi.URLParam(r, "provider")
+	id := chi.URLParam(r, "id")
+
+	var body struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := s.decodeBody(r, &body); err != nil {
+		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if body.Enabled == nil {
+		writeAdminError(w, http.StatusBadRequest, "enabled 必填")
+		return
+	}
+	cfg := s.deps.Config.Get()
+	if _, ok := cfg.ModelByRef(provider, id); !ok {
+		writeAdminError(w, http.StatusNotFound, "模型不存在: "+provider+"/"+id)
+		return
+	}
+
+	arr, err := toAnyList(cfg.Models)
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	for _, raw := range arr {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if m["id"] == id && m["provider"] == provider {
+			m["enabled"] = *body.Enabled
+		}
+	}
+
+	overrides, err := config.ReadOverrides(s.deps.OverridesPath)
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := config.SetPath(overrides, "models", arr); err != nil {
+		writeAdminError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := s.commitOverrides(overrides, true); err != nil {
+		s.audit.write(auditEntry{
+			Remote: r.RemoteAddr, Command: "model enable/disable", Path: provider + "/" + id,
+			New: *body.Enabled, Result: "失败", Error: err.Error(),
+		})
+		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.audit.write(auditEntry{
+		Remote: r.RemoteAddr, Command: "model enable/disable", Path: provider + "/" + id,
+		New: *body.Enabled, Result: "成功",
+	})
+	writeAdminJSON(w, http.StatusOK, map[string]any{
+		"ref": provider + "/" + id, "enabled": *body.Enabled,
+	})
+}
+
+func (s *Server) handlePinGet(w http.ResponseWriter, r *http.Request) {
+	writeAdminJSON(w, http.StatusOK, pinsView(s.deps.Config.Get()))
+}
+
+func (s *Server) handlePinSet(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Scope string `json:"scope"`
+		Model string `json:"model"`
+	}
+	if err := s.decodeBody(r, &body); err != nil {
+		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if body.Model == "" {
+		writeAdminError(w, http.StatusBadRequest, "model 不能为空；取消固定请用 DELETE")
+		return
+	}
+	if err := s.setPin(body.Scope, body.Model); err != nil {
+		s.audit.write(auditEntry{
+			Remote: r.RemoteAddr, Command: "pin set", Path: body.Scope,
+			New: body.Model, Result: "失败", Error: err.Error(),
+		})
+		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.audit.write(auditEntry{
+		Remote: r.RemoteAddr, Command: "pin set", Path: body.Scope,
+		New: body.Model, Result: "成功",
+	})
+	writeAdminJSON(w, http.StatusOK, pinResult(s.deps.Config.Get()))
+}
+
+func (s *Server) handlePinDelete(w http.ResponseWriter, r *http.Request) {
+	scope := r.URL.Query().Get("scope")
+	if scope == "" {
+		writeAdminError(w, http.StatusBadRequest, "scope 不能为空")
+		return
+	}
+	if err := s.setPin(scope, ""); err != nil {
+		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.audit.write(auditEntry{
+		Remote: r.RemoteAddr, Command: "pin delete", Path: scope, Result: "成功",
+	})
+	writeAdminJSON(w, http.StatusOK, pinResult(s.deps.Config.Get()))
+}
+
+func (s *Server) setPin(scope, model string) error {
+	cfg := s.deps.Config.Get()
+	if model != "" {
+		provider, id, ok := config.ParseRef(model)
+		if !ok {
+			return fmt.Errorf("model 必须是 provider/model 形式")
+		}
+		if _, ok := cfg.ModelByRef(provider, id); !ok {
+			return fmt.Errorf("模型 %s 不在模型池里", model)
+		}
+	}
+
+	overrides, err := config.ReadOverrides(s.deps.OverridesPath)
+	if err != nil {
+		return err
+	}
+
+	switch {
+	case scope == "global":
+		if err := config.SetPath(overrides, "routing.pin.model", model); err != nil {
+			return err
+		}
+	case strings.HasPrefix(scope, "agent:"):
+		name := strings.TrimPrefix(scope, "agent:")
+		arr, err := toAnyList(cfg.Agents.Profiles)
+		if err != nil {
+			return err
+		}
+		found := false
+		for _, raw := range arr {
+			m, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if m["name"] == name {
+				m["pin"] = model
+				found = true
+			}
+		}
+		if !found {
+			return fmt.Errorf("Agent Profile %q 不存在", name)
+		}
+		if err := config.SetPath(overrides, "agents.profiles", arr); err != nil {
+			return err
+		}
+	case strings.HasPrefix(scope, "client:"):
+		name := strings.TrimPrefix(scope, "client:")
+		arr, err := toAnyList(cfg.Server.APIKeys)
+		if err != nil {
+			return err
+		}
+		found := false
+		for _, raw := range arr {
+			m, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if m["name"] == name {
+				m["pin"] = model
+				found = true
+			}
+		}
+		if !found {
+			return fmt.Errorf("虚拟 Key %q 不存在", name)
+		}
+		if err := config.SetPath(overrides, "server.api_keys", arr); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("scope 必须是 global / agent:<name> / client:<name>")
+	}
+	return s.commitOverrides(overrides, true)
+}
+
+func (s *Server) handleQuota(w http.ResponseWriter, r *http.Request) {
+	writeAdminJSON(w, http.StatusOK, map[string]any{
+		"available": false,
+		"detail":    "订阅额度闸门（§6）在 M4 接入；当前不做预扣、在线校准与冷却",
+	})
+}
+
+func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
+	cfg := s.deps.Config.Get()
+	type item struct {
+		Name         string          `json:"name"`
+		Protocol     string          `json:"protocol"`
+		BaseURLHint  string          `json:"base_url_hint"`
+		Pin          string          `json:"pin,omitempty"`
+		Features     map[string]bool `json:"features,omitempty"`
+		DefaultHints config.Hints    `json:"default_hints"`
+	}
+	out := make([]item, 0, len(cfg.Agents.Profiles))
+	for _, p := range cfg.Agents.Profiles {
+		out = append(out, item{
+			Name: p.Name, Protocol: p.Protocol, BaseURLHint: p.BaseURLHint,
+			Pin: p.Pin, Features: p.Features, DefaultHints: p.DefaultHints,
+		})
+	}
+	writeAdminJSON(w, http.StatusOK, map[string]any{"profiles": out})
+}
+
+func (s *Server) handleDecisions(w http.ResponseWriter, r *http.Request) {
+	tail := 20
+	if v := r.URL.Query().Get("tail"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			tail = n
+		}
+	}
+	if tail > 500 {
+		tail = 500
+	}
+	agent := r.URL.Query().Get("agent")
+
+	records, err := tailDecisionLog(s.deps.DecisionsPath, tail, agent)
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeAdminJSON(w, http.StatusOK, map[string]any{"decisions": records})
+}
+
+func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request) {
+	cfg := s.deps.Config.Get()
+	type item struct {
+		Name string `json:"name"`
+		Env  string `json:"env"`
+		Pin  string `json:"pin,omitempty"`
+	}
+	out := make([]item, 0, len(cfg.Server.APIKeys))
+	for _, k := range cfg.Server.APIKeys {
+		out = append(out, item{Name: k.Name, Env: k.Env, Pin: k.Pin})
+	}
+	writeAdminJSON(w, http.StatusOK, map[string]any{"keys": out})
+}
+
+// --- 辅助 ---
+
+func pinsView(cfg *config.Config) map[string]any {
+	agents := map[string]string{}
+	for _, p := range cfg.Agents.Profiles {
+		if p.Pin != "" {
+			agents[p.Name] = p.Pin
+		}
+	}
+	clients := map[string]string{}
+	for _, k := range cfg.Server.APIKeys {
+		if k.Pin != "" {
+			clients[k.Name] = k.Pin
+		}
+	}
+	global := cfg.Routing.Pin.Model
+	return map[string]any{
+		"global":         global,
+		"apply_to_cheap": cfg.Routing.Pin.ApplyToCheap,
+		"agents":         agents,
+		"clients":        clients,
+	}
+}
+
+func pinResult(cfg *config.Config) map[string]any { return pinsView(cfg) }
+
+// commitOverrides 串行写覆盖文件；apply=true 时触发热加载，失败回滚文件。
+func (s *Server) commitOverrides(overrides map[string]any, apply bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	old, oldErr := os.ReadFile(s.deps.OverridesPath)
+	existed := oldErr == nil
+	if oldErr != nil && !errors.Is(oldErr, os.ErrNotExist) {
+		return oldErr
+	}
+
+	if err := config.WriteOverrides(s.deps.OverridesPath, overrides); err != nil {
+		return err
+	}
+	if !apply {
+		return nil
+	}
+	if err := s.deps.Reload(); err != nil {
+		if existed {
+			_ = os.WriteFile(s.deps.OverridesPath, old, 0o644)
+		} else {
+			_ = os.Remove(s.deps.OverridesPath)
+		}
+		return err
+	}
+	return nil
+}
+
+// restartRequired 判断设置是否属于「写入覆盖但需重启才生效」（§10.4）。
+func restartRequired(path string) bool {
+	for _, prefix := range []string{
+		"server.addr", "admin.addr", "admin.token_env", "admin.overrides_file",
+		"redis.", "protocols.", "telemetry.decision_log",
+	} {
+		if path == prefix || strings.HasPrefix(path, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func toAnyList(v any) ([]any, error) {
+	data, err := yaml.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	var out []any
+	if err := yaml.Unmarshal(data, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func tailDecisionLog(path string, tail int, agent string) ([]map[string]any, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return []map[string]any{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	out := make([]map[string]any, 0, tail)
+	for i := len(lines) - 1; i >= 0 && len(out) < tail; i-- {
+		if strings.TrimSpace(lines[i]) == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(lines[i]), &rec); err != nil {
+			continue
+		}
+		if agent != "" && rec["agent"] != agent {
+			continue
+		}
+		out = append(out, rec)
+	}
+	// 反转回时间正序。
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, nil
+}
+
+func (s *Server) decodeBody(r *http.Request, dst any) error {
+	limit := s.deps.Config.Get().Admin.MaxBodyBytes
+	if limit <= 0 {
+		limit = 1 << 20
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	if err != nil {
+		return fmt.Errorf("请求体读取失败: %w", err)
+	}
+	if int64(len(body)) > limit {
+		return fmt.Errorf("请求体超过 %d 字节上限", limit)
+	}
+	if len(body) == 0 {
+		return fmt.Errorf("请求体不能为空")
+	}
+	return json.Unmarshal(body, dst)
+}
+
+func writeAdminJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeAdminError(w http.ResponseWriter, status int, msg string) {
+	writeAdminJSON(w, status, map[string]any{"error": msg})
+}

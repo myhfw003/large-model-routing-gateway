@@ -1,0 +1,612 @@
+package provider
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/yourorg/large-model-routing-gateway/internal/protocol/ir"
+)
+
+// UpstreamError 是上游返回的非 2xx 响应，保留状态码与原始 body 供错误映射和分类。
+type UpstreamError struct {
+	Status     int
+	Body       []byte
+	RetryAfter time.Duration
+}
+
+func (e *UpstreamError) Error() string {
+	return fmt.Sprintf("上游返回 %d: %s", e.Status, truncate(e.Body, 300))
+}
+
+// IsRetryable 判断错误是否值得换渠道重试：只重试未产出输出 token 的失败（§5.6）。
+func IsRetryable(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ue *UpstreamError
+	if errors.As(err, &ue) {
+		if ue.Status == http.StatusTooManyRequests || ue.Status == http.StatusRequestTimeout {
+			return true
+		}
+		return ue.Status >= 500
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	// 连接失败、读超时等网络错误。
+	return true
+}
+
+// IsQuotaExhausted 判断 429 是否属于套餐额度耗尽（不重试、应标记冷却）。
+// M0 尚未拿到两家厂商的额度耗尽错误体，先按关键词保守识别，M4 用真实响应校准。
+func IsQuotaExhausted(err error) bool {
+	var ue *UpstreamError
+	if !errors.As(err, &ue) || ue.Status != http.StatusTooManyRequests {
+		return false
+	}
+	body := strings.ToLower(string(ue.Body))
+	for _, kw := range []string{"insufficient_quota", "quota_exhausted", "额度不足", "余额不足", "usage limit"} {
+		if strings.Contains(body, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// Chat 执行一次非流式上游调用。
+func (r *Registry) Chat(ctx context.Context, up *Upstream, req *ir.Request) (*ir.Response, error) {
+	body, err := r.post(ctx, up, req, false)
+	if err != nil {
+		return nil, err
+	}
+	defer body.Close()
+
+	var out responseJSON
+	if err := json.NewDecoder(body).Decode(&out); err != nil {
+		return nil, fmt.Errorf("解析上游响应: %w", err)
+	}
+	if len(out.Choices) == 0 {
+		return nil, fmt.Errorf("上游响应没有 choices")
+	}
+	return responseFromJSON(&out), nil
+}
+
+// ChatStream 执行一次流式上游调用，返回 IR 事件通道。
+// 通道由后台 goroutine 关闭；调用方取消 ctx 即可中止上游读取。
+func (r *Registry) ChatStream(ctx context.Context, up *Upstream, req *ir.Request) (<-chan ir.Event, error) {
+	body, err := r.post(ctx, up, req, true)
+	if err != nil {
+		return nil, err
+	}
+
+	ch := make(chan ir.Event, 16)
+	go func() {
+		defer close(ch)
+		defer body.Close()
+
+		send := func(ev ir.Event) bool {
+			select {
+			case ch <- ev:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+
+		if !send(ir.Event{Kind: ir.EventStart}) {
+			return
+		}
+
+		scanner := bufio.NewScanner(body)
+		scanner.Buffer(make([]byte, 64*1024), 4<<20)
+
+		var data strings.Builder
+		finish := ""
+
+		dispatch := func(payload string) bool {
+			payload = strings.TrimSpace(payload)
+			if payload == "" {
+				return true
+			}
+			if payload == "[DONE]" {
+				return false
+			}
+			var chunk streamResponseJSON
+			if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+				return send(ir.Event{Kind: ir.EventError, Err: fmt.Errorf("解析上游 SSE: %w", err)})
+			}
+			if chunk.Error != nil {
+				return send(ir.Event{Kind: ir.EventError, Err: fmt.Errorf("上游流式错误: %s", chunk.Error.Message)})
+			}
+			if chunk.Usage != nil {
+				u := chunk.Usage.toIR()
+				if !send(ir.Event{Kind: ir.EventUsage, Usage: &u}) {
+					return false
+				}
+			}
+			if len(chunk.Choices) == 0 {
+				return true
+			}
+			choice := chunk.Choices[0]
+			if choice.Delta.Content != nil && *choice.Delta.Content != "" {
+				if !send(ir.Event{Kind: ir.EventTextDelta, Text: *choice.Delta.Content}) {
+					return false
+				}
+			}
+			if choice.Delta.ReasoningContent != nil && *choice.Delta.ReasoningContent != "" {
+				if !send(ir.Event{Kind: ir.EventThinkDelta, Text: *choice.Delta.ReasoningContent}) {
+					return false
+				}
+			}
+			for _, tc := range choice.Delta.ToolCalls {
+				if !send(ir.Event{
+					Kind:       ir.EventToolDelta,
+					ToolIndex:  tc.Index,
+					ToolCallID: tc.ID,
+					ToolName:   tc.Function.Name,
+					ArgsDelta:  tc.Function.Arguments,
+				}) {
+					return false
+				}
+			}
+			if choice.FinishReason != nil && *choice.FinishReason != "" {
+				finish = toIRFinish(*choice.FinishReason)
+			}
+			return true
+		}
+
+		for scanner.Scan() {
+			line := scanner.Text()
+			switch {
+			case line == "":
+				if !dispatch(data.String()) {
+					data.Reset()
+					goto finished
+				}
+				data.Reset()
+			case strings.HasPrefix(line, ":"):
+				// 上游注释行就是 ping；必须立即转交，不能缓冲（§4.5）。
+				if !send(ir.Event{Kind: ir.EventPing}) {
+					return
+				}
+			case strings.HasPrefix(line, "data:"):
+				if data.Len() > 0 {
+					data.WriteByte('\n')
+				}
+				data.WriteString(strings.TrimPrefix(line, "data:"))
+			}
+		}
+		if data.Len() > 0 {
+			dispatch(data.String())
+		}
+		if err := scanner.Err(); err != nil {
+			send(ir.Event{Kind: ir.EventError, Err: fmt.Errorf("读取上游流: %w", err)})
+			return
+		}
+	finished:
+		if finish == "" {
+			finish = ir.FinishStop
+		}
+		send(ir.Event{Kind: ir.EventDone, FinishReason: finish})
+	}()
+
+	return ch, nil
+}
+
+func (r *Registry) post(ctx context.Context, up *Upstream, req *ir.Request, stream bool) (io.ReadCloser, error) {
+	body, err := buildRequestBody(up.Model, req, stream)
+	if err != nil {
+		return nil, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, up.BaseURL+"/chat/completions", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Authorization", "Bearer "+up.APIKey)
+	httpReq.Header.Set("Accept", "text/event-stream, application/json")
+	// 注意：X-GW-* 是网关控制头，绝不转发上游（§5.7）。
+
+	resp, err := r.client.Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		defer resp.Body.Close()
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		return nil, &UpstreamError{
+			Status:     resp.StatusCode,
+			Body:       errBody,
+			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
+		}
+	}
+	return resp.Body, nil
+}
+
+func parseRetryAfter(v string) time.Duration {
+	if v == "" {
+		return 0
+	}
+	if secs, err := time.ParseDuration(v + "s"); err == nil {
+		return secs
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		if d := time.Until(t); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+// --- 请求构造 ---
+
+type upstreamRequest struct {
+	Model           string            `json:"model"`
+	Messages        []upstreamMessage `json:"messages"`
+	Tools           []upstreamTool    `json:"tools,omitempty"`
+	Temperature     *float64          `json:"temperature,omitempty"`
+	TopP            *float64          `json:"top_p,omitempty"`
+	MaxTokens       int               `json:"max_tokens,omitempty"`
+	Stop            []string          `json:"stop,omitempty"`
+	ResponseFormat  *responseFormat   `json:"response_format,omitempty"`
+	ReasoningEffort string            `json:"reasoning_effort,omitempty"`
+	Stream          bool              `json:"stream,omitempty"`
+	StreamOptions   *streamOptions    `json:"stream_options,omitempty"`
+}
+
+type responseFormat struct {
+	Type string `json:"type"`
+}
+
+type streamOptions struct {
+	IncludeUsage bool `json:"include_usage"`
+}
+
+type upstreamMessage struct {
+	Role       string             `json:"role"`
+	Content    any                `json:"content,omitempty"`
+	Name       string             `json:"name,omitempty"`
+	ToolCalls  []upstreamToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string             `json:"tool_call_id,omitempty"`
+}
+
+type upstreamToolCall struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+type upstreamTool struct {
+	Type     string `json:"type"`
+	Function struct {
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		Parameters  json.RawMessage `json:"parameters"`
+	} `json:"function"`
+}
+
+type contentPart struct {
+	Type     string          `json:"type"`
+	Text     string          `json:"text,omitempty"`
+	ImageURL *imageURLObject `json:"image_url,omitempty"`
+}
+
+type imageURLObject struct {
+	URL string `json:"url"`
+}
+
+func buildRequestBody(model string, req *ir.Request, stream bool) ([]byte, error) {
+	out := upstreamRequest{
+		Model:    model,
+		Messages: upstreamMessages(req),
+		Stream:   stream,
+	}
+	if req.Params.Temperature != nil {
+		out.Temperature = req.Params.Temperature
+	}
+	if req.Params.TopP != nil {
+		out.TopP = req.Params.TopP
+	}
+	out.MaxTokens = req.Params.MaxOutputTokens
+	out.Stop = req.Params.StopSequences
+	if req.Params.JSONMode {
+		out.ResponseFormat = &responseFormat{Type: "json_object"}
+	}
+	out.ReasoningEffort = upstreamEffort(req)
+	if stream {
+		out.StreamOptions = &streamOptions{IncludeUsage: true}
+	}
+	for _, t := range req.Tools {
+		params := t.Parameters
+		if !json.Valid(params) {
+			params = json.RawMessage(`{"type":"object","properties":{}}`)
+		}
+		var ut upstreamTool
+		ut.Type = "function"
+		ut.Function.Name = t.Name
+		ut.Function.Description = t.Description
+		ut.Function.Parameters = params
+		out.Tools = append(out.Tools, ut)
+	}
+	return json.Marshal(out)
+}
+
+// upstreamEffort 把 Anthropic thinking 预算映射为 reasoning_effort。
+func upstreamEffort(req *ir.Request) string {
+	if e := req.Params.ReasoningEffort; e != "" {
+		return e
+	}
+	if req.Params.ThinkingType == "" || req.Params.ThinkingType == "disabled" {
+		return ""
+	}
+	switch b := req.Params.ThinkingBudget; {
+	case b >= 32768:
+		return "high"
+	case b >= 8192:
+		return "medium"
+	case b > 0:
+		return "low"
+	default:
+		return "medium"
+	}
+}
+
+func upstreamMessages(req *ir.Request) []upstreamMessage {
+	out := make([]upstreamMessage, 0, len(req.System)+len(req.Messages)+1)
+	for _, p := range req.System {
+		text := p.Text
+		if text == "" {
+			continue
+		}
+		// system 数组逐项保留，不合并为单个字符串（§7 稳定前缀 / §4.11）。
+		out = append(out, upstreamMessage{Role: "system", Content: text})
+	}
+
+	for _, m := range req.Messages {
+		switch m.Role {
+		case ir.RoleUser, ir.RoleSystem:
+			// 对话中段的 system（Claude Code 提醒）转成 user 前缀。
+			role := "user"
+			out = append(out, upstreamMessage{
+				Role:    role,
+				Content: userContent(m.Parts),
+				Name:    m.Name,
+			})
+		case ir.RoleAssistant:
+			msg := upstreamMessage{Role: "assistant", Name: m.Name}
+			var text strings.Builder
+			for _, p := range m.Parts {
+				switch p.Kind {
+				case ir.PartText:
+					text.WriteString(p.Text)
+				case ir.PartThinking:
+					// 历史 thinking 整块剥离：签名无法由非 Anthropic 上游验证（§4.11）。
+				case ir.PartToolUse:
+					var tc upstreamToolCall
+					tc.ID = p.ToolCallID
+					tc.Type = "function"
+					tc.Function.Name = p.ToolName
+					tc.Function.Arguments = argumentString(p.Input)
+					msg.ToolCalls = append(msg.ToolCalls, tc)
+				}
+			}
+			msg.Content = text.String()
+			if msg.Content == "" && len(msg.ToolCalls) == 0 {
+				continue
+			}
+			out = append(out, msg)
+		case ir.RoleTool:
+			for _, p := range m.Parts {
+				if p.Kind != ir.PartToolResult {
+					continue
+				}
+				out = append(out, upstreamMessage{
+					Role:       "tool",
+					ToolCallID: p.ToolCallID,
+					Content:    rawToText(p.Output),
+				})
+			}
+		}
+	}
+	return out
+}
+
+func userContent(parts []ir.Part) any {
+	if len(parts) == 0 {
+		return ""
+	}
+	hasImage := false
+	for _, p := range parts {
+		if p.Kind == ir.PartImage {
+			hasImage = true
+			break
+		}
+	}
+	if !hasImage {
+		var b strings.Builder
+		for _, p := range parts {
+			b.WriteString(p.Text)
+		}
+		return b.String()
+	}
+
+	out := make([]contentPart, 0, len(parts))
+	for _, p := range parts {
+		switch p.Kind {
+		case ir.PartText:
+			out = append(out, contentPart{Type: "text", Text: p.Text})
+		case ir.PartImage:
+			out = append(out, contentPart{
+				Type:     "image_url",
+				ImageURL: &imageURLObject{URL: imageSource(p)},
+			})
+		}
+	}
+	return out
+}
+
+func imageSource(p ir.Part) string {
+	if p.URL != "" {
+		return p.URL
+	}
+	media := p.MediaType
+	if media == "" {
+		media = "image/png"
+	}
+	return "data:" + media + ";base64," + base64.StdEncoding.EncodeToString(p.Data)
+}
+
+func argumentString(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return "{}"
+	}
+	return string(raw)
+}
+
+func rawToText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	switch raw[0] {
+	case '"':
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil {
+			return s
+		}
+	case '[':
+		var parts []contentPart
+		if err := json.Unmarshal(raw, &parts); err == nil {
+			var b strings.Builder
+			for _, p := range parts {
+				b.WriteString(p.Text)
+			}
+			return b.String()
+		}
+	}
+	return string(raw)
+}
+
+// --- 响应解析 ---
+
+type responseJSON struct {
+	Choices []struct {
+		Message struct {
+			Content          *string            `json:"content"`
+			ReasoningContent string             `json:"reasoning_content"`
+			ToolCalls        []upstreamToolCall `json:"tool_calls"`
+		} `json:"message"`
+		FinishReason string `json:"finish_reason"`
+	} `json:"choices"`
+	Usage usageJSON `json:"usage"`
+}
+
+type usageJSON struct {
+	PromptTokens         int `json:"prompt_tokens"`
+	CompletionTokens     int `json:"completion_tokens"`
+	TotalTokens          int `json:"total_tokens"`
+	PromptCacheHitTokens int `json:"prompt_cache_hit_tokens"`
+	PromptTokensDetails  *struct {
+		CachedTokens int `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+}
+
+func (u usageJSON) toIR() ir.Usage {
+	cached := u.PromptCacheHitTokens
+	if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens > cached {
+		cached = u.PromptTokensDetails.CachedTokens
+	}
+	return ir.Usage{
+		InputTokens:     u.PromptTokens,
+		OutputTokens:    u.CompletionTokens,
+		CacheReadTokens: cached,
+		TotalTokens:     u.TotalTokens,
+	}.Normalize()
+}
+
+func responseFromJSON(out *responseJSON) *ir.Response {
+	choice := out.Choices[0]
+	msg := ir.Message{Role: ir.RoleAssistant}
+	if choice.Message.Content != nil && *choice.Message.Content != "" {
+		msg.Parts = append(msg.Parts, ir.Part{Kind: ir.PartText, Text: *choice.Message.Content})
+	}
+	if choice.Message.ReasoningContent != "" {
+		msg.Parts = append(msg.Parts, ir.Part{Kind: ir.PartThinking, Text: choice.Message.ReasoningContent})
+	}
+	for _, tc := range choice.Message.ToolCalls {
+		msg.Parts = append(msg.Parts, ir.Part{
+			Kind:       ir.PartToolUse,
+			ToolCallID: tc.ID,
+			ToolName:   tc.Function.Name,
+			Input:      normalizeArgs(tc.Function.Arguments),
+		})
+	}
+	return &ir.Response{
+		Messages:     []ir.Message{msg},
+		Usage:        out.Usage.toIR(),
+		FinishReason: toIRFinish(choice.FinishReason),
+	}
+}
+
+func normalizeArgs(args string) json.RawMessage {
+	if json.Valid([]byte(args)) && args != "" {
+		return json.RawMessage(args)
+	}
+	quoted, _ := json.Marshal(args)
+	return quoted
+}
+
+func toIRFinish(reason string) string {
+	switch reason {
+	case "tool_calls":
+		return ir.FinishToolUse
+	case "length":
+		return ir.FinishMaxTokens
+	case "content_filter":
+		return ir.FinishContent
+	default:
+		return ir.FinishStop
+	}
+}
+
+type streamResponseJSON struct {
+	Choices []struct {
+		Delta struct {
+			Content          *string `json:"content"`
+			ReasoningContent *string `json:"reasoning_content"`
+			ToolCalls        []struct {
+				Index    int    `json:"index"`
+				ID       string `json:"id"`
+				Type     string `json:"type"`
+				Function struct {
+					Name      string `json:"name"`
+					Arguments string `json:"arguments"`
+				} `json:"function"`
+			} `json:"tool_calls"`
+		} `json:"delta"`
+		FinishReason *string `json:"finish_reason"`
+	} `json:"choices"`
+	Usage *usageJSON `json:"usage"`
+	Error *struct {
+		Message string `json:"message"`
+		Type    string `json:"type"`
+	} `json:"error"`
+}
+
+func truncate(b []byte, n int) string {
+	if len(b) <= n {
+		return string(b)
+	}
+	return string(b[:n]) + "…"
+}

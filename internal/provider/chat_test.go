@@ -1,0 +1,248 @@
+package provider
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/yourorg/large-model-routing-gateway/internal/config"
+	"github.com/yourorg/large-model-routing-gateway/internal/protocol/ir"
+)
+
+func newTestRegistry(t *testing.T, url string) *Registry {
+	t.Helper()
+	cfg := &config.Config{Providers: map[string]config.ProviderConfig{
+		"deepseek": {BaseURL: url, APIKeyEnv: "DS_KEY"},
+	}}
+	reg, warnings := NewRegistry(cfg, func(k string) string {
+		if k == "DS_KEY" {
+			return "sk-test"
+		}
+		return ""
+	})
+	if len(warnings) != 0 {
+		t.Fatalf("不应有告警: %v", warnings)
+	}
+	return reg
+}
+
+func sampleRequest() *ir.Request {
+	temp := 0.3
+	return &ir.Request{
+		Model:       "auto",
+		ClientModel: "auto",
+		System:      []ir.Part{{Kind: ir.PartText, Text: "你是助手"}, {Kind: ir.PartText, Text: "遵守规则"}},
+		Messages: []ir.Message{
+			{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: "你好"}}},
+			{Role: ir.RoleAssistant, Parts: []ir.Part{
+				{Kind: ir.PartThinking, Text: "历史思考应被剥离"},
+				{Kind: ir.PartToolUse, ToolCallID: "c1", ToolName: "read", Input: json.RawMessage(`{"p":"a"}`)},
+			}},
+			{Role: ir.RoleTool, Parts: []ir.Part{{Kind: ir.PartToolResult, ToolCallID: "c1", Output: json.RawMessage(`"内容"`)}}},
+		},
+		Tools:  []ir.Tool{{Name: "read", Description: "读文件", Parameters: json.RawMessage(`{"type":"object"}`)}},
+		Params: ir.GenParams{Temperature: &temp, MaxOutputTokens: 64},
+	}
+}
+
+func TestChatNonStream(t *testing.T) {
+	var gotBody upstreamRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/chat/completions" {
+			t.Errorf("请求路径 = %q", r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer sk-test" {
+			t.Errorf("Authorization = %q", got)
+		}
+		if got := r.Header.Get("X-GW-Model"); got != "" {
+			t.Errorf("网关控制头不得转发上游，实际 %q", got)
+		}
+		data, _ := io.ReadAll(r.Body)
+		if err := json.Unmarshal(data, &gotBody); err != nil {
+			t.Errorf("请求体不是合法 JSON: %v", err)
+		}
+		io.WriteString(w, `{
+		  "choices":[{"message":{"role":"assistant","content":"你好呀","reasoning_content":"想一想",
+		    "tool_calls":[{"id":"c2","type":"function","function":{"name":"read","arguments":"{\"p\":\"b\"}"}}]},
+		    "finish_reason":"tool_calls"}],
+		  "usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120,
+		    "prompt_tokens_details":{"cached_tokens":40}}
+		}`)
+	}))
+	defer srv.Close()
+
+	reg := newTestRegistry(t, srv.URL)
+	up := &Upstream{Provider: "deepseek", BaseURL: srv.URL, APIKey: "sk-test", Model: "deepseek-v4-pro"}
+	resp, err := reg.Chat(context.Background(), up, sampleRequest())
+	if err != nil {
+		t.Fatalf("Chat() 报错: %v", err)
+	}
+
+	if gotBody.Model != "deepseek-v4-pro" || gotBody.Stream {
+		t.Errorf("上游请求字段错误: model=%q stream=%v", gotBody.Model, gotBody.Stream)
+	}
+	if len(gotBody.Messages) != 5 {
+		// 2 条 system + user + assistant + tool
+		t.Fatalf("上游消息数 = %d，期望 5: %+v", len(gotBody.Messages), gotBody.Messages)
+	}
+	if gotBody.Messages[0].Role != "system" || gotBody.Messages[1].Role != "system" {
+		t.Errorf("system 数组应逐项保留为独立消息: %+v", gotBody.Messages[:2])
+	}
+	assistant := gotBody.Messages[3]
+	if assistant.Role != "assistant" || len(assistant.ToolCalls) != 1 {
+		t.Errorf("assistant 转换错误: %+v", assistant)
+	}
+	if strings.Contains(fmt.Sprint(assistant), "历史思考") {
+		t.Error("历史 thinking 不得回写上游")
+	}
+	if tool := gotBody.Messages[4]; tool.Role != "tool" || tool.ToolCallID != "c1" || tool.Content != "内容" {
+		t.Errorf("tool 消息转换错误: %+v", tool)
+	}
+
+	if resp.FinishReason != ir.FinishToolUse {
+		t.Errorf("FinishReason = %q，期望 tool_use", resp.FinishReason)
+	}
+	if resp.Usage.CacheReadTokens != 40 || resp.Usage.InputTokens != 100 {
+		t.Errorf("usage 映射错误: %+v", resp.Usage)
+	}
+	parts := resp.Messages[0].Parts
+	if len(parts) != 3 || parts[0].Kind != ir.PartText || parts[1].Kind != ir.PartThinking || parts[2].Kind != ir.PartToolUse {
+		t.Errorf("响应内容映射错误: %+v", parts)
+	}
+}
+
+func TestChatStream(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in upstreamRequest
+		json.NewDecoder(r.Body).Decode(&in)
+		if !in.Stream || in.StreamOptions == nil || !in.StreamOptions.IncludeUsage {
+			t.Errorf("流式请求必须强制 include_usage: %+v", in.StreamOptions)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		lines := []string{
+			`: ping`,
+			"",
+			`data: {"choices":[{"delta":{"reasoning_content":"想"},"finish_reason":null}]}`,
+			"",
+			`data: {"choices":[{"delta":{"content":"你"},"finish_reason":null}]}`,
+			"",
+			`data: {"choices":[{"delta":{"content":"好"},"finish_reason":"stop"}]}`,
+			"",
+			`data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7,"prompt_cache_hit_tokens":3}}`,
+			"",
+			`data: [DONE]`,
+			"",
+		}
+		for _, line := range lines {
+			fmt.Fprintln(w, line)
+			flusher.Flush()
+		}
+	}))
+	defer srv.Close()
+
+	reg := newTestRegistry(t, srv.URL)
+	up := &Upstream{Provider: "deepseek", BaseURL: srv.URL, APIKey: "sk-test", Model: "deepseek-v4-pro"}
+	ch, err := reg.ChatStream(context.Background(), up, sampleRequest())
+	if err != nil {
+		t.Fatalf("ChatStream() 报错: %v", err)
+	}
+
+	var kinds []string
+	var text string
+	for ev := range ch {
+		if ev.Kind == ir.EventError {
+			t.Fatalf("流式错误: %v", ev.Err)
+		}
+		if ev.Kind == ir.EventUsage && ev.Usage.CacheReadTokens != 3 {
+			t.Errorf("流式 usage 缓存命中映射错误: %+v", ev.Usage)
+		}
+		if ev.Kind == ir.EventTextDelta {
+			text += ev.Text
+		}
+		kinds = append(kinds, ev.Kind)
+	}
+
+	want := []string{ir.EventStart, ir.EventPing, ir.EventThinkDelta, ir.EventTextDelta, ir.EventTextDelta, ir.EventUsage, ir.EventDone}
+	if strings.Join(kinds, ",") != strings.Join(want, ",") {
+		t.Errorf("事件序列 = %v，期望 %v", kinds, want)
+	}
+	if text != "你好" {
+		t.Errorf("文本拼接 = %q", text)
+	}
+}
+
+func TestUpstreamErrorClassification(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		io.WriteString(w, `{"error":"boom"}`)
+	}))
+	defer srv.Close()
+
+	reg := newTestRegistry(t, srv.URL)
+	up := &Upstream{Provider: "deepseek", BaseURL: srv.URL, APIKey: "sk-test", Model: "m"}
+	_, err := reg.Chat(context.Background(), up, sampleRequest())
+	if err == nil {
+		t.Fatal("应返回上游错误")
+	}
+	if !IsRetryable(err) {
+		t.Errorf("5xx 应可重试: %v", err)
+	}
+
+	quota := &UpstreamError{Status: 429, Body: []byte(`{"code":"insufficient_quota"}`)}
+	if !IsQuotaExhausted(quota) {
+		t.Error("额度耗尽类 429 应被识别")
+	}
+	limit := &UpstreamError{Status: 429, Body: []byte(`{"code":"rate_limit_exceeded"}`)}
+	if IsQuotaExhausted(limit) {
+		t.Error("普通限流 429 不应被识别为额度耗尽")
+	}
+	if !IsRetryable(limit) {
+		t.Error("普通限流 429 应可重试")
+	}
+}
+
+func TestRegistryKeySelection(t *testing.T) {
+	cfg := &config.Config{Providers: map[string]config.ProviderConfig{
+		"minimax": {
+			BaseURL:            "https://api.minimax.cn/v1",
+			SubscriptionKeyEnv: "MM_SUB",
+			PaygKeyEnv:         "MM_PAYG",
+		},
+	}}
+	reg, _ := NewRegistry(cfg, func(k string) string {
+		switch k {
+		case "MM_SUB":
+			return "sub-key"
+		case "MM_PAYG":
+			return "payg-key"
+		}
+		return ""
+	})
+	m := config.ModelConfig{ID: "MiniMax-M4", Provider: "minimax", Plan: "minimax_tokenplan_max"}
+
+	up, err := reg.UpstreamFor(m, true)
+	if err != nil || up.APIKey != "sub-key" {
+		t.Fatalf("订阅模型应使用订阅 Key: %+v, %v", up, err)
+	}
+	up, err = reg.UpstreamFor(m, false)
+	if err != nil || up.APIKey != "payg-key" {
+		t.Fatalf("按量调用应使用按量 Key: %+v, %v", up, err)
+	}
+
+	// 订阅 Key 缺失时必须报错，不能悄悄用按量 Key 顶替。
+	reg, _ = NewRegistry(cfg, func(k string) string {
+		if k == "MM_PAYG" {
+			return "payg-key"
+		}
+		return ""
+	})
+	if _, err := reg.UpstreamFor(m, true); err == nil {
+		t.Error("订阅 Key 缺失时应报错")
+	}
+}

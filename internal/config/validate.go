@@ -1,0 +1,248 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"strings"
+)
+
+// 路由模式。
+const (
+	// ModeStrongOnly 表示 P0 的质量优先模式：auto 等价 auto:strong。
+	ModeStrongOnly = "strong_only"
+	// ModeComplexity 表示按复杂度分档路由。
+	ModeComplexity = "complexity"
+)
+
+// 模型档位。
+const (
+	TierStrong = "strong"
+	TierLight  = "light"
+)
+
+// 未知模型名的处理方式。
+const (
+	UnknownRoute       = "route"
+	UnknownReject      = "reject"
+	UnknownPassthrough = "passthrough"
+)
+
+// 网关内置的三个路由档位别名。
+const (
+	AliasAuto       = "auto"
+	AliasAutoStrong = "auto:strong"
+	AliasAutoCheap  = "auto:cheap"
+)
+
+// IsAlias 判断一个模型名是否是内置档位别名。
+func IsAlias(name string) bool {
+	switch name {
+	case AliasAuto, AliasAutoStrong, AliasAutoCheap:
+		return true
+	}
+	return false
+}
+
+// Validate 做启动前的静态校验：引用完整性、取值范围、必填项。
+// 所有问题一次返回，方便一次改完。
+func (c *Config) Validate() error {
+	var errs []error
+	add := func(format string, args ...any) {
+		errs = append(errs, fmt.Errorf(format, args...))
+	}
+
+	if strings.TrimSpace(c.Server.Addr) == "" {
+		add("server.addr 不能为空")
+	}
+	if c.Server.MaxBodyBytes <= 0 {
+		add("server.max_body_bytes 必须大于 0")
+	}
+	if c.Server.FirstByteTimeout.Std() < 0 {
+		add("server.first_byte_timeout 不能为负")
+	}
+
+	if strings.TrimSpace(c.Admin.Addr) == "" {
+		add("admin.addr 不能为空")
+	} else if !c.Admin.AllowNonLoopback {
+		host, _, err := net.SplitHostPort(c.Admin.Addr)
+		if err != nil {
+			add("admin.addr 必须是 host:port 形式，当前为 %q", c.Admin.Addr)
+		} else if !isLoopbackHost(host) {
+			add("admin.addr 必须绑定回环地址（127.0.0.1 / ::1 / localhost）；" +
+				"确需非回环请显式设置 admin.allow_non_loopback: true")
+		}
+	}
+	if c.Admin.MaxBodyBytes <= 0 {
+		add("admin.max_body_bytes 必须大于 0")
+	}
+	if strings.TrimSpace(c.Admin.OverridesFile) == "" {
+		add("admin.overrides_file 不能为空")
+	}
+
+	if len(c.Models) == 0 {
+		add("models 不能为空")
+	}
+	seen := make(map[string]bool, len(c.Models))
+	for i, m := range c.Models {
+		where := fmt.Sprintf("models[%d]（id=%q）", i, m.ID)
+		if m.ID == "" {
+			add("%s: id 不能为空", where)
+			continue
+		}
+		if seen[m.ID] {
+			add("%s: id 重复", where)
+		}
+		seen[m.ID] = true
+		if _, ok := c.Providers[m.Provider]; !ok {
+			add("%s: provider %q 未在 providers 中声明", where, m.Provider)
+		}
+		if m.Tier != TierStrong && m.Tier != TierLight {
+			add("%s: tier 必须是 %q 或 %q", where, TierStrong, TierLight)
+		}
+		if m.Quality < 0 || m.Quality > 1 {
+			add("%s: quality 必须在 0 到 1 之间", where)
+		}
+		if m.ContextLimit <= 0 {
+			add("%s: context_limit 必须大于 0", where)
+		}
+		if m.Plan != "" {
+			if _, ok := c.Plans[m.Plan]; !ok {
+				add("%s: plan %q 未在 plans 中声明", where, m.Plan)
+			}
+		} else if _, ok := c.Pricing.Models[m.ID]; !ok {
+			add("%s: 按量模型必须在 pricing 下配置价格", where)
+		}
+	}
+
+	for _, pin := range []struct{ where, value string }{
+		{"routing.pin.model", c.Routing.Pin.Model},
+		{"routing.pin.on_quota_exhausted", c.Routing.Pin.OnQuotaExhausted},
+		{"routing.pin.on_unhealthy", c.Routing.Pin.OnUnhealthy},
+	} {
+		if pin.where == "routing.pin.model" {
+			if err := c.validatePinRef(pin.where, pin.value); err != nil {
+				add("%s", err)
+			}
+			continue
+		}
+		switch pin.value {
+		case "", "fail", "fallback":
+		default:
+			add("%s 必须是 fail 或 fallback，当前为 %q", pin.where, pin.value)
+		}
+	}
+	for i, k := range c.Server.APIKeys {
+		if err := c.validatePinRef(fmt.Sprintf("server.api_keys[%d]（name=%q）", i, k.Name), k.Pin); err != nil {
+			add("%s", err)
+		}
+	}
+	for i, p := range c.Agents.Profiles {
+		if err := c.validatePinRef(fmt.Sprintf("agents.profiles[%d]（name=%q）", i, p.Name), p.Pin); err != nil {
+			add("%s", err)
+		}
+	}
+
+	for name, p := range c.Providers {
+		u, err := url.Parse(p.BaseURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			add("providers.%s.base_url 必须是 http(s) 地址，当前为 %q", name, p.BaseURL)
+		}
+		if p.APIKeyEnv == "" && p.SubscriptionKeyEnv == "" && p.PaygKeyEnv == "" {
+			add("providers.%s: 至少要配置一个密钥环境变量", name)
+		}
+	}
+
+	switch c.Routing.Mode {
+	case ModeStrongOnly, ModeComplexity:
+	default:
+		add("routing.mode 必须是 %q 或 %q", ModeStrongOnly, ModeComplexity)
+	}
+	t := c.Routing.Complexity.Thresholds
+	if !(t.C0 > 0 && t.C0 < t.C1 && t.C1 <= 1) {
+		add("routing.complexity.thresholds 必须满足 0 < c0 < c1 <= 1")
+	}
+	w := c.Routing.Weights
+	if w.Quality < 0 || w.Cost < 0 || w.Subscription < 0 || w.Latency < 0 || w.Risk < 0 {
+		add("routing.weights 不能为负")
+	}
+	if c.Routing.MaxAttempts < 1 {
+		add("routing.max_attempts 必须大于等于 1")
+	}
+	for _, id := range c.Routing.Fallback {
+		if _, ok := c.ModelByID(id); !ok {
+			add("routing.fallback 中的 %q 不在模型池里", id)
+		}
+	}
+
+	switch c.Agents.UnknownModel {
+	case UnknownRoute, UnknownReject, UnknownPassthrough:
+	default:
+		add("agents.unknown_model 必须是 route / reject / passthrough")
+	}
+
+	for alias, target := range c.ModelAliases {
+		if IsAlias(target) {
+			continue
+		}
+		if _, ok := c.ModelByID(target); !ok {
+			add("model_aliases.%s 指向的 %q 既不是内置档位也不是模型池里的模型", alias, target)
+		}
+	}
+
+	for name, p := range c.Pricing.Models {
+		for label, price := range map[string]Price{"peak": p.Peak, "off": p.Off} {
+			if price.In < 0 || price.Out < 0 || price.CacheHit < 0 {
+				add("pricing.%s.%s 的价格不能为负", name, label)
+			}
+		}
+	}
+
+	for name, p := range c.Plans {
+		if p.Sync.Enabled {
+			u, err := url.Parse(p.Sync.URL)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				add("plans.%s.sync.url 必须是 http(s) 地址", name)
+			}
+			if p.Sync.KeyEnv == "" {
+				add("plans.%s.sync.key_env 不能为空", name)
+			}
+		}
+		if p.Window.SafetyPct < 0 || p.Window.SafetyPct > 100 {
+			add("plans.%s.window.safety_pct 必须在 0 到 100 之间", name)
+		}
+	}
+
+	if strings.TrimSpace(c.Telemetry.DecisionLog) == "" {
+		add("telemetry.decision_log 不能为空")
+	}
+
+	return errors.Join(errs...)
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// validatePinRef 校验 "provider/model" 形式的固定模型引用。
+func (c *Config) validatePinRef(where, value string) error {
+	if value == "" {
+		return nil
+	}
+	provider, id, ok := ParseRef(value)
+	if !ok {
+		return fmt.Errorf("%s 必须是 provider/model 形式，当前为 %q", where, value)
+	}
+	if _, ok := c.Providers[provider]; !ok {
+		return fmt.Errorf("%s 引用的厂商 %q 未在 providers 中声明", where, provider)
+	}
+	if _, ok := c.ModelByRef(provider, id); !ok {
+		return fmt.Errorf("%s 引用的模型 %q 不在模型池里", where, value)
+	}
+	return nil
+}

@@ -1,0 +1,353 @@
+// Package config 负责加载、校验并持有网关配置快照。
+//
+// 配置是网关唯一的「事实来源」：模型池、定价、额度、路由权重、协议开关都在这里。
+// 加载后的 *Config 视为不可变对象，热加载时整体替换快照（见 Store）。
+package config
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Duration 让 YAML 里的 "30s" / "720h" 能直接解析为 time.Duration。
+type Duration time.Duration
+
+// Std 转回标准库的 time.Duration。
+func (d Duration) Std() time.Duration { return time.Duration(d) }
+
+// UnmarshalYAML 实现 yaml.Unmarshaler。
+func (d *Duration) UnmarshalYAML(node *yaml.Node) error {
+	var s string
+	if err := node.Decode(&s); err != nil {
+		return fmt.Errorf("时长必须是字符串（如 30s、720h）: %w", err)
+	}
+	parsed, err := time.ParseDuration(s)
+	if err != nil {
+		return fmt.Errorf("无法解析时长 %q: %w", s, err)
+	}
+	*d = Duration(parsed)
+	return nil
+}
+
+// Config 是 config.yaml 的完整结构。
+type Config struct {
+	Server       ServerConfig              `yaml:"server"`
+	Admin        AdminConfig               `yaml:"admin"`
+	Isolation    IsolationConfig           `yaml:"isolation"`
+	Redis        RedisConfig               `yaml:"redis"`
+	Protocols    ProtocolsConfig           `yaml:"protocols"`
+	Agents       AgentsConfig              `yaml:"agents"`
+	ModelAliases map[string]string         `yaml:"model_aliases"`
+	Providers    map[string]ProviderConfig `yaml:"providers"`
+	Pricing      PricingConfig             `yaml:"pricing"`
+	Plans        map[string]PlanConfig     `yaml:"plans"`
+	Models       []ModelConfig             `yaml:"models"`
+	Routing      RoutingConfig             `yaml:"routing"`
+	Cache        CacheConfig               `yaml:"cache"`
+	Telemetry    TelemetryConfig           `yaml:"telemetry"`
+}
+
+// ServerConfig 是监听与接入参数。
+type ServerConfig struct {
+	Addr                 string   `yaml:"addr"`
+	ReadTimeout          Duration `yaml:"read_timeout"`
+	WriteTimeout         Duration `yaml:"write_timeout"`
+	FirstByteTimeout     Duration `yaml:"first_byte_timeout"`
+	MaxBodyBytes         int64    `yaml:"max_body_bytes"`
+	MaxConcurrentStreams int      `yaml:"max_concurrent_streams"`
+	AllowAnonymous       bool     `yaml:"allow_anonymous"`
+	APIKeys              []APIKey `yaml:"api_keys"`
+}
+
+// APIKey 是一个虚拟 Key 的声明。密钥本身只从环境变量读取，不落配置文件。
+type APIKey struct {
+	Name string `yaml:"name"`
+	Env  string `yaml:"env"`
+	Pin  string `yaml:"pin"` // 可选：该 Key 的请求固定到 provider/model（§5.7）
+}
+
+// AdminConfig 是管理面的监听与持久化参数（§10）。
+type AdminConfig struct {
+	Enabled          *bool  `yaml:"enabled"` // 省略视为启用；GW_ADMIN_TOKEN 未设置时仍不会启动
+	Addr             string `yaml:"addr"`
+	TokenEnv         string `yaml:"token_env"`
+	OverridesFile    string `yaml:"overrides_file"`
+	AuditLog         string `yaml:"audit_log"`
+	MaxBodyBytes     int64  `yaml:"max_body_bytes"`
+	AllowNonLoopback bool   `yaml:"allow_non_loopback"`
+}
+
+// AdminEnabled 判断管理面是否显式启用（默认启用）。
+func (a AdminConfig) AdminEnabled() bool { return a.Enabled == nil || *a.Enabled }
+
+// IsolationConfig 是多 Agent 并发共存相关的隔离参数（§4.14）。
+type IsolationConfig struct {
+	CacheKeyIncludeClient  bool         `yaml:"cache_key_include_client"`
+	ResponseStateNamespace string       `yaml:"response_state_namespace"`
+	Limits                 LimitsConfig `yaml:"limits"`
+}
+
+// LimitsConfig 是限流阈值。
+type LimitsConfig struct {
+	PerAgent AgentLimits  `yaml:"per_agent"`
+	Global   GlobalLimits `yaml:"global"`
+}
+
+// AgentLimits 是单 Agent 的限流阈值。
+type AgentLimits struct {
+	RPM        int `yaml:"rpm"`
+	TPM        int `yaml:"tpm"`
+	Concurrent int `yaml:"concurrent"`
+}
+
+// GlobalLimits 是全局限流阈值。
+type GlobalLimits struct {
+	Concurrent int `yaml:"concurrent"`
+}
+
+// RedisConfig 是 Redis 连接参数。地址与密码同样只从环境变量读取。
+type RedisConfig struct {
+	AddrEnv      string   `yaml:"addr_env"`
+	PasswordEnv  string   `yaml:"password_env"`
+	DB           int      `yaml:"db"`
+	PoolSize     int      `yaml:"pool_size"`
+	ResponsesTTL Duration `yaml:"responses_ttl"`
+}
+
+// ProtocolsConfig 是入站协议开关。
+type ProtocolsConfig struct {
+	ChatCompletions   ProtocolSwitch `yaml:"chat_completions"`
+	AnthropicMessages MessagesSwitch `yaml:"anthropic_messages"`
+	Responses         ProtocolSwitch `yaml:"responses"`
+}
+
+// ProtocolSwitch 是单个协议的开关。
+type ProtocolSwitch struct {
+	Enabled bool `yaml:"enabled"`
+}
+
+// MessagesSwitch 是 Anthropic Messages 协议开关，附带版本头。
+type MessagesSwitch struct {
+	Enabled bool   `yaml:"enabled"`
+	Version string `yaml:"version"`
+}
+
+// AgentsConfig 是 Agent 兼容层的全局参数。
+type AgentsConfig struct {
+	IdentifyHeader string         `yaml:"identify_header"`
+	UnknownModel   string         `yaml:"unknown_model"`
+	AuthHeaders    []string       `yaml:"auth_headers"`
+	Profiles       []AgentProfile `yaml:"profiles"`
+}
+
+// AgentProfile 描述一类客户端的协议、识别方式与默认路由偏好（§4.8）。
+type AgentProfile struct {
+	Name         string          `yaml:"name"`
+	Protocol     string          `yaml:"protocol"`
+	BaseURLHint  string          `yaml:"base_url_hint"`
+	Pin          string          `yaml:"pin"` // 可选：该 Agent 的请求固定到 provider/model（§5.7）
+	Features     map[string]bool `yaml:"features"`
+	DefaultHints Hints           `yaml:"default_hints"`
+}
+
+// Hints 是可由客户端或 Agent Profile 提供的路由偏好。
+type Hints struct {
+	Quality    string  `yaml:"quality"`
+	MaxCost    float64 `yaml:"max_cost"`
+	CacheOff   bool    `yaml:"cache_off"`
+	Deferrable bool    `yaml:"deferrable"`
+	ForceModel string  `yaml:"force_model"`
+	Trace      bool    `yaml:"trace"`
+}
+
+// ProviderConfig 是一个上游厂商的接入参数。
+type ProviderConfig struct {
+	BaseURL            string   `yaml:"base_url"`
+	APIKeyEnv          string   `yaml:"api_key_env"`
+	SubscriptionKeyEnv string   `yaml:"subscription_key_env"`
+	PaygKeyEnv         string   `yaml:"payg_key_env"`
+	Timeout            Duration `yaml:"timeout"`
+}
+
+// PricingConfig 是按量计费模型的定价表，单位为元 / 百万 token。
+type PricingConfig struct {
+	PeakHours string                  `yaml:"peak_hours"`
+	Holidays  []string                `yaml:"holidays"`
+	Models    map[string]ModelPricing `yaml:"models"`
+}
+
+// ModelPricing 是单个模型的峰谷定价。
+type ModelPricing struct {
+	Peak Price `yaml:"peak"`
+	Off  Price `yaml:"off"`
+}
+
+// Price 是一档价格。
+type Price struct {
+	In       float64 `yaml:"in"`
+	Out      float64 `yaml:"out"`
+	CacheHit float64 `yaml:"cache_hit"`
+}
+
+// PlanConfig 是一个订阅套餐的额度参数（§6）。
+type PlanConfig struct {
+	Sync        SyncConfig         `yaml:"sync"`
+	Window      WindowConfig       `yaml:"window"`
+	Week        string             `yaml:"week"`
+	Ignore      []string           `yaml:"ignore"`
+	Consumption map[string]float64 `yaml:"consumption"`
+}
+
+// SyncConfig 是官方余量接口的同步参数。
+type SyncConfig struct {
+	Enabled    bool     `yaml:"enabled"`
+	URL        string   `yaml:"url"`
+	KeyEnv     string   `yaml:"key_env"`
+	Interval   Duration `yaml:"interval"`
+	StaleAfter Duration `yaml:"stale_after"`
+}
+
+// WindowConfig 是订阅额度窗口的闸门参数。
+type WindowConfig struct {
+	Name           string   `yaml:"name"`
+	APIModelName   string   `yaml:"api_model_name"`
+	SafetyPct      float64  `yaml:"safety_pct"`
+	StaleSafetyPct float64  `yaml:"stale_safety_pct"`
+	HardStopAfter  Duration `yaml:"hard_stop_after"`
+}
+
+// ModelConfig 是模型池里的一个模型。
+type ModelConfig struct {
+	ID           string   `yaml:"id"`
+	Provider     string   `yaml:"provider"`
+	Tier         string   `yaml:"tier"`
+	Plan         string   `yaml:"plan"`
+	Quality      float64  `yaml:"quality"`
+	Capabilities []string `yaml:"capabilities"`
+	ContextLimit int      `yaml:"context_limit"`
+	MaxOutput    int      `yaml:"max_output"`
+	Enabled      *bool    `yaml:"enabled"` // 省略视为启用；CLI 热启停时不改动其他字段
+}
+
+// IsEnabled 判断模型是否参与候选集。未显式配置时默认启用。
+func (m ModelConfig) IsEnabled() bool { return m.Enabled == nil || *m.Enabled }
+
+// Ref 返回 provider/model 形式的引用。
+func (m ModelConfig) Ref() string { return m.Provider + "/" + m.ID }
+
+// HasCapability 判断模型是否具备某项能力。
+func (m ModelConfig) HasCapability(name string) bool {
+	for _, c := range m.Capabilities {
+		if c == name {
+			return true
+		}
+	}
+	return false
+}
+
+// RoutingConfig 是路由引擎参数。
+type RoutingConfig struct {
+	Mode        string           `yaml:"mode"`
+	Alpha       float64          `yaml:"alpha"`
+	Pin         PinConfig        `yaml:"pin"`
+	Complexity  ComplexityConfig `yaml:"complexity"`
+	MinQuality  MinQualityConfig `yaml:"min_quality"`
+	Weights     ScoreWeights     `yaml:"weights"`
+	Fallback    []string         `yaml:"fallback"`
+	MaxAttempts int              `yaml:"max_attempts"`
+}
+
+// PinConfig 是全局固定模型（§5.7）。
+type PinConfig struct {
+	Model            string `yaml:"model"`              // provider/model；空表示不固定
+	ApplyToCheap     bool   `yaml:"apply_to_cheap"`     // 全局 pin 是否接管 auto:cheap
+	OnQuotaExhausted string `yaml:"on_quota_exhausted"` // fail（默认）| fallback
+	OnUnhealthy      string `yaml:"on_unhealthy"`       // fail（默认）| fallback
+}
+
+// ComplexityConfig 是复杂度评分的权重与阈值。
+type ComplexityConfig struct {
+	Weights    map[string]float64 `yaml:"weights"`
+	Thresholds Thresholds         `yaml:"thresholds"`
+}
+
+// Thresholds 是复杂度分档阈值。
+type Thresholds struct {
+	C0 float64 `yaml:"c0"`
+	C1 float64 `yaml:"c1"`
+}
+
+// MinQualityConfig 是各复杂度档位的质量下限。
+type MinQualityConfig struct {
+	C0 float64 `yaml:"c0"`
+	C1 float64 `yaml:"c1"`
+	C2 float64 `yaml:"c2"`
+}
+
+// ScoreWeights 是效用打分的各项权重。
+type ScoreWeights struct {
+	Quality      float64 `yaml:"quality"`
+	Cost         float64 `yaml:"cost"`
+	Subscription float64 `yaml:"subscription"`
+	Latency      float64 `yaml:"latency"`
+	Risk         float64 `yaml:"risk"`
+}
+
+// CacheConfig 是缓存参数。
+type CacheConfig struct {
+	L1Exact      L1Config `yaml:"l1_exact"`
+	L2Semantic   L2Config `yaml:"l2_semantic"`
+	StablePrefix bool     `yaml:"stable_prefix"`
+}
+
+// L1Config 是精确缓存参数。
+type L1Config struct {
+	Enabled bool     `yaml:"enabled"`
+	TTL     Duration `yaml:"ttl"`
+}
+
+// L2Config 是语义缓存参数。
+type L2Config struct {
+	Enabled   bool    `yaml:"enabled"`
+	Threshold float64 `yaml:"threshold"`
+}
+
+// TelemetryConfig 是可观测性参数。
+type TelemetryConfig struct {
+	DecisionLog        string  `yaml:"decision_log"`
+	ShadowTrafficRatio float64 `yaml:"shadow_traffic_ratio"`
+	MetricsAddr        string  `yaml:"metrics_addr"`
+	UsageDB            string  `yaml:"usage_db"`
+}
+
+// ModelByID 按模型 ID 查找模型配置。
+func (c *Config) ModelByID(id string) (ModelConfig, bool) {
+	for _, m := range c.Models {
+		if m.ID == id {
+			return m, true
+		}
+	}
+	return ModelConfig{}, false
+}
+
+// ParseRef 拆分 "provider/model" 引用。模型 ID 本身可能含 "/"，只按第一个 "/" 拆分。
+func ParseRef(ref string) (provider, id string, ok bool) {
+	provider, id, found := strings.Cut(ref, "/")
+	if !found || provider == "" || id == "" {
+		return "", "", false
+	}
+	return provider, id, true
+}
+
+// ModelByRef 按 provider + 模型 ID 查找模型配置。
+func (c *Config) ModelByRef(provider, id string) (ModelConfig, bool) {
+	for _, m := range c.Models {
+		if m.ID == id && m.Provider == provider {
+			return m, true
+		}
+	}
+	return ModelConfig{}, false
+}

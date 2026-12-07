@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | v0.2 已按评审结论修订；待 M0 事实校准后进入实现 |
-| 版本 | v0.2 / 2026-12-07 |
+| 状态 | v0.5 已按补充确认修订；待 M0 事实校准后进入实现 |
+| 版本 | v0.5 / 2026-12-07 |
 | 技术栈 | Go 1.23+ / Redis / YAML 配置 / 单进程部署 |
-| 已确认决策 | ① 先落设计文档再编码 ② 单进程 + Redis + YAML ③ 第一阶段兼容 OpenAI Chat Completions、Anthropic Messages、OpenAI Responses API 三套协议 ④ 额度改为「官方余量百分比闸门 + 在途估算 + 在线校准」三层 ⑤ P0 阶段 `auto` 默认等价 `auto:strong`（`auto:cheap` 例外，走 light 档），影子数据达标后再放开复杂度路由 ⑥ Agent 落地优先级：Claude Code > Codex > WorkBuddy > 其他 |
+| 已确认决策 | ① 先落设计文档再编码 ② 单进程 + Redis + YAML ③ 第一阶段兼容 OpenAI Chat Completions、Anthropic Messages、OpenAI Responses API 三套协议 ④ 额度改为「官方余量百分比闸门 + 在途估算 + 在线校准」三层 ⑤ P0 阶段 `auto` 默认等价 `auto:strong`（`auto:cheap` 例外，走 light 档），影子数据达标后再放开复杂度路由 ⑥ Agent 落地优先级：Claude Code > Codex > WorkBuddy > 其他 ⑦ 不做 Web UI，全部设置为单二进制 `llmgw` 的 CLI 子命令，经 loopback 管理 API 生效 ⑧ 支持 `provider/model` 形式固定指定某个厂商的某个模型，可按请求、按 Agent、按虚拟 Key 或全局锁定 ⑨ 固定模型额度耗尽默认 fail，切回 auto 或 unpin 后才由路由改选仍有额度的模型 ⑩ 全局 pin 默认不接管 `auto:cheap`，后台小任务保留 light 档 ⑪ 管理 API 默认监听 `127.0.0.1:1007` ⑫ 不做 admin token 轮换命令，token 只从 `GW_ADMIN_TOKEN` 读取，更换时改环境变量并重启 |
 
 ---
 
@@ -21,6 +21,8 @@
 4. **主流 Agent 即插即用**：Claude Code、Codex、WorkBuddy、MiniMax Code 及 Cline / Cursor / OpenCode / Qwen Code 等，只需把自定义 `base_url` 指向网关；模型名硬编码、认证头差异、专有端点由 Agent 兼容层吸收（§4.7~§4.13）。
 5. **按官方兼容指南实现**：Claude Code 的端点、透传头、完整流式事件序列、错误体原样转发等要求，以 Anthropic 官方《Claude Code gateway compatibility guide》为准（§4.11）。
 
+管理面不提供 Web UI：路由模式、模型启停、固定模型、额度校准、决策查询等全部通过单二进制 `llmgw` 的 CLI 子命令，经 loopback 管理 API 校验后原子生效，并写审计日志（§10）。客户端可用 `model=<provider>/<model-id>` 或 `X-GW-Model` 头固定调用某厂商的某个模型；也可用 CLI 做全局或按 Agent 的持久固定（§5.7）。
+
 ---
 
 ## 1. 需求与边界
@@ -33,13 +35,15 @@
 - 精确感知订阅额度（5 小时窗口的剩余百分比与重置时间），额度内优先消耗，耗尽自动切换。
 - 在保证质量的前提下降低 token 消耗与账单成本，成本可归因、可度量。
 - 高可用：健康检查、熔断、首包超时、有序 failover、客户端取消联动。
+- **管理操作零 Web 依赖**：启动、自检、配置切换、模型启停、固定模型、额度校准、决策查询都由 CLI 完成，适合个人主机与远程 SSH 场景。
+- **固定模型**：可把某厂商的某个模型固定为全局、按 Agent、按虚拟 Key 或单次请求的目标，显式绕过自动路由，且失败语义明确、不静默降级。
 
 ### 1.2 非目标（本期不做）
 
 - 多租户充值 / 兑换码 / 计费商城（属 One API、New API 定位）。
 - Kubernetes CRD 控制面、Wasm 插件体系（属 Higress / Envoy AI Gateway 定位）。
 - 训练复杂度分类器（先用规则 + 影子流量积累数据）。
-- Web 管理后台（先提供管理 API + YAML 配置）。
+- Web 管理后台与图形界面：管理面只做 CLI + loopback 管理 API，不写前端（§10）。
 
 ### 1.3 关键事实（2026-12 查证，直接决定架构）
 
@@ -92,8 +96,12 @@ flowchart TB
     Q[("Redis<br/>配额 / 限流 / 缓存 / Responses 会话")] -.-> A
     Q -.-> R
     Q -.-> S
-    Y["config.yaml<br/>SIGHUP 热加载"] -.-> R
+    Y["config.yaml ⊕ overrides.yaml<br/>热加载快照"] -.-> R
     M["Prometheus / JSON 日志"] -.-> S
+    CLI["llmgw CLI<br/>status · config · model pin · quota"] --> ADM["管理 API<br/>loopback + admin token"]
+    ADM --> Y
+    ADM --> R
+    ADM --> S
 ```
 
 ### 3.2 请求生命周期（顺序不可颠倒）
@@ -103,7 +111,7 @@ flowchart TB
 | 1 | 协议解码 | 识别端点 → 转为 IR Request；解析扩展头与逃生舱 |
 | 2 | 准入 | 虚拟 Key 校验、按「请求模型」维度的 RPM/TPM 限流（实际模型维度的限流在结算阶段回写，见 §4.14）、L1 精确缓存查询（命中直接返回，不消耗推理） |
 | 3 | 特征提取 | 估算 prompt token、轮数、工具、多步关键词、时段、质量档位 |
-| 4 | 路由决策 | 复杂度分档 → 硬过滤 → 效用打分 → 生成 Decision + fallback 链 |
+| 4 | 路由决策 | 命中固定模型（pin）时跳过分档与打分，直接校验能力 / 额度；否则复杂度分档 → 硬过滤 → 效用打分 → 生成 Decision + fallback 链（§5.7） |
 | 5 | 额度预扣 | 对选中模型的订阅窗口执行 `Reserve`；失败则顺延 fallback 链 |
 | 6 | 上游执行 | IR → Chat Completions 请求；`context` 贯穿；SSE 逐 chunk 透传；首包超时监控 |
 | 7 | 流式编码 | IR Event → 原协议事件流；客户端断开立即取消上游 |
@@ -114,7 +122,8 @@ flowchart TB
 ### 3.3 进程内依赖
 
 - **Redis**：配额窗口原子计数、限流滑动窗口、L1/L2 缓存索引、Responses API 会话状态。单进程但配额逻辑仍走 Lua 原子操作，为将来多实例留好接口。
-- **config.yaml**：模型池、定价、额度窗口、路由权重、协议开关；支持 `SIGHUP` / fsnotify 热加载。
+- **config.yaml + overrides.yaml**：模型池、定价、额度窗口、路由权重、协议开关；有效配置 = 基线 ⊕ CLI 覆盖。支持 `SIGHUP` / fsnotify / CLI 热加载，`atomic.Pointer[Config]` 整体替换。
+- **管理 API / CLI**：独立 loopback 监听，admin token 鉴权；所有运行时变更经同一套校验与审计，见 §10。
 - **决策日志**：JSON Lines 写本地文件 + Prometheus 指标；用量明细可选落 SQLite（`modernc.org/sqlite`，纯 Go 无 CGO）。
 
 ---
@@ -140,11 +149,17 @@ flowchart TB
 | `/v1/messages/count_tokens` | POST | Anthropic Messages | 同协议 | **Agent 专有（官方标注为可选端点）**：本地估算 token，不调上游、不计费、不扣额度；缺失时 Claude Code 会退化为按字符估算 |
 | `/v1/responses` | POST | OpenAI Responses API | 同协议 | Codex CLI；需处理 `previous_response_id` 状态 |
 | `/v1/models` | GET | OpenAI 风格 | 同协议 | 列出 `auto`、模型池**及全部别名**（Codex / Claude Code 会做模型发现）。Claude Code 以 `?limit=1000` 请求、3 秒超时、任何重定向都视为失败；条目需含 `id`，可选 `display_name` / `description` |
-| `/admin/stats` | GET | 内部 | JSON | 用量、成本、额度余量、决策分布 |
-| `/admin/quota` | GET/PUT | 内部 | JSON | 查看 / 手动校准订阅额度计数 |
-| `/admin/agents` | GET | 内部 | JSON | 各 Agent Profile 的识别统计与接入片段生成 |
-| `/healthz` | GET | 内部 | JSON | 存活与上游健康摘要 |
+| `/admin/status` | GET | 管理 API | JSON | 版本、路由模式、各作用域 pin、额度、熔断、在途（§10.5） |
+| `/admin/config` | GET/PUT/POST | 管理 API | JSON | 读有效配置 / 写运行时覆盖 / 重新加载（§10.5） |
+| `/admin/models` | GET/POST | 管理 API | JSON | 模型池、启停、能力与定价元数据 |
+| `/admin/pin` | GET/PUT/DELETE | 管理 API | JSON | 全局 / 按 Agent / 按虚拟 Key 的固定模型（§5.7） |
+| `/admin/quota` | GET/PUT/POST | 管理 API | JSON | 查看、手动校准、清除冷却 |
+| `/admin/agents` | GET | 管理 API | JSON | 各 Agent Profile 的识别统计与接入片段生成 |
+| `/admin/decisions` | GET | 管理 API | JSON | 决策日志尾部查询 |
+| `/healthz` | GET | 公开 | JSON | 存活与上游健康摘要 |
 | `/api/hello` | HEAD | 内部 | 空响应 | Claude Code 的连接预热探测（best-effort），直接返回 200，不参与认证与限流 |
+
+> **监听面分离**：`/v1/*` 与 `/api/hello` 在 `server.addr` 上对外服务；`/admin/*` 只注册在 `admin.addr`（默认 `127.0.0.1:1007`），必须绑定回环并校验 admin token，**不**出现在业务端口。管理 API 的完整契约与 CLI 命令见 §10。
 
 > **base_url 形状差异（最高频的接入故障）**：Claude Code / MiniMax Code 走 Anthropic 协议，客户端会自行拼接 `/v1/messages`，因此 `ANTHROPIC_BASE_URL` 必须是**裸 origin**（如 `http://127.0.0.1:8080`）；Codex、Cline、OpenCode、WorkBuddy 等 OpenAI 兼容客户端的 base_url 必须**带 `/v1`**。网关在同一端口同时提供两类路径，不做路径重写，避免 `/v1/v1/messages` 式 404。
 
@@ -201,7 +216,8 @@ type Request struct {
     Protocol     string // chat | messages | responses
     AgentProfile string // claude-code | codex | minimax-code | workbuddy | openai-generic | ""
     ClientModel  string // Agent 原始模型名，响应中原样回写
-    Model        string // 别名解析后：auto | auto:cheap | auto:strong | 内部模型 ID
+    Model        string // 别名解析后：auto | auto:cheap | auto:strong | provider/model | 内部模型 ID
+    Pin          *Pin   // 非 nil 表示固定模型，跳过复杂度评分与效用打分（§5.7）
     System       []Part
     Messages     []Message
     Tools        []Tool
@@ -218,8 +234,13 @@ type Hints struct {
     MaxCost     float64 // 元，0 = 不限
     CacheOff    bool
     Deferrable  bool
-    ForceModel  string
     Trace       bool
+}
+
+type Pin struct {
+    Provider string // 厂商名：deepseek | minimax
+    Model    string // 模型 ID：deepseek-v4-pro | MiniMax-M4
+    Source   string // header | request | alias | agent | client | global
 }
 
 type Usage struct {
@@ -328,7 +349,7 @@ Responses API 原生由服务端维护会话（`previous_response_id`），而 D
 | 专有端点 | 无 | `count_tokens`、`?beta=true`、`/v1/models` 发现 | 补齐端点（§4.11） |
 | base_url 形状 | 带 `/v1` | Claude Code **必须裸 origin**，OpenAI 系必须带 `/v1` | 双形状并存，不重写路径（§4.2） |
 | 专有字段 | 少 | `cache_control`、`thinking`、`tool_use`、1M 上下文，以及 Claude Code 的预发布字段（adaptive thinking、`context_management`、`defer_loading` 等） | IR 保真 + 吸收规则（§4.3 / §4.11） |
-| 重试与中断 | 业务控制 | Agent 自带重试、每轮重发全量对话、用户随时 Esc | 幂等、取消联动、成本口径（§4.13 / §11） |
+| 重试与中断 | 业务控制 | Agent 自带重试、每轮重发全量对话、用户随时 Esc | 幂等、取消联动、成本口径（§4.13 / §12） |
 
 因此协议层之上增加一层 **Agent Profile**：把「这个请求来自哪个客户端、它认为模型叫什么、它期待什么端点和字段」在协议解码之前识别出来，注入 IR，后续路由、额度、成本、日志全部基于 IR 工作，不因新增 Agent 而改动。
 
@@ -349,6 +370,7 @@ type Profile struct {
     AuthHeaders  []string          // 识别优先级，如 ["x-api-key","authorization"]
     BaseURLHint  string            // "origin" | "v1"，用于生成接入文档与启动自检
     ModelAliases map[string]string // 客户端硬编码名 → 内部模型 / 档位
+    Pin          string            // "<provider>/<model>"：该 Agent 的固定模型，空表示不固定（§5.7）
     Features     Features
     DefaultHints ir.Hints          // 该 Agent 的默认路由偏好
 }
@@ -362,13 +384,17 @@ WorkBuddy 已确认走 OpenAI 兼容 Chat Completions，与 Cline / OpenCode 同
 
 ### 4.9 模型别名与 `/v1/models`（Agent 接入第一道坎）
 
-Agent 会发送它自己认定的模型名，网关**不能**返回 404。三级解析：
+Agent 会发送它自己认定的模型名，网关**不能**返回 404。解析顺序：
 
-1. `model` 为 `auto` / `auto:cheap` / `auto:strong` → 直接走路由。
-2. 命中 `model_aliases` → 映射到内部模型 ID 或档位，例如 `claude-sonnet-4-6 → auto:strong`、`claude-haiku-4-5 → auto:cheap`、`MiniMax-M4[1m] → MiniMax-M4`、`gpt-5-codex → auto:strong`。
-3. 未命中的未知模型名 → **默认按 `auto` 路由**（可配 `unknown_model: route | reject | passthrough`）。这是兼容未预置 Agent 的关键。
+1. `X-GW-Model: <provider>/<model-id>` 头 → 请求级固定模型，优先级最高（§5.7）。
+2. `model` 为 `<provider>/<model-id>`（如 `deepseek/deepseek-v4-pro`）→ 固定模型（§5.7）。provider 必须是已配置厂商；否则按第 5 条当未知模型处理，避免误伤 OpenRouter 风格的第三方名字。
+3. 命中 `model_aliases` → 映射到 `auto` / 档位 / `provider/model` / 内部模型 ID，例如 `claude-sonnet-4-6 → auto:strong`、`claude-haiku-4-5 → auto:cheap`、`MiniMax-M4[1m] → minimax/MiniMax-M4`、`gpt-5-codex → auto:strong`。别名映射到 `provider/model` 时同样视为固定模型。
+4. `model` 为 `auto` / `auto:cheap` / `auto:strong`（含别名映射到的档位）→ 先按 §5.7 的优先级检查 Agent / 虚拟 Key / 全局 pin；未命中再走路由。
+5. 未命中的未知模型名 → **默认按 `auto` 路由**（可配 `unknown_model: route | reject | passthrough`）。这是兼容未预置 Agent 的关键。
 
-`/v1/models` 必须返回 Agent 配置里可能写死的名字（Codex 会校验 `model` 在目录中，Claude Code 也会做发现），因此目录 = 内部模型池 ∪ 别名表 ∪ `auto*`，并附 `capabilities` / `context_window` 元数据。
+裸模型 ID（如 `MiniMax-M4`）继续可用：只要它在模型池中全局唯一，就等价于固定到其 `provider`；跨厂商重名时返回 400 并提示改用 `provider/model`。
+
+`/v1/models` 必须返回 Agent 配置里可能写死的名字（Codex 会校验 `model` 在目录中，Claude Code 也会做发现），因此目录 = 内部模型池 ∪ `provider/model` 固定形式 ∪ 别名表 ∪ `auto*`，并附 `capabilities` / `context_window` / `tier` 元数据。
 
 别名解析位于 IR 之后、路由之前；**响应的 `model` 字段回写客户端原始名称**（部分 Agent 会校验），实际调用模型只记在决策日志与 `X-GW-Decision`。
 
@@ -380,7 +406,7 @@ Agent 会发送它自己认定的模型名，网关**不能**返回 404。三级
 | `ANTHROPIC_API_KEY` / Anthropic SDK | `x-api-key: <key>` | 接受 |
 | `apiKeyHelper` | 两者都发 | 两者都给时**以 `x-api-key` 为准**；值不一致则 401 |
 | Codex `env_key` / OpenAI SDK | `Authorization: Bearer <key>` | 接受 |
-| `ANTHROPIC_CUSTOM_HEADERS` | 自定义头（如租户、路由标记） | 透传为 `ir.Hints`，可携带 `X-GW-Quality` 等 |
+| `ANTHROPIC_CUSTOM_HEADERS` | 自定义头（如租户、路由标记） | 透传为 `ir.Hints`，可携带 `X-GW-Quality` / `X-GW-Model` / `X-GW-Pin`；后两者是网关控制头，解析后**不转发**上游（§5.7） |
 | `anthropic-version` / `anthropic-beta` | 版本与 beta 头 | 校验并透传，**不吞掉** |
 
 统一收口到一个虚拟 Key 校验器，输出 `ClientIdentity`。Agent 只持有网关虚拟 Key，厂商真实密钥永远不出网关。本机 Agent 场景建议默认监听 `127.0.0.1` 且仍要求虚拟 Key，避免局域网裸奔。
@@ -452,7 +478,7 @@ curl -sS -X POST http://127.0.0.1:8080/v1/chat/completions \
 
 - Agent 每轮**重发全量对话**（含工具结果），输入 token 随轮次线性增长 → 稳定前缀与上下文裁剪的收益被放大，但也更容易把 C0 任务误判成 C2。复杂度评分中 `prompt_tokens` 应按「增量 token」做衰减，或与 `turns` 分别归一，避免长会话一律走强模型。
 - Agent 自带重试（`request_max_retries` / `stream_max_retries`），网关侧 `max_attempts` 需与客户端错开，避免 2×2=4 次调用；响应头返回 `X-GW-Attempt`，日志按 `request_id` 去重。
-- 用户随时中断 → `r.Context()` 取消必须立即中止上游推理，否则继续烧输出 token（§11）。
+- 用户随时中断 → `r.Context()` 取消必须立即中止上游推理，否则继续烧输出 token（§12）。
 - 1M 长上下文可能超过模型 `context_limit`，应裁剪而非直接 400，裁剪动作写入决策日志。注意 Claude Code 对它不认识的模型名默认按 200K 窗口工作，可用 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` 等变量调整。
 - 建议为每个 Agent Profile 设默认 `DefaultHints`（如 Claude Code 默认 `quality=balanced`、后台小模型走 `auto:cheap`），让路由偏好可配置而非散落在代码里。
 
@@ -570,11 +596,13 @@ utility = wq·Quality − wc·EffectiveCost + ws·QuotaRemainRatio − wl·Laten
 ```go
 type Decision struct {
     Model, Provider, Tier string
-    Mode       string        // strong_only | complexity
-    Complexity float64
-    Reason     string        // "MiniMax 额度剩余 72%，边际成本 0，质量满足 C1"
-    Scores     []ModelScore  // 含每个候选的得分明细与落选原因
-    Fallback   []string      // 有序兜底链
+    Mode          string     // strong_only | complexity | pinned
+    PinSource     string     // header | request | alias | agent | client | global | ""
+    RequestedModel string    // 客户端原始模型名，响应 model 字段原样回写
+    Complexity    float64
+    Reason        string     // "MiniMax 额度剩余 72%，边际成本 0，质量满足 C1"
+    Scores        []ModelScore // 含每个候选的得分明细与落选原因；pin 时为空
+    Fallback      []string   // 有序兜底链；pin 默认为空
     EstimatedCost float64
 }
 ```
@@ -588,6 +616,69 @@ type Decision struct {
 - 429 要区分两类：**限流类**按退避重试；**额度耗尽类**（响应体或 `anthropic-ratelimit-*` 指示套餐额度用尽）不重试，把该窗口标记为冷却（§6.5），直接切按量模型。
 - 重试带指数退避 + jitter，`max_attempts` 默认 2；每次重试记录日志，防止重复计费口径混淆。
 - 首包超时（可配，默认 30s）触发被动健康检测，连续超阈值则熔断该渠道。
+- **固定模型默认不跨模型 failover**：`pin.on_quota_exhausted` / `pin.on_unhealthy` 为 `fail` 时直接返回明确错误；只有配成 `fallback` 才在同档位内按 §5.3 过滤出兜底链（§5.7）。
+
+### 5.7 固定模型直连（pin）
+
+用于「明确要用某个厂商的某个模型」的场景，例如联调、对比评测、或订阅额度只想给单一模型用。固定模型**绕过自动路由**，但不绕过质量与能力底线。
+
+**入口与优先级（从高到低）**
+
+| # | 入口 | 形态 | 作用域 |
+|---|---|---|---|
+| 1 | 请求头 `X-GW-Model` | `deepseek/deepseek-v4-pro` | 单次请求；覆盖 body |
+| 2 | 请求体 `model` | `provider/model` | 单次请求 |
+| 3 | 别名表命中 | `model_aliases` 的值是 `provider/model` | 单次请求（按客户端写法） |
+| 4 | Agent Profile `pin` | `agents.profiles[].pin` | 该 Agent 的所有请求 |
+| 5 | 虚拟 Key `pin` | `server.api_keys[].pin` | 该 Key 的所有请求 |
+| 6 | 全局 `routing.pin.model` | 例 `deepseek/deepseek-v4-pro` | 所有解析为 `auto*` 的请求 |
+
+- 请求头与请求体同时指定且不一致时，以请求头为准，并在决策日志记录 `pin_conflict`。
+- 全局 pin **默认不接管** `auto:cheap`：后台小任务仍走 light 档，避免 M4 这类高消耗模型把 5 小时窗口打满。需要连后台任务一起固定时设 `routing.pin.apply_to_cheap: true`。
+- `X-GW-Pin: off` 对单次请求跳过 Agent / 虚拟 Key / 全局 pin，临时恢复自动路由；请求级显式 pin（`X-GW-Model` / `model=provider/model`）仍优先。
+- 解析顺序在 Agent Profile 识别与别名解析之后、复杂度评分之前执行。
+
+**语义**
+
+1. **跳过复杂度分档与效用打分**，`Decision.Mode = pinned`，`Decision.Scores` 为空。
+2. **仍做存在性与能力校验**：`provider` 必须已配置且模型在模型池中属于该厂商；`context_limit` / `vision` / `tools` / `json` 不满足时返回 `400 capability_mismatch` 或 `400 model_not_found`，**不静默降级**。provider 未知时按 §4.9 第 5 条当作未知模型名处理，不会误判为固定模型。
+3. **仍做订阅额度闸门**：pin 到 MiniMax 订阅模型时照常 `Reserve`；默认额度不足直接 `429 quota_exhausted`，**不自动切换**。可配 `pin.on_quota_exhausted: fail | fallback`，默认 `fail`。
+4. **仍看健康状态**：熔断打开时返回 `503 model_unavailable`，默认不切模型。可配 `pin.on_unhealthy: fail | fallback`。
+5. `fallback` 的兜底链只允许同档位模型（strong 只能落 strong），并经 §5.3 硬过滤。
+6. 固定模型照常计费、扣额度、写决策日志；响应 `model` 字段回写客户端原始名称，实际模型见 `X-GW-Decision`。
+7. `X-GW-Model` 是网关控制头，**绝不**转发到上游；上游请求里不得出现该头。
+8. pin 变更热生效；已发出的请求保持其解析时的决定，不中途换模型。
+
+> **额度耗尽后的手动恢复**：默认 `fail` 不会自动换模型。操作者把模型切回 `auto`（请求级固定时）或执行 `llmgw model unpin`（持久 pin 时），自动路由会按 §5.3 的额度闸门过滤掉已耗尽的订阅模型，改选仍有额度的模型（如 DeepSeek 按量）。全局 pin 存在时客户端发 `model=auto` 仍会被 pin 接管，应使用 `llmgw model unpin` 或单次请求 `X-GW-Pin: off`。
+
+**示例**
+
+```bash
+# 单次请求固定到 DeepSeek 的 pro 模型
+curl -sS http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" -H 'content-type: application/json' \
+  -d '{"model":"deepseek/deepseek-v4-pro","messages":[{"role":"user","content":"只回复 OK"}]}'
+
+# Agent 写死的模型名不方便改时，用头覆盖
+curl -sS http://127.0.0.1:8080/v1/messages \
+  -H "x-api-key: $GATEWAY_API_KEY" -H "anthropic-version: 2023-06-01" \
+  -H "X-GW-Model: minimax/MiniMax-M4" -H 'content-type: application/json' \
+  -d '{"model":"auto","max_tokens":64,"messages":[{"role":"user","content":"只回复 OK"}]}'
+```
+
+**CLI**
+
+```bash
+llmgw model pin deepseek/deepseek-v4-pro                    # 全局固定
+llmgw model pin minimax/MiniMax-M4 --agent claude-code     # 只固定 Claude Code
+llmgw model pin deepseek/deepseek-v4-pro --client codex    # 按虚拟 Key（api_keys[].name）
+llmgw model unpin --agent claude-code
+llmgw model pins                                           # 列出所有作用域的 pin
+```
+
+> 典型用法：Claude Code 固定 `minimax/MiniMax-M4` 消耗订阅额度，Codex 固定 `deepseek/deepseek-v4-pro` 走按量；全局 pin 用于临时把整个网关切到某一个模型。回到自动路由用 `llmgw model unpin`，或对单次请求加 `X-GW-Pin: off`（全局 pin 存在时，`model=auto` 仍会被 pin 接管）。
+
+**对 `/v1/models` 的影响**：模型目录同时列出 `provider/model`（如 `minimax/MiniMax-M4`）与裸 ID（如 `MiniMax-M4`），并把全局 / 按 Agent 的 pin 结果通过 `description` 标注，便于 Agent 配置模型名时直接选用固定形式。
 
 ---
 
@@ -733,7 +824,7 @@ func EffectiveCost(m ModelSpec, u Usage, now time.Time, hitRatio float64) float6
 - **质量下限硬约束**（§5.3 第 1 条）是保质量的主要机制；`X-GW-Quality: high` 可强制走 strong 档。
 - **决策日志字段**：`request_id`、时间戳、协议、决策与理由、provider/model、复杂度分、候选中各模型得分与落选原因、`input/output/cache tokens`、TTFT、总耗时、`EffectiveCost`（元）、额度扣减、fallback 次数、缓存命中、usage 是否估算。
 - **Prometheus 指标**：请求数（按协议/模型/档位）、TTFT / 总延迟直方图、token 与成本计数器、缓存命中率、额度余量 gauge、熔断状态、路由决策分布。
-- **热加载**：`α`、权重、定价、模型池、fallback 链通过 `SIGHUP` 或 fsnotify 生效，改配置不改代码、不重启丢连接。
+- **热加载**：`α`、权重、定价、模型池、fallback 链、pin 通过 `SIGHUP`、fsnotify 或 `llmgw config set` 生效，改配置不改代码、不重启丢连接（§10.4）。
 
 ---
 
@@ -752,6 +843,17 @@ server:
     - { name: codex,       env: GW_KEY_CODEX }
     - { name: workbuddy,   env: GW_KEY_WORKBUDDY }
     - { name: generic,     env: GATEWAY_API_KEY }
+    # 可选 pin：该 Key 的请求固定到指定厂商模型（§5.7）
+    # - { name: batch, env: GW_KEY_BATCH, pin: "deepseek/deepseek-v4-pro" }
+
+admin:                       # 管理面：CLI 与 loopback 管理 API，见 §10
+  enabled: true
+  addr: "127.0.0.1:1007"     # 必须回环；不要暴露到 0.0.0.0
+  token_env: GW_ADMIN_TOKEN  # 未设置时管理 API 不启动（fail-safe）
+  overrides_file: "data/overrides.yaml"   # CLI config set 的持久化覆盖
+  audit_log: "logs/admin-audit.jsonl"
+  max_body_bytes: 1048576
+  # allow_non_loopback: false             # 默认禁止；非回环必须显式开启并接受高危告警
 
 isolation:                   # 多 Agent 并发共存，见 §4.14
   cache_key_include_client: true
@@ -780,11 +882,13 @@ agents:                          # Agent Profile，见 §4.8 / §4.12
     - name: claude-code
       protocol: messages
       base_url_hint: origin     # 必须裸 origin，客户端自行拼 /v1/messages
+      # pin: minimax/MiniMax-M4          # 可选：该 Agent 固定模型，见 §5.7
       features: { count_tokens: true, beta: true, thinking: true, cache_control: true, tool_use: true, model_discovery: true }
       default_hints: { quality: balanced }
     - name: codex
       protocol: responses
       base_url_hint: v1
+      # pin: deepseek/deepseek-v4-pro    # 可选：该 Agent 固定模型，见 §5.7
       features: { model_discovery: true, previous_response_id: true, tool_use: true, stream_required: true }
       default_hints: { quality: balanced }
     - name: minimax-code
@@ -851,6 +955,7 @@ plans:
       MiniMax-M3.1-Flash: 150000000 # 「将近 150M」
 
 models:                       # quality 全部是占位值，没有测量依据；M4 之后用影子流量与回归集校准
+  # 引用形式：<provider>/<id>（如 minimax/MiniMax-M4，用于固定模型）；裸 id 在全局唯一时等价
   - id: MiniMax-M4
     provider: minimax
     tier: strong
@@ -884,6 +989,11 @@ models:                       # quality 全部是占位值，没有测量依据�
 routing:
   mode: strong_only          # strong_only（P0 默认，auto 等价 auto:strong）| complexity
   alpha: 0.62
+  pin:                       # 固定模型：绕过自动路由，见 §5.7
+    model: ""                # 例 "deepseek/deepseek-v4-pro"；空表示不固定
+    apply_to_cheap: false    # 默认后台小任务（auto:cheap）仍走 light 档；true 则连后台任务一起固定
+    on_quota_exhausted: fail # fail（默认，明确报 429）| fallback（同档位内兜底）
+    on_unhealthy: fail       # fail（默认，明确报 503）| fallback
   complexity:
     weights: { prompt_tokens: 0.20, code_math_kw: 0.20, has_tools: 0.15,
                multi_step_kw: 0.15, turns: 0.10, reasoning_effort: 0.10, long_output: 0.10 }
@@ -907,38 +1017,160 @@ telemetry:
 
 ---
 
-## 10. 工程结构与技术选型
+## 10. 管理面：CLI + 管理 API（不做 Web UI）
+
+### 10.1 形态与原则
+
+- 单二进制 `llmgw`：`llmgw serve` 启动网关，其余子命令是管理客户端。不另做 `gatewayctl`，避免版本漂移。
+- **不写前端、不做 Web 后台**。所有运行时设置通过 CLI → loopback 管理 API 完成；CLI 不直接改运行进程内存，也不与 `SIGHUP` 并发写同一个文件。
+- 管理 API 独立监听 `admin.addr`（默认 `127.0.0.1:1007`），与业务端口分离，**必须绑定回环地址**。
+- 未设置 `GW_ADMIN_TOKEN` 时管理 API 不启动（fail-safe）；`llmgw serve` 在启动日志中提示，此时运行时命令全部不可用，只能离线使用 `llmgw doctor` 与 `llmgw config get --file`。
+- 每次变更走同一条链路：**全量校验 → 写临时文件并原子 rename → `atomic.Pointer[Config]` 整体替换 → 写审计日志**。校验失败不落盘、不生效；持久化失败不切换内存配置。
+- CLI 输出默认人类可读，`--json` 输出机器可读；退出码：0 成功、1 参数/校验错误、2 服务不可达、3 未授权。
+
+### 10.2 命令表
+
+| 命令 | 作用 |
+|---|---|
+| `llmgw serve [-c configs/config.yaml]` | 启动网关（默认前台；生产建议交给 systemd） |
+| `llmgw version` | 版本、构建时间、Go 版本 |
+| `llmgw doctor [--json]` | 自检：配置校验、Redis 连通、上游密钥存在、`remains` 同步、端口占用、admin token、磁盘可写 |
+| `llmgw status [--json]` | 版本、路由模式、各作用域 pin、额度余量、熔断状态、在途请求数 |
+| `llmgw config get <path> [--file]` | 读有效配置（含 override）；`--file` 只读基线文件 |
+| `llmgw config set <path> <value> [--base]` | 默认写 overrides 并热生效；`--base` 修改 `config.yaml`（保留注释） |
+| `llmgw config unset <path>` | 删除 override，回落到基线 |
+| `llmgw config reload` | 重新读取基线 + overrides（等价 `SIGHUP`） |
+| `llmgw config diff` | 输出「有效值 vs 基线值」的差异，定位 CLI 改过什么 |
+| `llmgw model list [--json]` | 模型池：`provider/model`、档位、质量、上下文、启停、能力 |
+| `llmgw model show <provider/model>` | 单模型详情（定价、额度窗口、健康） |
+| `llmgw model enable\|disable <provider/model>` | 热启停模型，参与 / 退出候选集 |
+| `llmgw model pin <provider/model> [--agent NAME] [--client NAME]` | 固定模型：默认全局，可限定到 Agent Profile 或虚拟 Key（§5.7） |
+| `llmgw model unpin [--agent NAME] [--client NAME]` | 取消对应作用域的 pin |
+| `llmgw model pins [--json]` | 列出全局 / 各 Agent / 各 Key 的 pin |
+| `llmgw quota status [--json]` | 5 小时窗口剩余百分比、重置时间、在途、校准值、冷却状态 |
+| `llmgw quota set <pct>` | 手动校准剩余百分比（写回 Redis + 审计） |
+| `llmgw quota cooldown clear` | 清除额度耗尽冷却 |
+| `llmgw agent list` | Profile 列表与识别统计 |
+| `llmgw agent snippet <name>` | 输出该 Agent 的接入片段（env / config.toml / 表单字段，见 §4.12） |
+| `llmgw decision tail [-n 20] [--agent NAME] [--json]` | 查看决策日志尾部，含 pin、落选原因、成本 |
+| `llmgw key list` | 虚拟 Key 名称与来源环境变量（不打印密钥值） |
+
+> `config set` 的 `<path>` 用点号路径（如 `routing.alpha`、`routing.pin.model`、`cache.l1_exact.enabled`）；`<value>` 按 YAML 标量/flow 解析。数组与多行结构建议用 `--base` 编辑基线文件，避免命令行转义问题。模型启停与 pin 有专用子命令，不需要手写路径。
+
+### 10.3 配置分层与持久化
+
+有效配置 = **基线 `config.yaml`** ⊕ **CLI 覆盖 `data/overrides.yaml`** ⊕ **运行期 pin**。
+
+| 层 | 来源 | 是否入库 | 说明 |
+|---|---|---|---|
+| 基线 | `config.yaml` | 是 | 人工维护、可评审；保留注释 |
+| 覆盖 | `data/overrides.yaml` | 否（建议忽略） | CLI `config set` 写入的结构化差异；不含注释 |
+| pin | overrides / 基线中的 `routing.pin`、`agents.profiles[].pin`、`api_keys[].pin` | 视来源 | 按 §5.7 优先级解析 |
+| 请求级 | `X-GW-Model` / `model=provider/model` | 否 | 只影响该次请求 |
+
+- 启动顺序：加载基线 → 套 overrides → 全量校验 → 生效；overrides 校验失败**拒绝启动**并打印差异，避免「以为 CLI 改的生效了」。
+- `config set` 默认只写 overrides，不重写基线，因此不会丢注释；`--base` 用 `yaml.Node` 原地修改并保留注释。
+- 覆盖与基线同时存在的键，以覆盖为准；`config unset` 删掉覆盖后回落基线。
+- `overrides.yaml` 只由管理 API 单写者写入（进程内串行化 + 文件锁），避免 CLI 并发写坏文件。
+
+### 10.4 热生效与重启边界
+
+| 设置 | 生效方式 |
+|---|---|
+| `routing.mode` / `alpha` / 权重 / `min_quality` / `fallback` / `pin.*` | 热生效，原子替换配置快照 |
+| `models[].enabled` / `quality` / `capabilities` / `context_limit` / `max_output` | 热生效 |
+| `pricing.*` / `plans.*` / `cache.*` / `isolation.limits.*` | 热生效 |
+| `server.api_keys` | 热生效（下一次请求起使用新密钥集合） |
+| `admin.addr` / `admin.token_env` / `server.addr` / `redis.*` / `protocols.*` | 需重启；`config set` 返回 `restart_required: true`，写入覆盖但不立即应用 |
+
+> 热更新只替换整个配置快照，禁止逐字段修改共享结构体（§4.14）。进行中的请求继续使用其解析时的配置与决策。
+
+### 10.5 管理 API
+
+认证：`Authorization: Bearer <GW_ADMIN_TOKEN>`，常量时间比较；仅接受回环来源；不设 CORS（无浏览器客户端）。管理 API 与虚拟 Key 是两套凭据，不互通。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/admin/status` | 运行摘要（等价 `llmgw status`） |
+| GET | `/admin/config?path=routing.mode` | 读有效配置；不带 path 返回有效配置摘要 |
+| PUT | `/admin/config` | body `{path, value, persist}`；`persist=override\|base` |
+| POST | `/admin/config/reload` | 重新加载基线 + overrides |
+| GET | `/admin/models` | 模型池与状态 |
+| POST | `/admin/models/{provider}/{id}` | body `{enabled: bool}` |
+| GET | `/admin/pin` | 各作用域 pin |
+| PUT | `/admin/pin` | body `{scope, model}`；scope = `global` / `agent:<name>` / `client:<name>` |
+| DELETE | `/admin/pin?scope=...` | 取消 pin |
+| GET | `/admin/quota` | 额度快照、在途、冷却 |
+| PUT | `/admin/quota` | body `{pct_remaining}` 手动校准 |
+| POST | `/admin/quota/cooldown/clear` | 清除冷却 |
+| GET | `/admin/agents` | Profile 与识别统计 |
+| GET | `/admin/decisions?tail=20&agent=codex` | 决策日志尾部查询 |
+
+```bash
+# 把 Codex 固定到 DeepSeek pro，并立即生效
+curl -sS -X PUT http://127.0.0.1:1007/admin/pin \
+  -H "Authorization: Bearer $GW_ADMIN_TOKEN" -H 'content-type: application/json' \
+  -d '{"scope":"agent:codex","model":"deepseek/deepseek-v4-pro"}'
+
+# 热切换到复杂度路由
+curl -sS -X PUT http://127.0.0.1:1007/admin/config \
+  -H "Authorization: Bearer $GW_ADMIN_TOKEN" -H 'content-type: application/json' \
+  -d '{"path":"routing.mode","value":"complexity","persist":"override"}'
+```
+
+### 10.6 审计与安全
+
+- 审计日志 `logs/admin-audit.jsonl`：`ts`、`remote`、`command`、`path`、`old`、`new`、`result`、`error`。
+- 管理 API 只绑回环；如显式配置非回环地址，启动时打印高危告警并要求 `admin.allow_non_loopback: true` 二次确认。
+- 管理 token 只从环境变量读取，常量时间比较；CLI 不打印 token，也不把 token 写进 shell history（提示用 `GW_ADMIN_TOKEN` 环境变量）。
+- `config get` 只显示环境变量名（如 `DEEPSEEK_API_KEY`），绝不解析或显示其值。
+- 未授权请求返回 401 且不泄露配置结构；审计日志记录失败尝试。
+- 管理 API 请求体上限独立配置（默认 1 MiB），不复用业务端点的 10 MiB。
+- 不提供 admin token 轮换命令：单机回环场景下静态 token 足够；更换 token 时修改 `GW_ADMIN_TOKEN` 并重启网关，CLI 侧同步更新环境变量。若将来管理 API 需要暴露到局域网，再补轮换机制。
+
+### 10.7 启动自检与接入片段
+
+- `llmgw doctor` 在启动前逐项检查：YAML 语法与语义校验、端口占用、Redis PING、`remains` 接口认证、上游 Key 是否缺失、日志目录可写、overrides 是否可解析、admin token 是否设置。
+- `llmgw agent snippet claude-code` 输出可直接复制的 `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / 模型变量；`codex` 输出 `config.toml` 片段；`workbuddy` 输出「添加模型」表单字段。片段随当前 `server.addr` 与 pin 配置动态生成，避免文档与配置漂移。
+- 启动日志打印两类 base_url 示例（裸 origin 与带 `/v1`）以及「已固定的模型 / 作用域」，与 §4.2 的接入坑位对应。
+
+---
+
+## 11. 工程结构与技术选型
 
 ```
 llm-gateway/
-├── cmd/gateway/main.go
+├── cmd/llmgw/           serve / version / doctor / status / config / model / quota / agent / decision / key
 ├── configs/config.yaml
 ├── go.mod
 ├── internal/
 │   ├── server/          HTTP 路由、中间件链、SSE 写回、客户端取消联动
+│   ├── admin/           管理 API、admin token 鉴权、overrides 持久化、审计日志
+│   ├── cli/             CLI 子命令实现与输出格式（标准库 flag，不引 cobra）
 │   ├── agent/           Profile 识别、模型别名、认证归一化、接入片段生成
 │   ├── identity/        虚拟 Key 校验、ClientIdentity、(client,agent,model) 三维限流
 │   ├── protocol/
-│   │   ├── ir/          统一内部表示（Request / Response / Event / Usage）
+│   │   ├── ir/          统一内部表示（Request / Response / Event / Usage / Pin）
 │   │   ├── chat/        Chat Completions Decoder + Encoder
 │   │   ├── messages/    Anthropic Messages Decoder + Encoder
 │   │   ├── responses/   Responses API Decoder + Encoder + 会话状态
 │   │   └── codec/       公共映射、usage 归一化、错误码映射
 │   ├── provider/        deepseek.go / minimax.go / registry.go / health.go
-│   ├── router/          features / complexity / filter / score / engine / decision
+│   ├── router/          features / complexity / filter / score / engine / decision / pin
 │   ├── quota/           window / redis_lua / reserve_settle / admin
 │   ├── cache/           exact / semantic / stable_prefix
 │   ├── cost/            pricing / estimator
 │   ├── health/          breaker / probe / latency_window
-│   ├── config/          load / validate / watch(SIGHUP, fsnotify)
+│   ├── config/          load / validate / merge(overrides) / watch(SIGHUP, fsnotify)
 │   └── telemetry/       decision_log / metrics / shadow
-└── test/                集成用例、故障注入、协议 golden 用例
+└── test/                集成用例、故障注入、协议 golden 用例、CLI/管理 API 用例
 ```
 
 | 用途 | 选型 | 说明 |
 |---|---|---|
 | HTTP | 标准库 `net/http` + `github.com/go-chi/chi/v5` | 轻量，SSE 可控；不上 Gin |
-| 配置 | `gopkg.in/yaml.v3` | 支持热加载与严格校验 |
+| CLI | 标准库 `flag` + 子命令分派 | 不引 cobra；`internal/cli` 只依赖管理 API 契约，便于测试 |
+| 配置 | `gopkg.in/yaml.v3` | 支持热加载、`yaml.Node` 保留注释、严格校验与 overrides 合并 |
 | Redis | `github.com/redis/go-redis/v9` | Lua 原子配额、限流、会话状态 |
 | 指标 | `github.com/prometheus/client_golang` | 标准 Prometheus 口径 |
 | Token 计数 | `github.com/pkoukk/tiktoken-go`（中文按字符估算兜底） | 最终以响应 `usage` 为准，估算需打标。首次使用会联网下载 BPE 文件，离线环境需预置或改用离线 loader |
@@ -957,7 +1189,7 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 
 ---
 
-## 11. 并发、可靠性与安全检查清单
+## 12. 并发、可靠性与安全检查清单
 
 实现前立规矩，逐项在 Code Review 中核对：
 
@@ -969,12 +1201,14 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 - **资源释放**：Redis 连接、`resp.Body`、`sql.Rows`、文件句柄全部 `defer Close()`。
 - **原子性**：Reserve / Settle / Release 由 Lua 保证；`reserveToken` 带 TTL 自动回收，防止进程崩溃后额度永久占用；多 Agent 并发预扣不得超发。
 - **多 Agent 隔离**：缓存 key 与 Responses 会话 key 含 `clientID` 并校验归属；每连接独立 `http.Flusher` 与缓冲；不设全局写超时；路由引擎为无状态纯函数；配置用 `atomic.Pointer[Config]` 整体替换（§4.14）。
+- **管理面**：admin listener 只绑回环；admin token 常量时间比较；未设 token 不启动管理 API；变更先全量校验再原子落盘与替换；CLI 不打印密钥值；所有写操作落审计日志（§10）。
+- **固定模型**：pin 不绕过能力校验；`X-GW-Model` 不进上游请求；pin 在额度不足 / 熔断时的行为必须明确（默认 fail，不静默切模型）；`provider/model` 解析失败返回 400 而非悄悄回落（§5.7）。
 - **安全**：密钥只从环境变量读，配置仅存变量名；日志脱敏，不记录完整 prompt 与密钥；错误响应不泄露上游返回体；虚拟 Key 存哈希比对。
 - **验证**：`go test -race ./...` 必跑；`go vet` / `gofmt` / `golangci-lint` 纳入 CI。
 
 ---
 
-## 12. 测试策略
+## 13. 测试策略
 
 | 层次 | 内容 |
 |---|---|
@@ -983,13 +1217,15 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 | 故障注入 | 上游 429 / 5xx / 首包超时 / 断连 / 客户端中途取消 → 验证 failover、额度回滚、无 goroutine 泄漏 |
 | 并发 | `-race` + 并发 100 请求压测配额预扣，验证不超发；SSE 并发写回无串流 |
 | 多 Agent 共存 | 三协议混合并发（Claude Code + Codex + OpenAI 兼容同时打）：额度不超发、Responses 会话不串、`previous_response_id` 跨 client 不可解析、L1 缓存按 client 隔离、A 断开不影响 B、决策日志 `agent` 标签正确 |
+| 管理面 | admin token 401、非回环来源拒绝、`config set` 校验失败不落盘不生效、overrides 合并优先级、并发写不损坏文件、审计日志字段完整、`--base` 保留注释、重启项返回 `restart_required` |
+| 固定模型 | `provider/model` 解析、六级优先级（header > body > alias > agent > client > global）、能力不匹配 400、额度不足 `fail` / `fallback` 两态、熔断 `fail` / `fallback` 两态、`X-GW-Model` 不透传上游、`/v1/models` 同时含 `provider/model` 与裸 ID |
 | Agent 字段保真 | `cache_control` / `thinking` / `tool_use` / `tool_result` 往返 golden 用例；断言上游请求的 messages 前缀与客户端一致（无重排、无注入、无 system 合并）；Claude Code 字段吸收规则的 golden 用例（adaptive thinking、`context_management`、`defer_loading`、mid-conversation system、advisor） |
 | 流式与错误 | 完整事件序列直到 `message_stop` / `response.completed`；`ping` 透传；错误体形状与 `retry-after` 整数秒；`HEAD /api/hello`；`/v1/models?limit=1000` 在 3 秒内返回且不重定向 |
 | 回归 | 影子流量对比脚本：质量保持率与成本削减率报表 |
 
 ---
 
-## 13. 实施路线
+## 14. 实施路线
 
 > 第一阶段目标包含三套协议 + 主流 Agent 并发共存。v0.2 把原 P0 的 9 项拆成五个可独立验收的里程碑：先校准事实，再打通一条完整链路，然后按 Claude Code、Codex 的顺序补齐另外两套编解码与 Agent 兼容层，避免并行铺开导致 IR 反复返工。
 
@@ -1005,9 +1241,10 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 
 1. 工程骨架、`config.yaml` 加载与校验、Redis 连接、结构化日志与指标；`atomic.Pointer[Config]` 配置快照。
 2. IR 定义 + Chat Completions Decoder/Encoder（含 SSE 与 usage 归一化）→ 打通主链路。
-3. Provider 适配器（DeepSeek / MiniMax）+ `/v1/models` + 逃生舱。
-4. 路由引擎（`strong_only` 模式 + 硬过滤 + Decision）+ 成本统计 + 决策日志。
-5. WorkBuddy 冒烟用例（走最薄的 chat 链路）。
+3. Provider 适配器（DeepSeek / MiniMax）+ `/v1/models`（含 `provider/model` 形式）+ 逃生舱。
+4. 路由引擎（`strong_only` 模式 + 硬过滤 + Decision）+ **固定模型解析与直连（§5.7）** + 成本统计 + 决策日志。
+5. WorkBuddy 冒烟用例（走最薄的 chat 链路）+ 固定模型冒烟用例。
+6. 管理面最小集：`llmgw serve / status / config get|set / model list|pin / quota status` + loopback 管理 API + admin token + overrides 持久化 + 审计日志（§10）。
 
 **M2 Anthropic Messages + Claude Code 兼容**
 
@@ -1027,14 +1264,15 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 2. failover（经硬过滤）、首包超时、健康检查、429 分类。
 3. 虚拟 Key / ClientIdentity、按 client 隔离的缓存与 Responses 会话、三维限流、`-race` 混合并发验收（§4.14）。
 4. 集成测试 + 各 Agent 接入片段文档 + 运行说明。
+5. CLI 完整命令集（`doctor` / `config diff` / `model pins` / `decision tail` / `agent snippet`）+ 覆盖文件原子写入与回滚测试。
 
 **P1**：L1 精确缓存、稳定前缀校验、上下文裁剪、熔断完善、配置热加载、影子流量、Prometheus 看板（含 agent/client 维度）、质量回归脚本、分时段调度。
 
-**P2**：L2 语义缓存、分类器路由（用 P1 决策日志按 RouteLLM 思路训练）、级联升级、Virtual Key 多租户、Gemini 原生协议（可选）、Web 管理后台。
+**P2**：L2 语义缓存、分类器路由（用 P1 决策日志按 RouteLLM 思路训练）、级联升级、Virtual Key 多租户、Gemini 原生协议（可选）、`llmgw` 的终端交互界面（TUI，可选；仍不做 Web 后台）。
 
 ---
 
-## 14. 风险与缓解
+## 15. 风险与缓解
 
 | 风险 | 缓解 |
 |---|---|
@@ -1058,15 +1296,20 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 | Codex 的 custom tool 与 reasoning `encrypted_content` 无法由非 OpenAI 上游复现 | §4.6 的映射与丢弃策略；M3 抓包核对 |
 | failover 绕过质量下限，把 C2 任务降到 light 档 | fallback 链经过 §5.3 同一套硬过滤 |
 | 质量分是占位值，硬过滤形同虚设 | P0 用 `strong_only` 模式；影子流量与回归集校准后再放开 |
-| Agent 硬编码模型名返回 404 / 不在 `/v1/models` 目录 | 三级别名解析 + 未知名按 `auto` 路由 + 目录包含别名（§4.9） |
+| Agent 硬编码模型名返回 404 / 不在 `/v1/models` 目录 | 完整模型名解析链（固定形式 / 别名 / auto / 未知兜底）+ 未知名按 `auto` 路由 + 目录包含别名（§4.9） |
 | base_url 形状错误（root vs `/v1`） | 接入矩阵明确标注、启动自检打印两种示例地址、`/admin/agents` 生成接入片段 |
 | Agent 自带重试与网关 failover 叠加放大调用量 | 响应头 `X-GW-Attempt`、按 `request_id` 去重、文档建议客户端 `request_max_retries=0` 调试期 |
 | 单个 Agent 循环打满额度拖垮其他 Agent | `(clientID, agent, model)` 三维限流 + 可选 `quota_share` 预留 |
 | WorkBuddy 的 `base_url` 是否带 `/v1` 未实测 | 协议已确认（界面明示仅 OpenAI 兼容）；网关并列注册 `/chat/completions` 别名兜底裸 origin 拼法，`/v1/models` 返回含 `auto` 的目录；按启动自检打印的地址二选一即可 |
+| 固定模型后该模型故障 / 额度耗尽导致请求不可用 | 明确返回 503 / 429，不静默换模型；`pin.on_quota_exhausted` / `pin.on_unhealthy` 可配 `fallback`（仅同档位）；恢复自动路由用 `llmgw model unpin`（持久 pin）或请求级切回 `model=auto`，全局 pin 下用 `X-GW-Pin: off` |
+| 全局 pin 让 `auto:cheap` 后台任务也走强模型，成本上升 | 默认 `routing.pin.apply_to_cheap: false`，后台任务保留 light 档；优先用按 Agent / 按 Key 的 pin；`llmgw model pins` 与决策日志可见当前作用域 |
+| 管理 API 被本机其他进程滥用或误暴露 | 默认仅回环、独立 admin token、未设 token 不启用；非回环地址需二次确认；写操作全量审计 |
+| CLI 写配置与手动编辑 / SIGHUP 竞争 | 单写者：CLI 只写 overrides 并原子 rename；基线修改用临时文件 rename；启动与 reload 全量校验，失败拒绝启动 |
+| 固定模型请求头被误转发到上游 | `X-GW-Model` 在网关层解析后剥离，集成测试断言上游请求不含该头 |
 
 ---
 
-## 15. 开放问题与已确认事实（定稿前请确认）
+## 16. 开放问题与已确认事实（定稿前请确认）
 
 1. **已确认**：账号为旧 Token Plan Max 月度会员；文本模型共用「通用」5 小时窗口（剩余百分比 + 重置倒计时），周额度无限制；M3.1 Flash 每 5 小时约 150M token，M4 十几 M token。旧套餐已停售，需保持自动续费。
 2. 是否把 `deepseek-v4-pro` 作为订阅耗尽后的**唯一** C2 兜底，还是允许再接第三家厂商？
@@ -1082,6 +1325,9 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 12. **新增**：MiniMax-M4 的 `max_output`、是否支持 vision、`reasoning_effort` 支持哪些档位；M3.1-Flash 的上下文长度与窗口绑定。
 13. **新增**：Claude Code 与 Codex 的实际版本号；Codex 的 `store` / `include` 行为。
 14. **新增**：打开复杂度路由的门槛（质量保持率与成本削减率的具体数值），待回归集数据后定。
+15. ✅ **已确认（2026-12-07）**：固定到订阅模型且额度耗尽时默认 `fail`（明确报 429）；请求级切回 `model=auto` 或执行 `llmgw model unpin` 后，自动路由按额度闸门过滤掉已耗尽模型，改选仍有额度的模型。`fallback` 保留为可选配置。
+16. ✅ **已确认（2026-12-07）**：管理 API 默认 `127.0.0.1:1007`；不做 admin token 轮换命令，token 只从 `GW_ADMIN_TOKEN` 读取，更换时改环境变量并重启网关。
+17. **新增（v0.3）**：是否需要更多 pin 作用域（如按模型别名组、按时间段）；当前支持请求级 / Agent / 虚拟 Key / 全局四级（别名归属请求级）。
 
 ---
 

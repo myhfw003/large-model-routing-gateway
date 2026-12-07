@@ -1,0 +1,181 @@
+# 大模型路由网关配置。字段含义与取值范围见 DESIGN.md §9。
+# 密钥一律通过环境变量引用，本文件不保存任何密钥。
+
+server:
+  addr: "127.0.0.1:8080"    # 本机 Agent 场景默认只监听 loopback
+  read_timeout: 30s
+  write_timeout: 0s          # SSE 长连接，不设全局写超时
+  first_byte_timeout: 30s
+  max_body_bytes: 10485760
+  max_concurrent_streams: 64
+  allow_anonymous: false     # 没有任何可用虚拟 Key 时拒绝启动；本地调试可临时设为 true
+  api_keys:                  # 虚拟 Key，仅引用环境变量；单 Key 也能多 Agent 并发
+    - { name: claude-code, env: GW_KEY_CLAUDE }
+    - { name: codex,       env: GW_KEY_CODEX }
+    - { name: workbuddy,   env: GW_KEY_WORKBUDDY }
+    - { name: generic,     env: GATEWAY_API_KEY }
+
+admin:                       # 管理面：CLI 与 loopback 管理 API，见 §10
+  enabled: true
+  addr: "127.0.0.1:1007"     # 必须回环；不要暴露到 0.0.0.0
+  token_env: GW_ADMIN_TOKEN  # 未设置时管理 API 不启动（fail-safe）
+  overrides_file: "data/overrides.yaml"   # CLI config set 的持久化覆盖
+  audit_log: "logs/admin-audit.jsonl"
+  max_body_bytes: 1048576
+  # allow_non_loopback: false             # 默认禁止
+
+isolation:                   # 多 Agent 并发共存，见 §4.14
+  cache_key_include_client: true
+  response_state_namespace: client   # previous_response_id 按 client 隔离
+  limits:
+    per_agent: { rpm: 120, tpm: 200000, concurrent: 16 }
+    global:    { concurrent: 64 }
+
+redis:
+  addr_env: REDIS_ADDR
+  password_env: REDIS_PASSWORD
+  db: 0
+  pool_size: 32
+  responses_ttl: 720h        # Responses API 会话状态保留期
+
+protocols:
+  chat_completions: { enabled: true }
+  anthropic_messages: { enabled: true, version: "2023-06-01" }
+  responses: { enabled: true }
+
+agents:                          # Agent Profile，见 §4.8 / §4.12
+  identify_header: "X-GW-Agent" # 显式覆盖识别结果，便于自定义 Agent 与调试
+  unknown_model: route          # route | reject | passthrough；未知模型名默认按 auto 路由
+  auth_headers: ["x-api-key", "authorization"]   # 都给时以第一个为准
+  profiles:
+    - name: claude-code
+      protocol: messages
+      base_url_hint: origin     # 必须裸 origin，客户端自行拼 /v1/messages
+      features: { count_tokens: true, beta: true, thinking: true, cache_control: true, tool_use: true, model_discovery: true }
+      default_hints: { quality: balanced }
+    - name: codex
+      protocol: responses
+      base_url_hint: v1
+      features: { model_discovery: true, previous_response_id: true, tool_use: true, stream_required: true }
+      default_hints: { quality: balanced }
+    - name: minimax-code
+      protocol: messages
+      base_url_hint: origin
+      features: { thinking: true, cache_control: true, tool_use: true, long_context: true }
+      default_hints: { quality: high }
+    - name: workbuddy           # 已确认：界面标注「仅支持 OpenAI 兼容协议 API」
+      protocol: chat            # 固定 Chat Completions，非 messages / responses
+      base_url_hint: v1
+      features: { tool_use: true, model_discovery: true, stream_required: true }
+      default_hints: { quality: balanced }
+    - name: openai-generic      # Cline / Cursor / OpenCode / Qwen Code / Goose / Continue / Roo
+      protocol: chat
+      base_url_hint: v1
+      features: { tool_use: true, model_discovery: true }
+
+model_aliases:                  # 客户端硬编码名 → 内部模型 / 档位，见 §4.9
+  claude-sonnet-4-6: auto:strong
+  claude-opus-4-1: auto:strong
+  claude-haiku-4-5: auto:cheap
+  "MiniMax-M4[1m]": MiniMax-M4
+  MiniMax-M2.7: MiniMax-M4
+  gpt-5-codex: auto:strong
+  gpt-5.1: auto
+  qwen3.7-max: auto:strong
+
+providers:
+  deepseek:
+    base_url: "https://api.deepseek.com"
+    api_key_env: DEEPSEEK_API_KEY
+    timeout: 120s
+  minimax:
+    base_url: "https://api.minimax.cn/v1"
+    subscription_key_env: MINIMAX_SUB_KEY   # 订阅 Key，用于套餐额度与 remains 接口
+    payg_key_env: MINIMAX_PAYG_KEY          # 按量 Key，用于额度耗尽后的按量调用；两者不可互换
+    timeout: 120s
+
+pricing:                     # 2026-12-07 与 DeepSeek 官方定价页核对一致；单位 元/百万 token
+  peak_hours: "Mon-Fri 09:00-12:00,14:00-18:00 Asia/Shanghai"   # 不含中国法定节假日
+  holidays: []               # 法定节假日日期（YYYY-MM-DD），命中则全天按空闲价
+  models:
+    deepseek-v4-pro: { peak: { in: 9.0, out: 27.0, cache_hit: 0.30 }, off: { in: 4.5, out: 13.5, cache_hit: 0.15 } }
+    deepseek-flash:  { peak: { in: 2.0, out: 8.0,  cache_hit: 0.04 }, off: { in: 1.0, out: 4.0,  cache_hit: 0.02 } }
+
+plans:
+  minimax_tokenplan_max:        # 旧 Token Plan Max 月度会员（已停售，需保持自动续费）
+    sync:
+      enabled: true
+      url: "https://www.minimax.cn/v1/token_plan/remains"
+      key_env: MINIMAX_SUB_KEY
+      interval: 30s
+      stale_after: 2m
+    window:                     # 文本模型共用的「通用」5 小时窗口，接口只给剩余百分比
+      name: general_5h
+      api_model_name: general   # remains 响应里 model_remains[].model_name
+      safety_pct: 3             # 同步新鲜时的安全余量
+      stale_safety_pct: 10      # 同步过期时的安全余量
+      hard_stop_after: 10m      # 超过这个时长未同步则不再放行订阅模型
+    week: unlimited             # 控制台显示「无限制」
+    ignore: [video]             # 视频额度与网关无关
+    consumption:                # 100% 窗口对应多少 token；初值来自实测，运行时在线校准
+      MiniMax-M4: 15000000          # 「十几 M」
+      MiniMax-M3.1-Flash: 150000000 # 「将近 150M」
+
+models:                       # quality 全部是占位值，没有测量依据；M4 之后用影子流量与回归集校准
+  - id: MiniMax-M4
+    provider: minimax
+    tier: strong
+    plan: minimax_tokenplan_max   # 消耗「通用」5 小时窗口；周额度无限制
+    quality: 0.92             # 占位
+    capabilities: [reasoning, code, tools, json]   # 是否支持 vision 待核实
+    context_limit: 1000000    # 用户确认：1M
+    max_output: 262144        # 第三方目录口径，待核实
+  - id: MiniMax-M3.1-Flash
+    provider: minimax
+    tier: light
+    plan: minimax_tokenplan_max   # 同上；消耗速率约为 M4 的十分之一
+    quality: 0.78             # 占位
+    capabilities: [tools, json]
+    context_limit: 1000000    # 待核实
+  - id: deepseek-v4-pro
+    provider: deepseek
+    tier: strong
+    quality: 0.95
+    capabilities: [reasoning, code, tools, json]
+    context_limit: 1000000
+    max_output: 384000
+  - id: deepseek-flash
+    provider: deepseek
+    tier: light
+    quality: 0.80
+    capabilities: [vision, tools, json]
+    context_limit: 1000000
+    max_output: 384000
+
+routing:
+  mode: strong_only          # strong_only（P0 默认，auto 等价 auto:strong）| complexity
+  alpha: 0.62
+  pin:                       # 固定模型：绕过自动路由，见 §5.7
+    model: ""                # 例 "deepseek/deepseek-v4-pro"；空表示不固定
+    apply_to_cheap: false    # 默认后台小任务（auto:cheap）仍走 light 档
+    on_quota_exhausted: fail # fail（默认，明确报 429）| fallback
+    on_unhealthy: fail       # fail（默认，明确报 503）| fallback
+  complexity:
+    weights: { prompt_tokens: 0.20, code_math_kw: 0.20, has_tools: 0.15,
+               multi_step_kw: 0.15, turns: 0.10, reasoning_effort: 0.10, long_output: 0.10 }
+    thresholds: { c0: 0.35, c1: 0.70 }
+  min_quality: { c0: 0.00, c1: 0.75, c2: 0.90 }
+  weights: { quality: 0.45, cost: 0.25, subscription: 0.20, latency: 0.07, risk: 0.03 }
+  fallback: ["MiniMax-M4", "deepseek-v4-pro"]   # 经 §5.3 硬过滤后裁剪；light 档只进 C0/C1 的兜底链
+  max_attempts: 2
+
+cache:
+  l1_exact: { enabled: true, ttl: 24h }
+  l2_semantic: { enabled: false, threshold: 0.90 }   # P2 开启
+  stable_prefix: true                                 # 禁止重排 / 注入随机前缀
+
+telemetry:
+  decision_log: "logs/decision.jsonl"
+  shadow_traffic_ratio: 0.00                          # P0 为 0；打开复杂度路由后设 0.02
+  metrics_addr: ":9090"
+  usage_db: "data/usage.db"                          # SQLite，可选
