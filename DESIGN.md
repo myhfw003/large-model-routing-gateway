@@ -1,0 +1,1108 @@
+# 大模型网关（LLM Gateway）设计文档
+
+| 项目 | 内容 |
+|---|---|
+| 状态 | v0.2 已按评审结论修订；待 M0 事实校准后进入实现 |
+| 版本 | v0.2 / 2026-12-07 |
+| 技术栈 | Go 1.23+ / Redis / YAML 配置 / 单进程部署 |
+| 已确认决策 | ① 先落设计文档再编码 ② 单进程 + Redis + YAML ③ 第一阶段兼容 OpenAI Chat Completions、Anthropic Messages、OpenAI Responses API 三套协议 ④ 额度改为「官方余量百分比闸门 + 在途估算 + 在线校准」三层 ⑤ P0 阶段 `auto` 默认等价 `auto:strong`（`auto:cheap` 例外，走 light 档），影子数据达标后再放开复杂度路由 ⑥ Agent 落地优先级：Claude Code > Codex > WorkBuddy > 其他 |
+
+---
+
+## 0. 摘要
+
+网关对业务侧与 Agent 客户端呈现为一个「会自动选模型的模型服务」：客户端只改 `base_url` 并把 `model` 设为 `auto`（Agent 沿用自带模型名时由网关做别名解析），网关按请求的复杂度、当前订阅额度、厂商分时价格与缓存命中情况，在 MiniMax 与 DeepSeek 的模型池里选出成本最低且质量达标的模型，并以**与原请求相同的协议**返回结果。
+
+五个核心决策逻辑：
+
+1. **P0 质量优先**：P0 阶段 `auto` 等价 `auto:strong`，只在 `tier=strong` 的模型（`MiniMax-M4` / `deepseek-v4-pro`）里选；复杂度分档只写日志，不参与选型。
+2. **复杂度路由（待影子数据解锁）**：C2 硬约束为 `tier=strong` 且质量分达标；C0/C1 才允许 `deepseek-flash` / `MiniMax-M3.1-Flash`。
+3. **订阅额度优先**：MiniMax 订阅额度内有效边际成本记为 0 并叠加订阅权重，自然排在按量付费的 DeepSeek 之前；额度按「官方余量百分比闸门 + 在途估算 + 在线校准」管理（§6），闸门不过则从候选集硬过滤，自动回落到 DeepSeek。
+4. **主流 Agent 即插即用**：Claude Code、Codex、WorkBuddy、MiniMax Code 及 Cline / Cursor / OpenCode / Qwen Code 等，只需把自定义 `base_url` 指向网关；模型名硬编码、认证头差异、专有端点由 Agent 兼容层吸收（§4.7~§4.13）。
+5. **按官方兼容指南实现**：Claude Code 的端点、透传头、完整流式事件序列、错误体原样转发等要求，以 Anthropic 官方《Claude Code gateway compatibility guide》为准（§4.11）。
+
+---
+
+## 1. 需求与边界
+
+### 1.1 目标
+
+- 业务侧零改动接入，支持三种主流客户端协议，含流式（SSE）。
+- **兼容国际国内主流 Coding Agent**：Claude Code、Codex、WorkBuddy、MiniMax Code，以及所有支持自定义 `base_url` 的 OpenAI / Anthropic 兼容 Agent；不要求修改 Agent 本身。
+- 按请求粒度自动路由，决策**可解释、可回放、可热调参**。
+- 精确感知订阅额度（5 小时窗口的剩余百分比与重置时间），额度内优先消耗，耗尽自动切换。
+- 在保证质量的前提下降低 token 消耗与账单成本，成本可归因、可度量。
+- 高可用：健康检查、熔断、首包超时、有序 failover、客户端取消联动。
+
+### 1.2 非目标（本期不做）
+
+- 多租户充值 / 兑换码 / 计费商城（属 One API、New API 定位）。
+- Kubernetes CRD 控制面、Wasm 插件体系（属 Higress / Envoy AI Gateway 定位）。
+- 训练复杂度分类器（先用规则 + 影子流量积累数据）。
+- Web 管理后台（先提供管理 API + YAML 配置）。
+
+### 1.3 关键事实（2026-12 查证，直接决定架构）
+
+| 事实 | 对设计的影响 |
+|---|---|
+| `deepseek-v4-pro`、`deepseek-flash`（V4.1-Flash）、`MiniMax-M4`、`MiniMax-M3.1-Flash` 均提供 OpenAI 兼容接口 | **上游协议固定为 Chat Completions**，只需一套上游适配器，三套入站协议统一转换为内部表示 |
+| DeepSeek 纯按量计费，分「高峰 / 空闲」时段价，**缓存命中价也分峰谷**（flash 命中 0.04 / 0.02 元、未命中 2 / 1 元；pro 命中 0.30 / 0.15 元、未命中 9 / 4.5 元；输出 flash 8 / 4、pro 27 / 13.5，均为每百万 token）。高峰为北京时间工作日 9:00–12:00、14:00–18:00，不含法定节假日。两模型均 1M 上下文、最大输出 384K；flash 支持图像理解，pro 不支持 | 成本模型必须带时段与缓存命中维度，`cache_hit` 也要拆峰谷；「稳定前缀」是投入产出比最高的降本手段；能力匹配必须按 vision 过滤 |
+| DeepSeek 与 MiniMax 的 OpenAI 兼容端点都是**自动前缀缓存**，不接受 `cache_control` 标记 | 前缀是否逐字稳定是唯一可控变量（§7）；`cache_control` 无法映射到上游，只能在 IR 保真并记日志。v0.1 中「断言 `cache_control` 到达上游」的要求作废 |
+| MiniMax 现行 M Plan 为 5 小时 + 7 天两个**滚动窗口**（均从首次使用起算），M4 只消耗周额度、M3.1 Flash 同时消耗两者；官方 FAQ 提供余量查询接口 `GET https://www.minimax.cn/v1/token_plan/remains`（Bearer 订阅 Key）与 `mmx quota` 命令 | M Plan 的窗口规则与本账号不同（本账号是旧 Token Plan，见下一行）；余量接口是两套套餐共用的，额度管理以官方百分比为闸门（§6.2） |
+| 本项目账号为**旧 Token Plan Max 月度会员**（已停售，保持自动续费可原价续订）。M0 实测：`remains` 接口可用；文本模型共用「通用」5 小时窗口（按整点对齐，实测 15:00 至 20:00 北京时间），接口只给整数剩余百分比；周窗口为自然周（周一 00:00 起）且无限制；M3.1 Flash 每 5 小时约 150M token，M4 只有十几 M token | 额度闸门改为官方百分比，窗口上限不能写成固定 token 数，窗口边界取接口的 `start_time` / `end_time`；消耗速率按模型在线校准（§6）；订阅 Key 与按量 Key 分开配置 |
+| MiniMax-M4 支持 1M 上下文（用户确认）；thinking 常开，`reasoning_effort` 支持 low / medium / high / xhigh / max | `context_limit: 1000000`；`GenParams.ReasoningEffort` 档位扩展到 max |
+| Codex CLI 自 0.95 起只支持 `wire_api=responses`（0.94 及以前保留 `chat` 但已弃用） | Responses API 是 P0 必做项，不能降级为 chat |
+| Claude Code 官方《gateway compatibility guide》规定了端点、必须透传的头、完整流式事件序列、`ping` 事件、错误体原样转发、模型发现超时等要求 | Agent 兼容层按官方指南实现，见 §4.11；官方同时声明不支持通过网关把 Claude Code 路由到非 Claude 模型（可用但不受官方支持） |
+
+> 所有价格、型号、额度均为配置数据。DeepSeek 价格已与官方定价页核对一致（2026-12-07）；MiniMax 额度数值与 `max_output` 等仍待 M0 校准。
+
+---
+
+## 2. 业界方案调研与借鉴
+
+| 项目 | 语言 / 定位 | 本设计借鉴 |
+|---|---|---|
+| [Bifrost](https://github.com/maximhq/bifrost) | Go，单二进制高性能 AI Gateway | **主骨架**：OpenAI 兼容入口、复杂度识别路由、按预算切换、自动 failover、语义缓存、Virtual Key、可解释决策 |
+| [One API](https://github.com/songquanpeng/one-api) / [New API](https://github.com/QuantumNous/new-api) | Go，渠道 + 令牌 + 额度分发 | Channel / Ability 模型、配额预扣与结算、模型映射、渠道健康检测与权重、分组倍率 |
+| [RouteLLM](https://arxiv.org/abs/2406.18665)（LMSYS，ICLR 2025） | 强弱模型路由算法 | 复杂度阈值 `α`、规则→分类器渐进路线、**只调用一次模型不做多答案择优**。论文数据：MT-Bench 上 GPT-4 对 Mixtral，成本削减 85%、保持 95% 质量，强模型调用占 14%（数据增强后）或 26%；MMLU 成本削减 45%、GSM8K 35%；2026 年有独立复现只测到约 31.7%。结论：收益高度依赖任务类型，编程 Agent 流量不可照搬（§8） |
+| [Higress AI 网关](https://higress.ai) / Envoy AI Gateway（现 Agent Router） | 云原生网关 | 请求链路顺序、SSE 首包超时触发被动健康检测 + fallback、Token 级限流、流式零缓冲透传 |
+| [GPTCache](https://github.com/zilliztech/GPTCache) 及语义缓存实践 | 语义缓存 | 三层缓存 L1 精确哈希 → L2 语义 → L3 厂商前缀缓存；阈值按场景分档（代码类 ≥0.90） |
+| [LiteLLM](https://github.com/BerriAI/litellm) | Python，多 Provider 事实标准 | 统一字段口径与各家 `usage` 字段差异清单 |
+| [Magpie](https://usemagpie.co/zh) / Router One / FreeLLMAPI | **本地 Agent 网关**，同时讲 Chat / Responses / Messages / Gemini 并在其间互译，接管 29+ 终端 Agent | **Agent 兼容层的直接参照**：一个入口多协议、按 Agent 读写各自配置、动态生成模型目录、`127.0.0.1` 本机网关形态；印证「三协议 + 统一 IR」的架构方向 |
+| Claude Code / Codex CLI / MiniMax 官方接入文档 | 客户端事实标准 | Agent 层需吸收的模型名硬编码、`x-api-key` / Bearer 双认证、`count_tokens`、`cache_control`、`wire_api=responses`、root 与 `/v1` 两种 base_url 形状（详见 §4.12）。其中 Claude Code 以官方《gateway compatibility guide》为权威依据 |
+
+**选型结论**：自研轻量网关，不直接二次开发 One API（它是「分发/计费」定位，路由是配角），也不引入 Higress 全家桶（K8s 前置过重）。按 Bifrost 的「Gateway」骨架 + One API 的配额模型 + RouteLLM 的路由算法组合，用 Go 单进程实现；协议层按 Magpie 的思路做成「一个入口、多协议、统一 IR」，并额外叠加本项目的成本/额度感知路由。
+
+---
+
+## 3. 总体架构
+
+### 3.1 分层视图
+
+```mermaid
+flowchart TB
+    C[业务应用 / SDK / Agents<br/>model=auto] --> P[协议层 + Agent 兼容层<br/>Chat Completions | Messages | Responses]
+    P --> IR[统一内部表示 IR<br/>Request / Event / Usage]
+    IR --> A[接入准入<br/>认证 · 限流 · L1 缓存]
+    A --> R[路由引擎<br/>特征 → 复杂度 → 候选过滤 → 效用打分]
+    R --> E[执行层<br/>Provider 适配器 · 熔断 · failover]
+    E --> U[上游厂商<br/>DeepSeek / MiniMax / 其他]
+    U --> S[结算层<br/>token · 成本 · 额度回写 · 决策日志]
+    S --> P
+    Q[(Redis<br/>配额 / 限流 / 缓存 / Responses 会话)] -.-> A
+    Q -.-> R
+    Q -.-> S
+    Y[config.yaml<br/>SIGHUP 热加载] -.-> R
+    M[Prometheus / JSON 日志] -.-> S
+```
+
+### 3.2 请求生命周期（顺序不可颠倒）
+
+| # | 阶段 | 关键动作 |
+|---|---|---|
+| 1 | 协议解码 | 识别端点 → 转为 IR Request；解析扩展头与逃生舱 |
+| 2 | 准入 | 虚拟 Key 校验、按「请求模型」维度的 RPM/TPM 限流（实际模型维度的限流在结算阶段回写，见 §4.14）、L1 精确缓存查询（命中直接返回，不消耗推理） |
+| 3 | 特征提取 | 估算 prompt token、轮数、工具、多步关键词、时段、质量档位 |
+| 4 | 路由决策 | 复杂度分档 → 硬过滤 → 效用打分 → 生成 Decision + fallback 链 |
+| 5 | 额度预扣 | 对选中模型的订阅窗口执行 `Reserve`；失败则顺延 fallback 链 |
+| 6 | 上游执行 | IR → Chat Completions 请求；`context` 贯穿；SSE 逐 chunk 透传；首包超时监控 |
+| 7 | 流式编码 | IR Event → 原协议事件流；客户端断开立即取消上游 |
+| 8 | 结算 | 按 `usage` 修正额度、计算成本、写决策日志、更新健康指标、按「实际模型」维度回写限流计数 |
+
+> 缓存必须排在 Prompt 处理与路由之前；限流与额度结算排在响应之后；SSE 必须逐 chunk 透传，整包缓冲会让首 token 延迟翻倍。
+
+### 3.3 进程内依赖
+
+- **Redis**：配额窗口原子计数、限流滑动窗口、L1/L2 缓存索引、Responses API 会话状态。单进程但配额逻辑仍走 Lua 原子操作，为将来多实例留好接口。
+- **config.yaml**：模型池、定价、额度窗口、路由权重、协议开关；支持 `SIGHUP` / fsnotify 热加载。
+- **决策日志**：JSON Lines 写本地文件 + Prometheus 指标；用量明细可选落 SQLite（`modernc.org/sqlite`，纯 Go 无 CGO）。
+
+---
+
+## 4. 协议层设计（三协议兼容）
+
+### 4.1 设计原则：一套 IR，两套编解码方向
+
+三套客户端协议的差异集中在「请求形状」「流式事件」「usage 字段名」。网关内部**只存在一种 IR**，因此：
+
+- **入站**：3 个 Decoder（Chat / Messages / Responses）→ IR Request。
+- **出站**：3 个 Encoder，按「入站协议」对称返回（Chat 请求回 Chat 响应，Messages 请求回 Messages 事件流）。
+- **上游**：固定只发 OpenAI Chat Completions（DeepSeek / MiniMax 原生兼容），Provider 适配器只做少量字段映射。将来接 Anthropic 原生上游时，只需再加一个 Provider 适配器，不动路由与 IR。
+
+这样三协议兼容的成本收敛在编解码层，不扩散到路由、额度、成本、日志。
+
+### 4.2 端点矩阵
+
+| 端点 | 方法 | 入站协议 | 出站协议 | 备注 |
+|---|---|---|---|---|
+| `/v1/chat/completions` | POST | OpenAI Chat Completions | 同协议 | 主链路，含 `stream`；OpenAI 兼容 Agent 的 base_url 带 `/v1` |
+| `/v1/messages` | POST | Anthropic Messages | 同协议 | Claude Code / MiniMax Code；校验 `anthropic-version`，兼容 `?beta=true` |
+| `/v1/messages/count_tokens` | POST | Anthropic Messages | 同协议 | **Agent 专有（官方标注为可选端点）**：本地估算 token，不调上游、不计费、不扣额度；缺失时 Claude Code 会退化为按字符估算 |
+| `/v1/responses` | POST | OpenAI Responses API | 同协议 | Codex CLI；需处理 `previous_response_id` 状态 |
+| `/v1/models` | GET | OpenAI 风格 | 同协议 | 列出 `auto`、模型池**及全部别名**（Codex / Claude Code 会做模型发现）。Claude Code 以 `?limit=1000` 请求、3 秒超时、任何重定向都视为失败；条目需含 `id`，可选 `display_name` / `description` |
+| `/admin/stats` | GET | 内部 | JSON | 用量、成本、额度余量、决策分布 |
+| `/admin/quota` | GET/PUT | 内部 | JSON | 查看 / 手动校准订阅额度计数 |
+| `/admin/agents` | GET | 内部 | JSON | 各 Agent Profile 的识别统计与接入片段生成 |
+| `/healthz` | GET | 内部 | JSON | 存活与上游健康摘要 |
+| `/api/hello` | HEAD | 内部 | 空响应 | Claude Code 的连接预热探测（best-effort），直接返回 200，不参与认证与限流 |
+
+> **base_url 形状差异（最高频的接入故障）**：Claude Code / MiniMax Code 走 Anthropic 协议，客户端会自行拼接 `/v1/messages`，因此 `ANTHROPIC_BASE_URL` 必须是**裸 origin**（如 `http://127.0.0.1:8080`）；Codex、Cline、OpenCode、WorkBuddy 等 OpenAI 兼容客户端的 base_url 必须**带 `/v1`**。网关在同一端口同时提供两类路径，不做路径重写，避免 `/v1/v1/messages` 式 404。
+
+> **WorkBuddy 的容错路径**：其界面明示「仅支持 OpenAI 兼容协议 API」，按 OpenAI 惯例填 `http://127.0.0.1:8080/v1`。但部分桌面客户端把 base_url 当作裸 origin、自行拼 `chat/completions`（不带 `v1`），因此网关额外注册 `POST /chat/completions` 作为 `/v1/chat/completions` 的**并列别名**——两条精确路径指向同一 handler，**不做前缀重写**，所以不会破坏 Anthropic 裸 origin 语义，也不会掩盖 `/v1/v1/...` 这类真实配置错误。启动自检同时打印两种示例地址。
+
+> **认证头差异**：`ANTHROPIC_AUTH_TOKEN` 发 `Authorization: Bearer`，`ANTHROPIC_API_KEY` / Anthropic SDK 发 `x-api-key`，`apiKeyHelper` 两者都发。网关统一归一化（§4.10）。
+
+### 4.3 统一内部表示（Go 契约）
+
+```go
+package ir
+
+type Role string
+const (RoleSystem Role = "system"; RoleUser Role = "user"; RoleAssistant Role = "assistant"; RoleTool Role = "tool")
+
+type CacheControl struct {
+    Type string `json:"type"`           // "ephemeral"
+    TTL  string `json:"ttl,omitempty"`  // "5m" | "1h"
+}
+
+type Part struct {
+    Kind       string // text | image | thinking | tool_use | tool_result
+    Text       string
+    MediaType  string
+    Data       []byte
+    ToolCallID string
+    ToolName   string
+    Input      json.RawMessage
+    Output     json.RawMessage
+    Signature  string        // thinking 块的签名；转 Chat Completions 时整块剥离（§4.11）
+    CacheControl *CacheControl // Anthropic prompt caching 标记：IR 保真并记日志；上游为自动前缀缓存，不转发（§4.11）
+}
+
+type Message struct { Role Role; Parts []Part; Name string }
+
+type Tool struct {
+    Name, Description string
+    Parameters        json.RawMessage // JSON Schema
+}
+
+type GenParams struct {
+    Temperature     *float64
+    TopP            *float64
+    MaxOutputTokens int
+    ReasoningEffort string // "" | low | medium | high | xhigh | max；来源：reasoning_effort / output_config.effort / thinking 档位
+    ThinkingType    string // "" | enabled | adaptive（Claude Code 对未知模型名会发 adaptive）
+    ThinkingBudget  int    // Anthropic thinking.budget_tokens
+    StopSequences   []string
+    JSONMode        bool
+}
+
+type Request struct {
+    RequestID    string
+    Protocol     string // chat | messages | responses
+    AgentProfile string // claude-code | codex | minimax-code | workbuddy | openai-generic | ""
+    ClientModel  string // Agent 原始模型名，响应中原样回写
+    Model        string // 别名解析后：auto | auto:cheap | auto:strong | 内部模型 ID
+    System       []Part
+    Messages     []Message
+    Tools        []Tool
+    Params       GenParams
+    Stream       bool
+    Beta         bool   // /v1/messages?beta=true
+    Hints        Hints  // 扩展头 / ANTHROPIC_CUSTOM_HEADERS 归一化结果
+    Absorbed     []string // 被兼容层吸收或剥离的字段/特性名（如 thinking.adaptive、context_management、defer_loading），写入决策日志
+    RawProtocol  any    // 原请求原文：未知字段不得静默丢弃，先经 §4.11 吸收规则，再决定是否透传
+}
+
+type Hints struct {
+    Quality     string  // high | balanced | cheap
+    MaxCost     float64 // 元，0 = 不限
+    CacheOff    bool
+    Deferrable  bool
+    ForceModel  string
+    Trace       bool
+}
+
+type Usage struct {
+    InputTokens, OutputTokens, CacheReadTokens, CacheWriteTokens int
+    TotalTokens int
+}
+
+type Event struct {
+    Kind       string // start | text_delta | thinking_delta | tool_call_delta | usage | ping | done | error
+    Text       string
+    ToolCallID string
+    ToolName   string
+    ArgsDelta  string
+    Usage      *Usage
+    FinishReason string
+    Err        error
+}
+
+type Response struct {
+    Messages     []Message
+    Usage        Usage
+    FinishReason string
+    Model        string
+}
+```
+
+### 4.4 字段映射表
+
+**Chat Completions → IR**
+
+| 外部字段 | IR |
+|---|---|
+| `messages[].role=system/developer` | `System` |
+| `messages[].content` (string / parts) | `Message.Parts`（text / image_url） |
+| `tools`, `tool_calls`, `tool` role | `Tools` / `Part{Kind:tool_use|tool_result}` |
+| `temperature`, `top_p`, `max_tokens`, `stop`, `response_format` | `GenParams` |
+| `reasoning_effort`（各家扩展） | `GenParams.ReasoningEffort` |
+| `stream`, `stream_options.include_usage` | `Stream` + 强制携带 usage |
+
+**Anthropic Messages → IR**
+
+| 外部字段 | IR |
+|---|---|
+| 顶层 `system`（string / blocks） | `System` |
+| `messages[].content` blocks: `text` / `image` / `tool_use` / `tool_result` / `thinking` | `Message.Parts` |
+| `tools[].input_schema` | `Tool.Parameters` |
+| `max_tokens`（必填） | `GenParams.MaxOutputTokens` |
+| `thinking: {type, budget_tokens}` | `GenParams.ReasoningEffort` + `Part{Kind:thinking}` |
+| `stop_sequences` | `GenParams.StopSequences` |
+| `stop_reason` ↔ `finish_reason` | 出站时反向映射（end_turn / tool_use / max_tokens） |
+
+**Responses API → IR**
+
+| 外部字段 | IR |
+|---|---|
+| `instructions` | `System` |
+| `input`（string / item[]：`message`、`function_call`、`function_call_output`） | `Messages` / `Part{Kind:tool_*}` |
+| `tools`（含 `function`） | `Tools` |
+| `reasoning.effort` / `max_output_tokens` / `temperature` | `GenParams` |
+| `previous_response_id` | **展开历史**（见 4.6） |
+| `store: false` | 不写会话状态 |
+| output items / `output_text` | `Response.Messages` |
+| `usage.input_tokens` / `output_tokens` / `input_tokens_details.cached_tokens` | `Usage` |
+
+### 4.5 流式事件映射
+
+| IR Event | Chat Completions | Anthropic Messages | Responses API |
+|---|---|---|---|
+| `start` | 首个 `chat.completion.chunk` | `message_start` | `response.created` + `response.in_progress` + `response.output_item.added` + `response.content_part.added` |
+| `text_delta` | `choices[0].delta.content` | `content_block_delta{text_delta}` | `response.output_text.delta` |
+| `thinking_delta` | `delta.reasoning_content`（厂商扩展） | `content_block_delta{thinking_delta}` | `response.reasoning_text.delta` / `response.reasoning_summary_text.delta`（以 Codex 实际解析为准） |
+| `tool_call_delta` | `delta.tool_calls[]` | `content_block_start` + `content_block_delta{input_json_delta}` + `content_block_stop` | `response.function_call_arguments.delta` |
+| `usage` | 末 chunk 的 `usage` | `message_delta.usage` | `response.completed.usage` |
+| `ping` | 上游注释行 `:` 原样透传 | `event: ping` | 注释行 `:` |
+| `done` | `finish_reason` + `[DONE]` | `message_delta` + `message_stop` | `response.output_text.done` + `response.content_part.done` + `response.output_item.done` + `response.completed` |
+| `error` | SSE error 对象 | `error` 事件 | `response.failed` / `error` 事件 |
+
+> **官方兼容指南的硬性要求**：流式响应必须按顺序发完整个事件序列，直到最后的 `message_delta` 与 `message_stop`；若在某个 content block 开始之后、最终 `message_delta` 之前干净地结束，Claude Code 会把这次响应当作连接被丢弃。长时间思考期间，上游的 SSE `ping` 事件可能是流上唯一的字节，网关不得剥离或缓冲，否则会触发 Claude Code 的流式空闲看门狗。Responses API 的事件名以 Codex 实际解析为准，M3 联调时抓包核对。
+
+> 三套协议都要求流式结束时拿到 usage。网关统一在上游请求注入 `stream_options.include_usage=true`；若上游不返回，则本地按 tokenizer 估算并标记 `usage_estimated=true`，成本统计按估算口径记录。
+
+### 4.6 Responses API 的有状态语义
+
+Responses API 原生由服务端维护会话（`previous_response_id`），而 DeepSeek / MiniMax 的 Chat Completions 是无状态的。网关处理策略：
+
+1. 每次成功响应生成 `resp_<id>`，把**展开后的 messages + 本次输出**写入 Redis（`gateway:resp:{clientID}:<id>`，TTL 可配，默认 30 天），并在 `usage` 上累计会话 token。
+2. 收到 `previous_response_id` 时，从 Redis 取出历史，拼到本次 `input` 之前，再走正常路由。
+3. `store: false` 时不写状态；找不到 `previous_response_id` 时返回明确错误，不静默丢弃。
+4. 会话历史参与复杂度评分与上下文裁剪，避免长会话把 C2 任务误判为轻量任务。
+5. 只持久化「展开后的 input items + 本次 output items」，**不持久化 `instructions`**：Responses API 语义下 `previous_response_id` 不继承上一轮的 `instructions`，网关继承会悄悄改变系统提示。
+6. Codex 默认以 `store: false` 搭配 `include: ["reasoning.encrypted_content"]` 发送（M3 抓包确认）：此时网关不存状态，Codex 每轮自带全量历史，网关退化为纯协议翻译。`reasoning` item 的 `encrypted_content` 无法由非 OpenAI 上游复现，入站丢弃、出站不生成。
+7. custom tool（`custom_tool_call` / `custom_tool_call_output`，如 Codex 的 `apply_patch` 自由文本或 grammar 工具）映射为普通 function（合成「单个自由文本参数」的 JSON Schema），响应时还原为 custom tool 输出。
+8. 同一 `previous_response_id` 的并发请求按独立分支处理，各自生成新的 `resp_<id>`，互不覆盖，日志标记 `forked=true`。
+
+> 这是三协议里唯一需要网关自持状态的部分，也是 P0 的重点风险项，需在测试中覆盖「多轮 + 工具调用 + 客户端中途断开 + 同一会话并发」。Redis 丢失会话时返回明确错误，不静默重开新会话。
+
+### 4.7 为什么需要独立的 Agent 兼容层
+
+支持 Agent 不等于「多开几个端点」。Agent 客户端与裸 SDK 的行为差异是结构性的：
+
+| 差异维度 | 裸 SDK | Coding Agent | 网关对策 |
+|---|---|---|---|
+| 协议 | 业务自选 | 各 Agent **固定一种**且不互通 | 三协议 Decoder/Encoder（§4.1） |
+| 模型名 | 业务指定 `auto` | **硬编码** `claude-sonnet-4-6`、`MiniMax-M4[1m]`、`gpt-5-codex` | 模型别名 + 未知名兜底路由（§4.9） |
+| 认证 | `Authorization: Bearer` | Bearer / `x-api-key` / `apiKeyHelper` 双发 | 认证头归一化（§4.10） |
+| 专有端点 | 无 | `count_tokens`、`?beta=true`、`/v1/models` 发现 | 补齐端点（§4.11） |
+| base_url 形状 | 带 `/v1` | Claude Code **必须裸 origin**，OpenAI 系必须带 `/v1` | 双形状并存，不重写路径（§4.2） |
+| 专有字段 | 少 | `cache_control`、`thinking`、`tool_use`、1M 上下文，以及 Claude Code 的预发布字段（adaptive thinking、`context_management`、`defer_loading` 等） | IR 保真 + 吸收规则（§4.3 / §4.11） |
+| 重试与中断 | 业务控制 | Agent 自带重试、每轮重发全量对话、用户随时 Esc | 幂等、取消联动、成本口径（§4.13 / §11） |
+
+因此协议层之上增加一层 **Agent Profile**：把「这个请求来自哪个客户端、它认为模型叫什么、它期待什么端点和字段」在协议解码之前识别出来，注入 IR，后续路由、额度、成本、日志全部基于 IR 工作，不因新增 Agent 而改动。
+
+### 4.8 Agent Profile 抽象（Go 契约）
+
+```go
+package agent
+
+type Features struct {
+    CountTokens, Beta, Thinking, CacheControl, ToolUse bool
+    ModelDiscovery, StreamRequired, PreviousResponseID bool
+    LongContext bool
+}
+
+type Profile struct {
+    Name         string            // claude-code | codex | workbuddy | minimax-code | openai-generic | anthropic-generic
+    Protocol     string            // messages | responses | chat
+    AuthHeaders  []string          // 识别优先级，如 ["x-api-key","authorization"]
+    BaseURLHint  string            // "origin" | "v1"，用于生成接入文档与启动自检
+    ModelAliases map[string]string // 客户端硬编码名 → 内部模型 / 档位
+    Features     Features
+    DefaultHints ir.Hints          // 该 Agent 的默认路由偏好
+}
+
+func Identify(r *http.Request) *Profile // 按 path + header 组合识别，未命中回落 generic
+```
+
+`Identify` 在协议解码之前执行，结果挂到 `ir.Request.AgentProfile`。识别依据优先级：`/v1/messages*` → Anthropic 系（再由 `anthropic-beta` / User-Agent 细分 Claude Code 与 MiniMax Code）；`/v1/responses` → Codex；`/v1/chat/completions` → OpenAI 系；显式 `X-GW-Agent` 头可覆盖识别结果，便于调试与自定义 Agent 接入。
+
+WorkBuddy 已确认走 OpenAI 兼容 Chat Completions，与 Cline / OpenCode 同落 `/v1/chat/completions`，仅靠 `X-GW-Agent: workbuddy`（或 User-Agent）细分 Profile，用于归因与默认 Hints。**识别失败不影响请求正确性**：回落 `openai-generic` 仍能完整服务，这是 OpenAI 兼容客户端相比 Anthropic 系最省事的地方。
+
+### 4.9 模型别名与 `/v1/models`（Agent 接入第一道坎）
+
+Agent 会发送它自己认定的模型名，网关**不能**返回 404。三级解析：
+
+1. `model` 为 `auto` / `auto:cheap` / `auto:strong` → 直接走路由。
+2. 命中 `model_aliases` → 映射到内部模型 ID 或档位，例如 `claude-sonnet-4-6 → auto:strong`、`claude-haiku-4-5 → auto:cheap`、`MiniMax-M4[1m] → MiniMax-M4`、`gpt-5-codex → auto:strong`。
+3. 未命中的未知模型名 → **默认按 `auto` 路由**（可配 `unknown_model: route | reject | passthrough`）。这是兼容未预置 Agent 的关键。
+
+`/v1/models` 必须返回 Agent 配置里可能写死的名字（Codex 会校验 `model` 在目录中，Claude Code 也会做发现），因此目录 = 内部模型池 ∪ 别名表 ∪ `auto*`，并附 `capabilities` / `context_window` 元数据。
+
+别名解析位于 IR 之后、路由之前；**响应的 `model` 字段回写客户端原始名称**（部分 Agent 会校验），实际调用模型只记在决策日志与 `X-GW-Decision`。
+
+### 4.10 认证头归一化
+
+| 客户端变量 / 方式 | 实际 header | 网关处理 |
+|---|---|---|
+| `ANTHROPIC_AUTH_TOKEN` | `Authorization: Bearer <key>` | 接受 |
+| `ANTHROPIC_API_KEY` / Anthropic SDK | `x-api-key: <key>` | 接受 |
+| `apiKeyHelper` | 两者都发 | 两者都给时**以 `x-api-key` 为准**；值不一致则 401 |
+| Codex `env_key` / OpenAI SDK | `Authorization: Bearer <key>` | 接受 |
+| `ANTHROPIC_CUSTOM_HEADERS` | 自定义头（如租户、路由标记） | 透传为 `ir.Hints`，可携带 `X-GW-Quality` 等 |
+| `anthropic-version` / `anthropic-beta` | 版本与 beta 头 | 校验并透传，**不吞掉** |
+
+统一收口到一个虚拟 Key 校验器，输出 `ClientIdentity`。Agent 只持有网关虚拟 Key，厂商真实密钥永远不出网关。本机 Agent 场景建议默认监听 `127.0.0.1` 且仍要求虚拟 Key，避免局域网裸奔。
+
+### 4.11 Agent 专有端点与字段保真
+
+| 端点 / 字段 | 来源 | 实现要求 |
+|---|---|---|
+| `POST /v1/messages/count_tokens` | Claude Code | 本地 tokenizer 估算，返回 `{"input_tokens": N}`；**不调上游、不计费、不扣额度** |
+| `POST /v1/messages?beta=true` | Claude Code | 保留 query 但按标准 Messages 处理，不因未知 beta 报错 |
+| `GET /v1/models` | Claude Code / Codex / Cline | 返回模型池 + 别名（§4.9） |
+| `cache_control: {type:"ephemeral", ttl?}` | Claude Code 的 system / content / tools | **必须在 IR `Part.CacheControl` 保真并记入日志**；上游为自动前缀缓存，**不转发**该字段（命中由 §7 稳定前缀保证） |
+| `thinking: {type:"enabled", budget_tokens}` | Claude Code | → `GenParams.ThinkingBudget` / `ReasoningEffort`；thinking token 计入输出 |
+| `thinking: {type:"adaptive"}` | Claude Code 对未知模型名（含 `auto`）默认发送 | 按 `output_config.effort` 或默认档位映射为 `reasoning_effort`，剥离 `adaptive` |
+| `output_config.effort` | Claude Code | → `GenParams.ReasoningEffort` |
+| `context_management` | Claude Code（beta） | 剥离；上下文裁剪由网关 §7 负责 |
+| messages 中的 `role: "system"` | Claude Code 的提醒与附件文本 | 转为 user 消息前缀（不并入最前面的 system，避免破坏前缀稳定） |
+| 工具字段 `strict` / `defer_loading`、`tool_reference` blocks | Claude Code（beta） | 剥离；tool search 在网关后不可用 |
+| advisor 工具类型 | Claude Code（beta） | 剥离该工具条目 |
+| 历史中的 `thinking` / `redacted_thinking` blocks | Claude Code 回传 | 整块剥离（签名无法由非 Anthropic 上游验证） |
+| `anthropic-beta` / `anthropic-version` | Claude Code | 校验并记录，**不转发**到 Chat Completions 上游；建议客户端设 `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` |
+| 错误响应体 | 官方要求原样转发 | 网关自产错误用 Anthropic 错误形状；上游错误保留原 body |
+| `retry-after` / `x-should-retry` / `anthropic-ratelimit-unified-*` | 官方要求 | `retry-after` 用整数秒；其余透传或按规则生成 |
+| system 归因块 | Claude Code 在 system 首位插入 | 保持为独立数组项，**不得把 system 数组合并为单个字符串** |
+| `tool_use` / `tool_result` blocks | Claude Code | → IR `Part` → 上游 `tool_calls` / `tool` message；往返必须保序、ID 不变 |
+| `CLAUDE_CODE_EFFORT_LEVEL=max`、长上下文自动压缩 | MiniMax Code | 视为 C2 强信号；上下文超过模型 `context_limit` 时触发裁剪而非 400 |
+| `previous_response_id` / `store` | Codex | §4.6 会话状态 |
+| `reasoning: {effort}` | Codex / Responses | → `GenParams.ReasoningEffort` |
+
+> **关于 `cache_control` 的修正（v0.2）**：v0.1 假设「`cache_control` 被静默丢弃会让账单翻倍」，并要求 P0 断言该字段到达上游。核查后：DeepSeek 与 MiniMax 的 OpenAI 兼容端点都是**自动前缀缓存**，不接受 `cache_control` 标记，所以该断言无法实现，剥离它也不会多计费。真正决定账单的是**前缀是否逐字稳定**（§7）。IR 仍保留该字段，用于决策日志、命中分析，以及将来接入 Anthropic 原生上游时直接转发。P0 集成测试改为断言「上游请求的 messages 前缀与客户端一致：无重排、无注入、无 system 合并」。
+
+> **对所有 Agent 都成立**：既然上游是自动前缀缓存，客户端打不打 `cache_control` 都不影响命中。网关必须自己保证 system prompt / 工具定义逐字不变且置于最前（§7 稳定前缀），并在决策日志记录 `prefix_hash` 与实际 `cache_read_tokens`；否则享受不到 flash 输入 2 元 → 0.04 元/百万（高峰）的 50 倍价差。Claude Code 的 system 归因块自 v2.1.181 起在同一会话内稳定，可以作为前缀的一部分。
+
+### 4.12 主流 Agent 接入矩阵（验收清单）
+
+| Agent | 协议 | base_url 形状 | 客户端配置要点 | 网关侧要点 |
+|---|---|---|---|---|
+| **Claude Code** | Messages | **裸 origin** | `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`；`ANTHROPIC_AUTH_TOKEN=<虚拟Key>`；`ANTHROPIC_MODEL=auto`；`ANTHROPIC_DEFAULT_HAIKU_MODEL=auto:cheap`（后台小任务；旧变量 `ANTHROPIC_SMALL_FAST_MODEL` 未在官方指南中提及）；`ANTHROPIC_DEFAULT_SONNET_MODEL` / `ANTHROPIC_DEFAULT_OPUS_MODEL` 也指向 `auto`，避免内部路径去请求真实 Claude 模型；`~/.claude.json` 加 `hasCompletedOnboarding:true`；`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`；建议 `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` | 支持 `x-api-key` / Bearer、`count_tokens`（可选）、beta、`cache_control`、`thinking`；按 §4.11 吸收预发布字段；`/status` 应显示网关地址。官方声明：不支持通过网关把 Claude Code 路由到非 Claude 模型（可用但不受官方支持） |
+| **Codex CLI** | Responses | **带 `/v1`** | `~/.codex/config.toml` 顶层 `model = "auto"`、`model_provider = "gateway"`（须写在所有 `[表]` 之前）；`[model_providers.gateway]` 填 `base_url="http://127.0.0.1:8080/v1"`、`env_key="GATEWAY_API_KEY"`、`wire_api="responses"` | 自 0.95 起**只支持 `responses`**（0.94 及以前保留 `chat` 但已弃用；新版里 `wire_api="chat"` 是配置加载错误）；`/v1/models` 必须列出 `auto`；`previous_response_id` 状态；custom tool 与 reasoning item 策略见 §4.6；注意客户端自带 `request_max_retries` |
+| **MiniMax Code / MiniMax 系工具** | Messages（官方 `/anthropic` 兼容） | **裸 origin** | 把官方 `ANTHROPIC_BASE_URL=https://api.minimax.cn/anthropic` 换成网关 root；模型名保持 `MiniMax-M4[1m]` 或改 `auto`；官方配置常用 `ANTHROPIC_DEFAULT_SONNET/OPUS/HAIKU_MODEL` 全部指向同一模型 | 别名 `MiniMax-M4[1m]` → `MiniMax-M4`；`effort=max` 视为 C2 强信号；1M 上下文，超过 `context_limit` 时裁剪 |
+| **WorkBuddy / 桌面 Agent** | **OpenAI 兼容 Chat Completions**（界面明示「仅支持 OpenAI 兼容协议 API」） | **带 `/v1`** | 「添加模型」→ 自定义供应商：`base_url=http://127.0.0.1:8080/v1`、API Key = 网关虚拟 Key、模型 ID 填 `auto`（或 `auto:cheap` / `auto:strong` 锁档）；认证为 `Authorization: Bearer` | 走最薄的主链路：**不发** `x-api-key` / `anthropic-version` / `cache_control` / `thinking`，工具调用为 OpenAI `tool_calls` 形态；`/v1/models` 需含 `auto`；**网关须自行构造稳定前缀**（§4.11 末注记） |
+| **Cline / Cursor / OpenCode / Qwen Code / Gemini CLI / Goose / Continue / Roo** | OpenAI 兼容 Chat | 带 `/v1` | 注册自定义 OpenAI Compatible provider，`baseURL=http://127.0.0.1:8080/v1`，模型填 `auto` | 自动兼容；Cursor 的 Tab 补全与订阅模式不走自定义 API，属明确边界 |
+
+每个 Agent 的冒烟用例（以 Claude Code 为例）：
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/v1/messages \
+  -H "x-api-key: $GATEWAY_API_KEY" -H "anthropic-version: 2023-06-01" \
+  -H 'content-type: application/json' \
+  -d '{"model":"auto","max_tokens":64,"messages":[{"role":"user","content":"只回复 OK"}]}'
+```
+
+WorkBuddy（OpenAI 兼容）冒烟用例：
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" \
+  -H 'content-type: application/json' \
+  -d '{"model":"auto","stream":false,"max_tokens":64,"messages":[{"role":"user","content":"只回复 OK"}]}'
+```
+
+> **已确认事实（2026-12-07，用户提供）**：WorkBuddy「添加模型」界面明示 **「仅支持 OpenAI 兼容协议 API」**。因此 WorkBuddy 固定走 `/v1/chat/completions`，认证仅 `Authorization: Bearer`，**不需要** Anthropic Messages / Responses 分支，也不发 `x-api-key`、`anthropic-version`、`cache_control`、`thinking`；工具调用为 OpenAI `tool_calls` 形态，流式是标准 SSE `data: {...}` + `[DONE]`。它与 Cline / OpenCode 共用最薄的主链路，差异仅在 `agent_profile` 归因与默认 Hints。唯一仍需首次连接验证的是 `base_url` 是否带 `/v1`，已由 §4.2 的并列路径别名兜底，不阻塞实现。
+
+**落地优先级（已确认）**：Claude Code（M2）> Codex（M3）> WorkBuddy（随 M1 主链路自然支持）> MiniMax Code 及其他 OpenAI 兼容客户端。
+
+验收标准：三协议各跑通「非流式 / 流式 / 一次工具调用 / 客户端中断」四种，决策日志中出现 `agent_profile`、别名解析结果、`Absorbed` 字段列表与 `cache_control` 保真标记；Claude Code 用例额外断言完整事件序列、`ping` 透传与错误体形状；WorkBuddy 用例额外断言响应 `model` 回写为客户端原名、`X-GW-Decision` 含实际调用模型。
+
+### 4.13 Agent 流量对成本模型的影响
+
+- Agent 每轮**重发全量对话**（含工具结果），输入 token 随轮次线性增长 → 稳定前缀与上下文裁剪的收益被放大，但也更容易把 C0 任务误判成 C2。复杂度评分中 `prompt_tokens` 应按「增量 token」做衰减，或与 `turns` 分别归一，避免长会话一律走强模型。
+- Agent 自带重试（`request_max_retries` / `stream_max_retries`），网关侧 `max_attempts` 需与客户端错开，避免 2×2=4 次调用；响应头返回 `X-GW-Attempt`，日志按 `request_id` 去重。
+- 用户随时中断 → `r.Context()` 取消必须立即中止上游推理，否则继续烧输出 token（§11）。
+- 1M 长上下文可能超过模型 `context_limit`，应裁剪而非直接 400，裁剪动作写入决策日志。注意 Claude Code 对它不认识的模型名默认按 200K 窗口工作，可用 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` 等变量调整。
+- 建议为每个 Agent Profile 设默认 `DefaultHints`（如 Claude Code 默认 `quality=balanced`、后台小模型走 `auto:cheap`），让路由偏好可配置而非散落在代码里。
+
+### 4.14 多 Agent 并发共存（同一主机同时接入）
+
+**目标形态**：一个网关进程、一个监听端口（本机 `127.0.0.1:8080`），Claude Code、Codex、WorkBuddy、MiniMax Code、Cline 等**同时连接、并发请求**，互不干扰；共享同一份 MiniMax 订阅额度、模型健康状态与缓存，但成本与决策按 Agent / 虚拟 Key 归因。
+
+**请求级隔离**：链路全程无共享可变状态——
+
+```
+HTTP 请求 → Identify(Profile) → Auth(ClientIdentity) → 独立 IR Request
+          → 独立 Decision → 独立 reserveToken → 独立 SSE writer → 独立 DecisionRecord
+```
+
+每个请求只持有自己的 `context.Context`、自己的 `http.Flusher`、自己的 `reserveToken`。路由引擎实现为**无状态纯函数**（输入 IR + 配置快照 + 健康快照 → Decision），可安全并发。**禁止**用包级全局变量保存「当前模型 / 当前会话 / 当前额度」，也禁止多个连接复用同一个响应缓冲。
+
+| 共享资源 | 并发风险 | 机制 |
+|---|---|---|
+| MiniMax 订阅额度 | 多 Agent 同时预扣导致**超发** | Redis Lua 原子 `Reserve`（§6.4）+ 官方余量同步（§6.2），`reserveToken` 幂等 + TTL 自动回收；这是多 Agent 场景下 Redis 不可省的核心原因 |
+| 模型健康 / 延迟统计 | 并发更新数据竞争 | `sync.RWMutex` 保护滑动窗口，或单 goroutine 聚合 channel |
+| 配置热加载 | 逐字段改导致读到半新半旧 | `atomic.Pointer[Config]` 整体替换快照 |
+| L1 精确缓存 | 不同用户 / Agent 命中彼此结果，造成**内容泄露** | 缓存 key = `hash(clientID + agent + 规范化 prompt)`，**必须含 clientID** |
+| Responses 会话状态 | 跨 Agent / 跨 Key **串会话** | Redis key = `gateway:resp:{clientID}:{id}`，读取时校验归属；`previous_response_id` 只在同 client 内可解析 |
+| 决策日志 / 指标 | 并发写串行化 | 单 goroutine 落盘或带锁 writer；Prometheus 客户端本身并发安全 |
+| SSE 长连接 | 全局写超时 / 共享缓冲互相阻塞 | `write_timeout=0`；每连接独立 `Flusher` + 独立缓冲；客户端 A 断开不得影响 B |
+
+**限流与公平性**：按 `(clientID, agent, model)` 三维滑动窗口限流（RPM / TPM / 并发数），避免某个 Agent 的循环把订阅额度打满后其余 Agent 集体降级。`model` 维度分两段：准入阶段按客户端请求的模型名（含别名）限流，结算阶段按实际调用的模型回写（§3.2）；可选 `agents.profiles[].quota_share` 为关键 Agent 预留订阅额度比例（默认不预留，先到先得）。额度耗尽时**所有 Agent 一致回落** DeepSeek，不出现「部分 Agent 能用 MiniMax、部分不能」的不确定状态。
+
+**归因**：决策日志、`/admin/stats` 与 Prometheus label 均带 `agent` / `client` 维度，可回答「本月 Codex 与 Claude Code 各消耗多少订阅额度、各命中多少次缓存」。
+
+隔离相关配置项（完整示例见 §9）：
+
+```yaml
+server:
+  addr: "127.0.0.1:8080"
+  max_concurrent_streams: 64
+  api_keys:                       # 可选：每 Agent 一个虚拟 Key，便于隔离与归因
+    - { name: claude-code, env: GW_KEY_CLAUDE }
+    - { name: codex,       env: GW_KEY_CODEX }
+    - { name: workbuddy,   env: GW_KEY_WORKBUDDY }
+isolation:
+  cache_key_include_client: true
+  response_state_namespace: client
+  limits:
+    per_agent: { rpm: 120, tpm: 200000, concurrent: 16 }
+    global:    { concurrent: 64 }
+```
+
+> 多个虚拟 Key 是**可选**的：单 Key 也能并发，只是无法做按 Agent 的独立限流与成本归因。推荐至少给「交互式 Agent」与「后台批量任务」各一个 Key。
+
+**并发验收**：`go test -race` 下用 N 个 goroutine 模拟三协议混合并发，断言：订阅额度不超发、Responses 会话不串、SSE 不串流、客户端 A 断开不影响 B、决策日志条数与请求数一致且 `agent` 标签正确。
+
+---
+
+## 5. 路由引擎
+
+### 5.1 五步流水线
+
+```mermaid
+flowchart LR
+    S1[提取特征<br/>token·轮数·工具·时段] --> S2[复杂度评分<br/>阈值 α → C0/C1/C2]
+    S2 --> S3[硬过滤<br/>质量下限·能力·健康·额度·预算]
+    S3 --> S4[效用打分<br/>质量−成本+订阅加权−时延]
+    S4 --> S5[决策输出<br/>可解释 + fallback 链]
+```
+
+### 5.2 特征与复杂度评分
+
+`score ∈ [0,1]`，加权求和后按阈值分档。参考 RouteLLM：`α` 调高 → 更多请求走便宜模型（省钱）；调低 → 更多请求走强模型（保质量）。
+
+| 特征 | 权重示例 | 说明 |
+|---|---|---|
+| prompt token 数（分桶） | 0.20 | `<512 → 0`、`512~4K → 0.4`、`4K~32K → 0.7`、`>32K → 1.0` |
+| 代码 / 数学关键词 | 0.20 | 正则命中：算法、证明、重构、debug、复杂度分析等 |
+| 是否带 tools | 0.15 | Agent / 多步工具调用倾向强模型 |
+| 多步 / 规划关键词 | 0.15 | "先…再…"、"设计"、"对比并给出方案" |
+| 消息轮数 | 0.10 | 长会话提高分档 |
+| 显式 `reasoning_effort=high` | 0.10 | 客户端显式声明 |
+| 期望长输出 | 0.10 | `max_tokens` 较大或含"详细/完整" |
+
+分档：`score < 0.35 → C0`、`0.35 ≤ score < 0.70 → C1`、`≥ 0.70 → C2`。全部阈值与权重配置化。
+
+### 5.3 硬过滤（保证质量底线的关键）
+
+按顺序剔除候选：
+
+1. **质量下限**：C2 任务仅保留 `tier=strong` 且 `Quality ≥ 0.90` 的模型；C1 保留 `Quality ≥ 0.75`；C0 全放行。→ 防止为省钱把复杂推理塞给 flash。
+2. **能力匹配**：`vision` / `tools` / `json` / `contextLimit` / `maxOutput` 必须满足 IR Request。
+3. **健康状态**：熔断器打开、连续失败率超阈值、首包超时超阈值的渠道剔除。
+4. **订阅额度**：按 §6.2 的闸门预检，`pct_remaining - inflight_pct - safety_pct < est_pct` 即剔除该订阅模型。
+5. **成本预算**：单次 `EstimatedCost > X-GW-Max-Cost` 或日预算耗尽则剔除。
+6. **兜底链同规则**：§5.6 的 fallback 链必须经过同一套 1~5 过滤，C2 任务不得 failover 到 `tier=light` 模型。
+
+### 5.4 效用打分
+
+```
+utility = wq·Quality − wc·EffectiveCost + ws·QuotaRemainRatio − wl·LatencyP95 − wr·HealthRisk
+```
+
+- `EffectiveCost`：订阅额度内返回 **0**（只扣配额窗口），按量模型按 `in·missPrice + hit·hitPrice + out·outPrice` 折算，并乘以当前时段系数（DeepSeek 空闲时段半价）。
+- `QuotaRemainRatio`：剩余比例越高权重越大；订阅窗口临近重置时略提高权重（额度过期作废，应优先消耗）。
+- `LatencyP95` / `HealthRisk`：来自近期滑动窗口统计。
+- 默认权重：`{quality:0.45, cost:0.25, subscription:0.20, latency:0.07, risk:0.03}`，全部可热加载。
+
+**结果示例**：C1 任务、`MiniMax` 额度余量 72% → `MiniMax-M4` 因 `EffectiveCost=0 + 订阅加权` 排第一；额度耗尽后该模型被硬过滤，`deepseek-flash`（空闲时段）升为首选。
+
+**P0 阶段的质量优先模式（已确认）**：`routing.mode: strong_only` 时，`auto` 与 `auto:strong` 等价 strong 档，复杂度分档只写入日志，不参与选型。理由：`quality` 目前是占位值，没有测量依据，而硬过滤完全依赖它。待影子流量与回归集给出质量保持率数据后，再切到 `routing.mode: complexity`。
+
+**`auto:cheap` 是例外（v0.2 修订）**：它映射到 light 档（M3.1 Flash / `deepseek-flash`），不跟随 `strong_only`。理由有二：这是客户端对后台小任务的显式选择（Claude Code 的 `ANTHROPIC_DEFAULT_HAIKU_MODEL`）；M0 实测 M3.1 Flash 的额度消耗速率约为 M4 的十分之一，让后台任务走 light 档能显著延长 5 小时窗口的可用时间（§6.5）。
+
+### 5.5 决策与可解释性
+
+每次请求输出 `Decision` 并写入日志与响应头 `X-GW-Decision`（Base64 JSON，避免 header 注入）：
+
+```go
+type Decision struct {
+    Model, Provider, Tier string
+    Mode       string        // strong_only | complexity
+    Complexity float64
+    Reason     string        // "MiniMax 额度剩余 72%，边际成本 0，质量满足 C1"
+    Scores     []ModelScore  // 含每个候选的得分明细与落选原因
+    Fallback   []string      // 有序兜底链
+    EstimatedCost float64
+}
+```
+
+`ModelScore.RejectReason` 必须记录硬过滤在哪一步被剔除，便于回放与调参。
+
+### 5.6 failover 与重试
+
+- 兜底链由配置给出有序列表，默认 `["MiniMax-M4", "deepseek-v4-pro"]`，并**经过 §5.3 同一套硬过滤**后裁剪；`deepseek-flash` 只出现在 C0/C1 任务的兜底链里。
+- 只重试**未产出输出 token** 的失败：连接失败、首包超时、429、5xx；401/400 参数错误不重试。
+- 429 要区分两类：**限流类**按退避重试；**额度耗尽类**（响应体或 `anthropic-ratelimit-*` 指示套餐额度用尽）不重试，把该窗口标记为冷却（§6.5），直接切按量模型。
+- 重试带指数退避 + jitter，`max_attempts` 默认 2；每次重试记录日志，防止重复计费口径混淆。
+- 首包超时（可配，默认 30s）触发被动健康检测，连续超阈值则熔断该渠道。
+
+---
+
+## 6. 订阅额度管理器
+
+### 6.1 额度形态（按 M0 实测修正）
+
+旧 Token Plan Max 账号的 `remains` 原始响应（快照时间 2026-12-07 16:47 北京时间）解析结果：
+
+| 字段（`model_name: "general"`） | 值 | 含义 |
+|---|---|---|
+| `start_time` / `end_time` | 1796626800000 / 1796644800000 | 5 小时窗口为 2026-12-07 15:00 至 20:00（北京时间），**按整点对齐**，不是从首次使用起算的任意滚动 |
+| `remains_time` | 11533694 ms | 距窗口重置的倒计时，等于 `end_time - 当前时间` |
+| `current_interval_remaining_percent` | 34 | 5 小时窗口剩余百分比（整数）。与前一次快照（面板显示 45%、重置 3h 18m）相隔约 6 分钟，降了 11 个百分点 |
+| `current_interval_total_count` / `current_interval_usage_count` | 0 / 0 | 文本模型不走次数口径，不能用这两个字段做除法 |
+| `weekly_start_time` / `weekly_end_time` | 1796572800000 / 1797177600000 | 周窗口为周一 00:00 至下周一 00:00（北京时间），自然周 |
+| `current_weekly_remaining_percent` | 100 | 周额度无限制 |
+| `current_interval_status` / `current_weekly_status` | 1 / 3 | 语义未验证，网关不依赖 |
+| `base_resp.status_code` | 0 | 0 表示成功，非 0 一律按同步失败处理 |
+
+- `model_remains` 数组里还有 `model_name: "video"`（窗口为自然日 00:00 至 24:00），与网关无关，忽略。
+- 消耗速率按模型不同：M3.1 Flash 每 5 小时约 150M token，M4 只有十几 M token。同一个百分比下，M4 的 token 预算约为 M3.1 Flash 的十分之一。
+- 结论：窗口上限**不能写成固定 token 数**。本地计数只能做在途估算，真正的闸门是官方百分比；窗口边界直接取接口的 `start_time` / `end_time`，网关不自己推算。
+
+```go
+type RemainsEntry struct {
+    ModelName       string  `json:"model_name"`
+    StartTime       int64   `json:"start_time"`                          // ms
+    EndTime         int64   `json:"end_time"`                            // ms
+    RemainsTime     int64   `json:"remains_time"`                        // ms
+    IntervalPercent float64 `json:"current_interval_remaining_percent"`
+    WeeklyStartTime int64   `json:"weekly_start_time"`
+    WeeklyEndTime   int64   `json:"weekly_end_time"`
+    WeeklyPercent   float64 `json:"current_weekly_remaining_percent"`
+}
+type RemainsResponse struct {
+    ModelRemains []RemainsEntry `json:"model_remains"`
+    BaseResp     struct {
+        StatusCode int    `json:"status_code"`
+        StatusMsg  string `json:"status_msg"`
+    } `json:"base_resp"`
+}
+type QuotaSnapshot struct {
+    PctRemaining float64   // 通用 5 小时窗口剩余百分比，0~100
+    WindowStart  time.Time // = start_time
+    ResetAt      time.Time // = end_time
+    SyncedAt     time.Time
+}
+```
+
+### 6.2 三层：官方百分比闸门 + 在途估算 + 在线校准
+
+| 层 | 作用 | 机制 |
+|---|---|---|
+| 官方快照（Remote） | 闸门：剩余百分比与窗口边界 | 后台 goroutine 按 `interval`（默认 30s）调 `GET https://www.minimax.cn/v1/token_plan/remains`，`Authorization: Bearer <订阅Key>`；取 `model_name == "general"` 的条目，把 `pct_remaining`、`window_start`、`reset_at` 写入 Redis `quota:remote:{plan}`，带 `synced_at` |
+| 在途估算（Inflight） | 挡住两次同步之间的并发超发 | 每个在途请求按 `est_pct = est_tokens / tokens_per_window[model]` 预扣；`tokens_per_window` 是「100% 窗口对应多少 token」的校准值 |
+| 在线校准（Calibration） | 修正 `tokens_per_window` | 每次结算后若已有更新的快照，计算 `tokens_used / pct_delta` 作为观测值，用 EWMA 更新该模型的校准值；跨重置点的观测丢弃 |
+
+判定规则：
+
+1. 同步新鲜（`now - synced_at < stale_after`，默认 2 分钟）：`pct_remaining - inflight_pct - safety_pct >= est_pct` 才放行，默认 `safety_pct = 3`。
+2. 同步过期：`safety_pct` 提高到 10；超过 10 分钟未同步则不再放行订阅模型，回落 DeepSeek。
+3. 接口认证失败或返回「无有效套餐」：告警并停止放行订阅模型，不盲目放行。
+4. 订阅费已沉没，额度内 `EffectiveCost=0`；闸门不过则硬过滤，路由自动切 DeepSeek，无需人工干预。
+
+> **关于消耗速率校准**：百分比是整数，M4 的 1% 约 15 万 token，单个小请求测不出变化，所以**不做合成请求校准**（既浪费额度又不可靠）。改为上线后用真实流量在线校准（第三层），初值取用户实测的 M4 约 15M、M3.1 Flash 约 150M。缓存命中 token 是否按全额计入窗口，同样靠在线校准的观测值判断。
+
+### 6.3 预扣 → 结算 → 回滚
+
+| 操作 | 时机 | 动作 |
+|---|---|---|
+| `Reserve(ctx, modelID, estTokens)` | 路由选中订阅模型、发上游前 | Lua 原子检查「远程百分比 - 在途 - 安全余量」并预扣 `est_pct`，返回 `reserveToken` |
+| `Settle(ctx, token, usage)` | 成功拿到 usage | 按 `actual_tokens / tokens_per_window[model]` 修正在途值；把 `(tokens, 时间)` 记入校准样本 |
+| `Release(ctx, token)` | 上游失败 / 客户端取消 / 参数错误 | 在途值全额回滚 |
+
+### 6.4 Redis Lua 原子预扣（示意）
+
+```lua
+-- KEYS[1]: quota:remote:{plan}     官方快照的剩余百分比（0~100）
+-- KEYS[2]: quota:inflight:{plan}   在途预扣百分比
+-- ARGV[1]: est_pct                 本次预扣
+-- ARGV[2]: safety_pct              安全余量
+-- ARGV[3]: ttl（秒）
+local est = tonumber(ARGV[1])
+local safety = tonumber(ARGV[2])
+local rem = tonumber(redis.call('GET', KEYS[1]) or '0')
+local inf = tonumber(redis.call('GET', KEYS[2]) or '0')
+if rem - inf - safety < est then return 0 end
+redis.call('INCRBYFLOAT', KEYS[2], est)
+redis.call('EXPIRE', KEYS[2], ARGV[3])
+return 1
+```
+
+> 生产实现需补充：在途值用明细（每条预扣带 `reserveToken` 与 TTL，Lua 内求和）而不是单个累加 key，否则进程崩溃后预扣无法回收；`reserveToken` 幂等；快照过期与 Redis 不可用时的降级（默认：**拒绝订阅模型，回落按量模型**，绝不盲目放行导致超额）。
+
+### 6.5 额度耗尽、冷却与分配
+
+- 上游返回额度耗尽类 429（§5.6）：立即触发一次同步；把窗口写入 `quota:cooldown:{plan}`，TTL 取 `reset_at - now`；冷却期内直接判为耗尽，不再重复撞上游。
+- 5 小时窗口会重置，用不完就作废：`pct_remaining` 高时尽量用订阅（边际成本 0）。
+- `pct_remaining` 低且重置还远时，订阅额度应留给高价值请求：`auto:cheap` 走 light 档（M3.1 Flash，消耗速率约为 M4 的十分之一）；复杂度路由解锁后 C0/C1 也走 light 档。
+- `/admin/quota` 提供手动校准（把 `pct_remaining` 设为控制台读数）与冷却清除，写回 Redis 并记审计日志。
+
+---
+
+## 7. 成本模型与降本策略
+
+### 7.1 成本计算
+
+```go
+func EffectiveCost(m ModelSpec, u Usage, now time.Time, hitRatio float64) float64 {
+    if m.PlanID != "" { return 0 } // 订阅额度内，只扣窗口
+    p := m.Pricing.At(now)          // 按高峰/空闲选价（缓存命中价同样分峰谷）
+    in := float64(u.InputTokens-u.CacheReadTokens) * p.InputMiss / 1e6
+    hit := float64(u.CacheReadTokens) * p.CacheHit / 1e6
+    out := float64(u.OutputTokens) * p.Output / 1e6
+    return in + hit + out
+}
+```
+
+`Pricing` 全部配置化，含高峰/空闲时段定义（北京时间工作日 9:00–12:00、14:00–18:00 为高峰）。
+
+### 7.2 降本手段（按投入产出排序）
+
+| 优先级 | 手段 | 预期收益 | 阶段 |
+|---|---|---|---|
+| P0 | **稳定前缀**：固定 system prompt / 工具定义逐字不变并置于最前，命中厂商前缀缓存 | DeepSeek flash 输入 2 元 → 0.04 元/百万（50×），零额外组件 | P0 内置规范 |
+| P0 | L1 精确缓存（规范化 prompt 哈希） | 重复请求零成本、零误判 | P1 |
+| P0 | 上下文裁剪（滑动窗口 + 超阈值摘要、去重 system、按档位限 `max_tokens`） | 直接减少输入/输出 token | P1 |
+| P1 | 分时段调度：`X-GW-Deferrable` 离线任务延到空闲时段 | DeepSeek 半价 | P1 |
+| P1 | L2 语义缓存（embedding + 余弦 ≥0.90；`temperature>0` / 工具调用时跳过） | 相似问法复用，需防误命中 | P2 |
+| P2 | 级联升级（小模型先答、置信度低升强模型） | 只在延迟容忍场景开，防成本翻倍 | P2 |
+
+> **稳定前缀规范**（上游是自动前缀缓存，前缀逐字稳定是唯一可控变量）：网关不得重排 messages、不得在 system 前注入时间戳或随机 ID、不得把 system 数组合并为单个字符串（Claude Code 归因块要求独立数组项）；工具定义的顺序与 JSON 序列化必须确定（Go map 统一按 key 排序）；历史消息里的 `reasoning_content` 等扩展字段不得回写到上游（是否触发 400 在 M1 实测）。缓存键按「规范化后的完整 prompt」计算；`X-GW-Cache: off` 可显式关闭。前缀命中率必须用 `cache_read_tokens` 实测验证，不能只看厂商文档。
+
+> RouteLLM 的省成本前提是**只调用一次模型**；本设计不做「多模型生成再择优」，也不默认开启级联。
+
+---
+
+## 8. 质量保障与可观测
+
+- **影子流量**：按比例把同一请求额外发给强模型，只记录不返回，对照计算「质量保持率」。P0 阶段 `auto` 默认走 strong，不需要影子，默认比例 **0**；打开复杂度路由后设为 2%。
+- **回归集**：保留 200~500 条真实 prompt，定期跑「全强模型基线」与「路由结果」对比。P0 阶段只观测，不设硬承诺。参考口径：RouteLLM 在 MT-Bench 上是质量保持 95%、成本削减 85%，但 MMLU 只有 45%、GSM8K 只有 35%，2026 年独立复现约 31.7%；编程 Agent 流量的任务分布不同，不可照搬。打开复杂度路由的门槛由实测数据决定。
+- **质量下限硬约束**（§5.3 第 1 条）是保质量的主要机制；`X-GW-Quality: high` 可强制走 strong 档。
+- **决策日志字段**：`request_id`、时间戳、协议、决策与理由、provider/model、复杂度分、候选中各模型得分与落选原因、`input/output/cache tokens`、TTFT、总耗时、`EffectiveCost`（元）、额度扣减、fallback 次数、缓存命中、usage 是否估算。
+- **Prometheus 指标**：请求数（按协议/模型/档位）、TTFT / 总延迟直方图、token 与成本计数器、缓存命中率、额度余量 gauge、熔断状态、路由决策分布。
+- **热加载**：`α`、权重、定价、模型池、fallback 链通过 `SIGHUP` 或 fsnotify 生效，改配置不改代码、不重启丢连接。
+
+---
+
+## 9. 配置规范（config.yaml）
+
+```yaml
+server:
+  addr: "127.0.0.1:8080"    # 本机 Agent 场景默认只监听 loopback
+  read_timeout: 30s
+  write_timeout: 0s          # SSE 长连接，不设全局写超时
+  first_byte_timeout: 30s
+  max_body_bytes: 10485760
+  max_concurrent_streams: 64
+  api_keys:                  # 虚拟 Key，仅存哈希或引用环境变量；单 Key 也能多 Agent 并发
+    - { name: claude-code, env: GW_KEY_CLAUDE }
+    - { name: codex,       env: GW_KEY_CODEX }
+    - { name: workbuddy,   env: GW_KEY_WORKBUDDY }
+    - { name: generic,     env: GATEWAY_API_KEY }
+
+isolation:                   # 多 Agent 并发共存，见 §4.14
+  cache_key_include_client: true
+  response_state_namespace: client   # previous_response_id 按 client 隔离
+  limits:
+    per_agent: { rpm: 120, tpm: 200000, concurrent: 16 }
+    global:    { concurrent: 64 }
+
+redis:
+  addr_env: REDIS_ADDR
+  password_env: REDIS_PASSWORD
+  db: 0
+  pool_size: 32
+  responses_ttl: 720h        # Responses API 会话状态保留期
+
+protocols:
+  chat_completions: { enabled: true }
+  anthropic_messages: { enabled: true, version: "2023-06-01" }
+  responses: { enabled: true }
+
+agents:                          # Agent Profile，见 §4.8 / §4.12
+  identify_header: "X-GW-Agent" # 显式覆盖识别结果，便于自定义 Agent 与调试
+  unknown_model: route          # route | reject | passthrough；未知模型名默认按 auto 路由
+  auth_headers: ["x-api-key", "authorization"]   # 都给时以第一个为准
+  profiles:
+    - name: claude-code
+      protocol: messages
+      base_url_hint: origin     # 必须裸 origin，客户端自行拼 /v1/messages
+      features: { count_tokens: true, beta: true, thinking: true, cache_control: true, tool_use: true, model_discovery: true }
+      default_hints: { quality: balanced }
+    - name: codex
+      protocol: responses
+      base_url_hint: v1
+      features: { model_discovery: true, previous_response_id: true, tool_use: true, stream_required: true }
+      default_hints: { quality: balanced }
+    - name: minimax-code
+      protocol: messages
+      base_url_hint: origin
+      features: { thinking: true, cache_control: true, tool_use: true, long_context: true }
+      default_hints: { quality: high }
+    - name: workbuddy           # 已确认：界面标注「仅支持 OpenAI 兼容协议 API」
+      protocol: chat            # 固定 Chat Completions，非 messages / responses
+      base_url_hint: v1
+      # 仅 Bearer 认证；Anthropic 专有字段（x-api-key / cache_control / thinking）均不适用
+      features: { tool_use: true, model_discovery: true, stream_required: true }
+      default_hints: { quality: balanced }
+    - name: openai-generic      # Cline / Cursor / OpenCode / Qwen Code / Goose / Continue / Roo
+      protocol: chat
+      base_url_hint: v1
+      features: { tool_use: true, model_discovery: true }
+
+model_aliases:                  # 客户端硬编码名 → 内部模型 / 档位，见 §4.9
+  claude-sonnet-4-6: auto:strong
+  claude-opus-4-1: auto:strong
+  claude-haiku-4-5: auto:cheap
+  "MiniMax-M4[1m]": MiniMax-M4
+  MiniMax-M2.7: MiniMax-M4
+  gpt-5-codex: auto:strong
+  gpt-5.1: auto
+  qwen3.7-max: auto:strong
+
+providers:
+  deepseek:
+    base_url: "https://api.deepseek.com"
+    api_key_env: DEEPSEEK_API_KEY
+    timeout: 120s
+  minimax:
+    base_url: "https://api.minimax.cn/v1"
+    subscription_key_env: MINIMAX_SUB_KEY   # 订阅 Key，用于套餐额度与 remains 接口
+    payg_key_env: MINIMAX_PAYG_KEY          # 按量 Key，用于额度耗尽后的按量调用；两者不可互换
+    timeout: 120s
+
+pricing:                     # 2026-12-07 与 DeepSeek 官方定价页核对一致；单位 元/百万 token
+  peak_hours: "Mon-Fri 09:00-12:00,14:00-18:00 Asia/Shanghai"   # 不含中国法定节假日
+  deepseek-v4-pro: { peak: {in: 9.0, out: 27.0, cache_hit: 0.30}, off: {in: 4.5, out: 13.5, cache_hit: 0.15} }
+  deepseek-flash:  { peak: {in: 2.0, out: 8.0,  cache_hit: 0.04}, off: {in: 1.0, out: 4.0,  cache_hit: 0.02} }
+
+plans:
+  minimax_tokenplan_max:        # 旧 Token Plan Max 月度会员（已停售，需保持自动续费）
+    sync:
+      enabled: true
+      url: "https://www.minimax.cn/v1/token_plan/remains"
+      key_env: MINIMAX_SUB_KEY
+      interval: 30s
+      stale_after: 2m
+      # 响应字段映射待拿到原始 JSON 后填写，确认前不写死
+    window:                     # 文本模型共用的「通用」5 小时窗口，接口只给剩余百分比
+      name: general_5h
+      api_model_name: general   # remains 响应里 model_remains[].model_name
+      safety_pct: 3             # 同步新鲜时的安全余量
+      stale_safety_pct: 10      # 同步过期时的安全余量
+      hard_stop_after: 10m      # 超过这个时长未同步则不再放行订阅模型
+    week: unlimited             # 控制台显示「无限制」
+    ignore: [video]             # 视频额度与网关无关
+    consumption:                # tokens_per_window：100% 窗口对应多少 token；初值来自实测，运行时在线校准
+      MiniMax-M4: 15000000          # 「十几 M」
+      MiniMax-M3.1-Flash: 150000000 # 「将近 150M」
+
+models:                       # quality 全部是占位值，没有测量依据；M4 之后用影子流量与回归集校准
+  - id: MiniMax-M4
+    provider: minimax
+    tier: strong
+    plan: minimax_tokenplan_max   # 消耗「通用」5 小时窗口；周额度无限制
+    quality: 0.92             # 占位
+    capabilities: [reasoning, code, tools, json]   # 是否支持 vision 待核实
+    context_limit: 1000000    # 用户确认：1M
+    max_output: 262144        # 第三方目录口径，待核实
+  - id: MiniMax-M3.1-Flash
+    provider: minimax
+    tier: light
+    plan: minimax_tokenplan_max   # 同上；消耗速率约为 M4 的十分之一
+    quality: 0.78             # 占位
+    capabilities: [tools, json]
+    context_limit: 1000000    # 待核实
+  - id: deepseek-v4-pro
+    provider: deepseek
+    tier: strong
+    quality: 0.95
+    capabilities: [reasoning, code, tools, json]
+    context_limit: 1000000
+    max_output: 384000
+  - id: deepseek-flash
+    provider: deepseek
+    tier: light
+    quality: 0.80
+    capabilities: [vision, tools, json]
+    context_limit: 1000000
+    max_output: 384000
+
+routing:
+  mode: strong_only          # strong_only（P0 默认，auto 等价 auto:strong）| complexity
+  alpha: 0.62
+  complexity:
+    weights: { prompt_tokens: 0.20, code_math_kw: 0.20, has_tools: 0.15,
+               multi_step_kw: 0.15, turns: 0.10, reasoning_effort: 0.10, long_output: 0.10 }
+    thresholds: { c0: 0.35, c1: 0.70 }
+  min_quality: { c0: 0.00, c1: 0.75, c2: 0.90 }
+  weights: { quality: 0.45, cost: 0.25, subscription: 0.20, latency: 0.07, risk: 0.03 }
+  fallback: ["MiniMax-M4", "deepseek-v4-pro"]   # 经 §5.3 硬过滤后裁剪；light 档只进 C0/C1 的兜底链
+  max_attempts: 2
+
+cache:
+  l1_exact: { enabled: true, ttl: 24h }
+  l2_semantic: { enabled: false, threshold: 0.90 }   # P2 开启
+  stable_prefix: true                                 # 禁止重排 / 注入随机前缀
+
+telemetry:
+  decision_log: "logs/decision.jsonl"
+  shadow_traffic_ratio: 0.00                          # P0 为 0；打开复杂度路由后设 0.02
+  metrics_addr: ":9090"
+  usage_db: "data/usage.db"                          # SQLite，可选
+```
+
+---
+
+## 10. 工程结构与技术选型
+
+```
+llm-gateway/
+├── cmd/gateway/main.go
+├── configs/config.yaml
+├── go.mod
+├── internal/
+│   ├── server/          HTTP 路由、中间件链、SSE 写回、客户端取消联动
+│   ├── agent/           Profile 识别、模型别名、认证归一化、接入片段生成
+│   ├── identity/        虚拟 Key 校验、ClientIdentity、(client,agent,model) 三维限流
+│   ├── protocol/
+│   │   ├── ir/          统一内部表示（Request / Response / Event / Usage）
+│   │   ├── chat/        Chat Completions Decoder + Encoder
+│   │   ├── messages/    Anthropic Messages Decoder + Encoder
+│   │   ├── responses/   Responses API Decoder + Encoder + 会话状态
+│   │   └── codec/       公共映射、usage 归一化、错误码映射
+│   ├── provider/        deepseek.go / minimax.go / registry.go / health.go
+│   ├── router/          features / complexity / filter / score / engine / decision
+│   ├── quota/           window / redis_lua / reserve_settle / admin
+│   ├── cache/           exact / semantic / stable_prefix
+│   ├── cost/            pricing / estimator
+│   ├── health/          breaker / probe / latency_window
+│   ├── config/          load / validate / watch(SIGHUP, fsnotify)
+│   └── telemetry/       decision_log / metrics / shadow
+└── test/                集成用例、故障注入、协议 golden 用例
+```
+
+| 用途 | 选型 | 说明 |
+|---|---|---|
+| HTTP | 标准库 `net/http` + `github.com/go-chi/chi/v5` | 轻量，SSE 可控；不上 Gin |
+| 配置 | `gopkg.in/yaml.v3` | 支持热加载与严格校验 |
+| Redis | `github.com/redis/go-redis/v9` | Lua 原子配额、限流、会话状态 |
+| 指标 | `github.com/prometheus/client_golang` | 标准 Prometheus 口径 |
+| Token 计数 | `github.com/pkoukk/tiktoken-go`（中文按字符估算兜底） | 最终以响应 `usage` 为准，估算需打标。首次使用会联网下载 BPE 文件，离线环境需预置或改用离线 loader |
+| 用量明细 | `modernc.org/sqlite`（纯 Go，无 CGO） | 可选，便于长期对账 |
+| 熔断 | 自实现 | 需按「首包超时」定制，第三方库反而碍事 |
+
+**依赖安装**（定稿实现时执行）：
+
+```bash
+go mod init github.com/yourorg/llm-gateway
+go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
+       github.com/redis/go-redis/v9@latest \
+       github.com/prometheus/client_golang@latest \
+       github.com/pkoukk/tiktoken-go@latest modernc.org/sqlite@latest
+```
+
+---
+
+## 11. 并发、可靠性与安全检查清单
+
+实现前立规矩，逐项在 Code Review 中核对：
+
+- **goroutine 泄漏**：每个上游调用 `context.WithTimeout` + `defer cancel()`；`r.Context()` 取消必须联动取消上游推理；后台 goroutine（健康探测、配额清理）有 `done` 通道与退出路径。
+- **SSE**：逐 chunk 透传，禁止整包缓冲；`Stream.Close()`、`resp.Body` 一律 `defer Close()`；写回失败立即终止上游。
+- **channel**：流式事件通道必须有消费者或有 `select { case <-ctx.Done(): return }` 退出路径；不在无人接收的通道上阻塞发送。
+- **context**：从 HTTP handler 到 Provider 层层传递，不在中间另起 `context.Background()`；超时按首包/整体分别设置。
+- **锁与数据竞争**：共享的健康状态、滑动窗口、配置快照用 `sync.RWMutex` / `atomic` 保护；**不复制含锁结构体**；配置热加载用 `atomic.Pointer[Config]` 整体替换，避免逐字段改。
+- **资源释放**：Redis 连接、`resp.Body`、`sql.Rows`、文件句柄全部 `defer Close()`。
+- **原子性**：Reserve / Settle / Release 由 Lua 保证；`reserveToken` 带 TTL 自动回收，防止进程崩溃后额度永久占用；多 Agent 并发预扣不得超发。
+- **多 Agent 隔离**：缓存 key 与 Responses 会话 key 含 `clientID` 并校验归属；每连接独立 `http.Flusher` 与缓冲；不设全局写超时；路由引擎为无状态纯函数；配置用 `atomic.Pointer[Config]` 整体替换（§4.14）。
+- **安全**：密钥只从环境变量读，配置仅存变量名；日志脱敏，不记录完整 prompt 与密钥；错误响应不泄露上游返回体；虚拟 Key 存哈希比对。
+- **验证**：`go test -race ./...` 必跑；`go vet` / `gofmt` / `golangci-lint` 纳入 CI。
+
+---
+
+## 12. 测试策略
+
+| 层次 | 内容 |
+|---|---|
+| 单元 | 复杂度评分 table-driven（覆盖 C0/C1/C2 边界）、三协议字段映射 golden 用例、成本计算（高峰/空闲/缓存命中）、Lua 配额脚本（用 miniredis） |
+| 集成 | 用 `httptest` 起 mock 上游，跑通三协议 × 流式/非流式 × 命中缓存/未命中；`previous_response_id` 多轮会话；工具调用往返 |
+| 故障注入 | 上游 429 / 5xx / 首包超时 / 断连 / 客户端中途取消 → 验证 failover、额度回滚、无 goroutine 泄漏 |
+| 并发 | `-race` + 并发 100 请求压测配额预扣，验证不超发；SSE 并发写回无串流 |
+| 多 Agent 共存 | 三协议混合并发（Claude Code + Codex + OpenAI 兼容同时打）：额度不超发、Responses 会话不串、`previous_response_id` 跨 client 不可解析、L1 缓存按 client 隔离、A 断开不影响 B、决策日志 `agent` 标签正确 |
+| Agent 字段保真 | `cache_control` / `thinking` / `tool_use` / `tool_result` 往返 golden 用例；断言上游请求的 messages 前缀与客户端一致（无重排、无注入、无 system 合并）；Claude Code 字段吸收规则的 golden 用例（adaptive thinking、`context_management`、`defer_loading`、mid-conversation system、advisor） |
+| 流式与错误 | 完整事件序列直到 `message_stop` / `response.completed`；`ping` 透传；错误体形状与 `retry-after` 整数秒；`HEAD /api/hello`；`/v1/models?limit=1000` 在 3 秒内返回且不重定向 |
+| 回归 | 影子流量对比脚本：质量保持率与成本削减率报表 |
+
+---
+
+## 13. 实施路线
+
+> 第一阶段目标包含三套协议 + 主流 Agent 并发共存。v0.2 把原 P0 的 9 项拆成五个可独立验收的里程碑：先校准事实，再打通一条完整链路，然后按 Claude Code、Codex 的顺序补齐另外两套编解码与 Agent 兼容层，避免并行铺开导致 IR 反复返工。
+
+**M0 事实校准（先做，半天，不写生产代码）**
+
+1. 已完成：确认额度形态——旧 Token Plan Max，文本模型共用「通用」5 小时窗口（接口给剩余百分比与重置倒计时），周额度无限制，消耗速率按模型不同（§6.1）。
+2. 已完成：拿到 `remains` 原始 JSON，字段与窗口边界见 §6.1。
+3. 改为上线后在线校准：百分比是整数，单个小请求测不出变化，不做合成请求校准（§6.2）。
+4. 各发一次真实请求：DeepSeek（flash / v4-pro）与 MiniMax（M4 / M3.1-Flash），记录 usage 字段、缓存命中字段、`reasoning_content` 行为、历史消息带 `reasoning_content` 是否 400、`max_output` 上限。
+5. 抓一次 Claude Code 与 Codex 的真实请求体（`claude --debug`、Codex 日志），确认字段集合与 `store` / `include` 行为。
+
+**M1 主链路（Chat Completions + DeepSeek / MiniMax）**
+
+1. 工程骨架、`config.yaml` 加载与校验、Redis 连接、结构化日志与指标；`atomic.Pointer[Config]` 配置快照。
+2. IR 定义 + Chat Completions Decoder/Encoder（含 SSE 与 usage 归一化）→ 打通主链路。
+3. Provider 适配器（DeepSeek / MiniMax）+ `/v1/models` + 逃生舱。
+4. 路由引擎（`strong_only` 模式 + 硬过滤 + Decision）+ 成本统计 + 决策日志。
+5. WorkBuddy 冒烟用例（走最薄的 chat 链路）。
+
+**M2 Anthropic Messages + Claude Code 兼容**
+
+1. Messages Decoder/Encoder，含完整流式事件序列与 `ping` 透传。
+2. §4.11 的字段吸收规则、`count_tokens`、`HEAD /api/hello`、错误体形状与响应头。
+3. Claude Code 冒烟用例与字段保真 golden 用例。
+
+**M3 OpenAI Responses + Codex 兼容**
+
+1. Responses Decoder/Encoder（含 item 级事件）+ 会话状态（§4.6）。
+2. custom tool 映射、reasoning item 策略。
+3. Codex 冒烟用例。
+
+**M4 额度、failover 与多 Agent 并发**
+
+1. 额度 Reserve/Settle/Release（Redis Lua 原子，按百分比）+ 官方快照同步 + 在线校准 + 额度耗尽冷却。
+2. failover（经硬过滤）、首包超时、健康检查、429 分类。
+3. 虚拟 Key / ClientIdentity、按 client 隔离的缓存与 Responses 会话、三维限流、`-race` 混合并发验收（§4.14）。
+4. 集成测试 + 各 Agent 接入片段文档 + 运行说明。
+
+**P1**：L1 精确缓存、稳定前缀校验、上下文裁剪、熔断完善、配置热加载、影子流量、Prometheus 看板（含 agent/client 维度）、质量回归脚本、分时段调度。
+
+**P2**：L2 语义缓存、分类器路由（用 P1 决策日志按 RouteLLM 思路训练）、级联升级、Virtual Key 多租户、Gemini 原生协议（可选）、Web 管理后台。
+
+---
+
+## 14. 风险与缓解
+
+| 风险 | 缓解 |
+|---|---|
+| 前缀缓存命中率依赖厂商实现 | 上线前用真实负载实测，日志标记 `cache_read_tokens`，达不到预期则调整 prompt 布局 |
+| 订阅额度本地计数与厂商口径偏差 | 官方百分比闸门 + 在途估算 + 在线校准（§6.2）；同步过期时提高 `safety_pct`，超 10 分钟停止放行；`/admin/quota` 手动校准 + 审计日志 |
+| `remains` 字段解析错误 | M0 拿到原始 JSON 后再写解析器，做成可配置映射；解析失败按「同步过期」处理 |
+| `tokens_per_window` 校准偏差导致超发或过早回落 | 在线校准（EWMA，跨重置点丢弃）+ `safety_pct` + 额度耗尽类 429 触发冷却与重新同步 |
+| M4 消耗速率高，5 小时窗口被后台小任务打满 | `auto:cheap` 走 light 档（M3.1 Flash 消耗速率约十分之一）；额度低时优先留给高价值请求（§6.5） |
+| Responses API 有状态语义与上游无状态冲突 | 网关自持会话（Redis + TTL），找不到 `previous_response_id` 明确报错；测试覆盖多轮与工具调用 |
+| 三协议 usage 字段口径不一 | 统一归一化到 IR `Usage`；估算值打 `usage_estimated=true` 标记，成本报表分口径统计 |
+| Anthropic thinking / reasoning token 计费 | thinking token 计入 `OutputTokens`，映射到 `reasoning_effort` 时设上限 |
+| 语义缓存误命中（如 "drop the database" 语境歧义） | 按场景分阈值、代码类 ≥0.90、`temperature>0` 与工具调用时跳过、可一键关闭 |
+| failover 可能造成双计费 | 只重试未产出输出 token 的失败，日志标记重试次数，成本报表按实际 usage 计 |
+| 复杂度规则误判 | 保留 `model` 直连与 `auto:strong` 逃生舱；P2 用影子流量数据训练分类器 |
+| Redis 不可用 | 默认拒绝订阅模型、回落按量模型，**绝不盲目放行**；记录降级事件 |
+| 多 Agent 并发竞争同一订阅额度导致超发 | Redis Lua 原子 `Reserve` + `reserveToken` TTL 回收；`-race` 混合并发压测验证 |
+| 跨 Agent / 跨 Key 串会话或缓存泄露 | Responses 会话 key 带 `clientID` 并校验归属；L1 缓存 key 含 `clientID`（§4.14） |
+| 前缀不稳定导致缓存不命中（自动前缀缓存下唯一的可控风险） | 稳定前缀规范（§7）+ P0 golden 断言「上游 messages 前缀与客户端一致」；日志标记 `prefix_hash` 与 `cache_read_tokens` |
+| Claude Code 预发布字段（adaptive thinking、`context_management`、`defer_loading`、mid-conversation system、advisor）转发到 Chat Completions 导致 400 | §4.11 吸收规则在网关侧剥离并记 `Absorbed`；建议客户端设 `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` |
+| Claude Code 流式被判定为连接丢弃 | 完整事件序列直到 `message_stop`；`ping` 透传；禁止缓冲 |
+| Codex 的 custom tool 与 reasoning `encrypted_content` 无法由非 OpenAI 上游复现 | §4.6 的映射与丢弃策略；M3 抓包核对 |
+| failover 绕过质量下限，把 C2 任务降到 light 档 | fallback 链经过 §5.3 同一套硬过滤 |
+| 质量分是占位值，硬过滤形同虚设 | P0 用 `strong_only` 模式；影子流量与回归集校准后再放开 |
+| Agent 硬编码模型名返回 404 / 不在 `/v1/models` 目录 | 三级别名解析 + 未知名按 `auto` 路由 + 目录包含别名（§4.9） |
+| base_url 形状错误（root vs `/v1`） | 接入矩阵明确标注、启动自检打印两种示例地址、`/admin/agents` 生成接入片段 |
+| Agent 自带重试与网关 failover 叠加放大调用量 | 响应头 `X-GW-Attempt`、按 `request_id` 去重、文档建议客户端 `request_max_retries=0` 调试期 |
+| 单个 Agent 循环打满额度拖垮其他 Agent | `(clientID, agent, model)` 三维限流 + 可选 `quota_share` 预留 |
+| WorkBuddy 的 `base_url` 是否带 `/v1` 未实测 | 协议已确认（界面明示仅 OpenAI 兼容）；网关并列注册 `/chat/completions` 别名兜底裸 origin 拼法，`/v1/models` 返回含 `auto` 的目录；按启动自检打印的地址二选一即可 |
+
+---
+
+## 15. 开放问题与已确认事实（定稿前请确认）
+
+1. **已确认**：账号为旧 Token Plan Max 月度会员；文本模型共用「通用」5 小时窗口（剩余百分比 + 重置倒计时），周额度无限制；M3.1 Flash 每 5 小时约 150M token，M4 十几 M token。旧套餐已停售，需保持自动续费。
+2. 是否把 `deepseek-v4-pro` 作为订阅耗尽后的**唯一** C2 兜底，还是允许再接第三家厂商？
+3. Responses API 会话状态保留期（默认 30 天）与是否允许跨虚拟 Key 共享；当前默认按 client 隔离。
+4. **已确认**：影子流量 P0 设为 0，打开复杂度路由后再设 2%。
+5. 决策日志是否需要长期落库（SQLite）还是仅 JSONL + Prometheus。
+6. ✅ **已闭环（2026-12-07）**：WorkBuddy「添加模型」界面明示 **「仅支持 OpenAI 兼容协议 API」** → 协议固定 Chat Completions、认证仅 Bearer、Profile 归入 OpenAI 系，**无需 Anthropic 兼容分支**，三协议中它只占 `chat` 一条（Claude Code / MiniMax Code 仍需 Messages，Codex 仍需 Responses）。**仅剩** `base_url` 是否带 `/v1` 待首次连接验证，已由 §4.2 并列路径别名兜底，不阻塞实现。
+7. 是否需要为关键 Agent 预留订阅额度比例（`quota_share`），还是完全先到先得；当前默认不预留。
+8. 是否需要 Gemini 原生协议（`generateContent` / `streamGenerateContent`）以覆盖 Gemini CLI 类客户端；点名的四个 Agent 均不需要，暂列 P2。
+9. 是否每个 Agent 分配独立虚拟 Key（便于归因与限流），还是共用一个 Key；配置为多 Key，可退化到单 Key。
+10. 多 Agent 并发上限与单 Agent 限流阈值（`rpm` / `tpm` / `concurrent`）需按你的机器与订阅档位调整。
+11. **新增**：缓存命中 token 是否按全额计入 5 小时窗口（靠在线校准观测）；`current_interval_status` / `current_weekly_status` 的语义（推测 3 表示无限制，未验证，网关不依赖）。
+12. **新增**：MiniMax-M4 的 `max_output`、是否支持 vision、`reasoning_effort` 支持哪些档位；M3.1-Flash 的上下文长度与窗口绑定。
+13. **新增**：Claude Code 与 Codex 的实际版本号；Codex 的 `store` / `include` 行为。
+14. **新增**：打开复杂度路由的门槛（质量保持率与成本削减率的具体数值），待回归集数据后定。
+
+---
+
+## 附录 A 参考资料
+
+- Bifrost（Go AI Gateway）：https://github.com/maximhq/bifrost
+- One API（Go 渠道/额度分发）：https://github.com/songquanpeng/one-api
+- New API：https://github.com/QuantumNous/new-api
+- RouteLLM（ICLR 2025）：https://arxiv.org/abs/2406.18665 ・ https://github.com/lm-sys/RouteLLM
+- Higress AI 网关高可用实践：https://higress.ai/blog/higress-gvr7dx_awbbpb_beyi36999zgzmblk
+- Envoy AI Gateway / Agent Router、Kong AI Gateway 对比资料
+- GPTCache（语义缓存）：https://github.com/zilliztech/GPTCache
+- LiteLLM（多 Provider 字段口径）：https://github.com/BerriAI/litellm
+- Magpie（本地 Agent 网关，多协议互译、接管 29+ Agent）：https://usemagpie.co/zh
+- Claude Code 自定义 Anthropic 端点参考（root base_url / 双认证 / count_tokens）：https://github.com/ScaleDockHQ/llm-skills
+- Claude Code 网关兼容性指南（官方，Agent 兼容层的权威依据）：https://code.claude.com/docs/en/llm-gateway-protocol
+- MiniMax M Plan 常见问题（官方，含 `remains` 余量接口与 `mmx quota`）：https://platform.minimax.cn/docs/m-plan/faq
+- MiniMax Token Plan 调整公告（官方，停售与老用户续订规则）：https://platform.minimax.cn/docs/m-plan/token-plan-notice
+- Codex CLI `config.toml` 自定义 provider 指南（`wire_api=responses`）：https://www.v2code.ai/post/codex-config-toml-guide
+- MiniMax 官方 Claude Code / Token Plan 接入：https://platform.minimax.cn/docs/token-plan/claude-code
+- AI 编程工具接中转站配置清单（十款工具）：https://1261398983.github.io/ai-api-guide/tools.html
+- Router One 编程工具接入：https://router.one/use-cases/ai-coding-tools
+- DeepSeek 模型与定价：https://api-docs.deepseek.com
+- MiniMax 开放平台定价 / Token Plan：https://platform.minimaxi.com
