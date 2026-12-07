@@ -245,6 +245,32 @@ func cmdConfig(args []string) error {
 		}
 		fmt.Println("配置已重新加载")
 		return nil
+	case "diff":
+		data, err := c.do(http.MethodGet, "/admin/config/diff", nil)
+		if err != nil {
+			return err
+		}
+		if hasFlag(args, "--json") {
+			return printJSON(data)
+		}
+		var resp struct {
+			Changes []struct {
+				Path      string `json:"path"`
+				Base      any    `json:"base"`
+				Effective any    `json:"effective"`
+			} `json:"changes"`
+		}
+		if err := json.Unmarshal(data, &resp); err != nil {
+			return &exitError{Code: 1, Msg: err.Error()}
+		}
+		if len(resp.Changes) == 0 {
+			fmt.Println("有效配置与基线一致")
+			return nil
+		}
+		for _, ch := range resp.Changes {
+			fmt.Printf("%s: %v -> %v\n", ch.Path, ch.Base, ch.Effective)
+		}
+		return nil
 	}
 	return &exitError{Code: 1, Msg: "未知 config 子命令: " + args[0]}
 }

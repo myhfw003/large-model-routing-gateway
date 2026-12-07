@@ -46,7 +46,8 @@ MiniMax / DeepSeek 模型池中选择模型；管理面只有 CLI + loopback 管
 - 虚拟 Key 认证（`x-api-key` / `Authorization: Bearer`，冲突 401，常量时间比较）
 - 决策日志 JSONL、`X-GW-Decision` / `X-GW-Attempt` 响应头、`/healthz`、`HEAD /api/hello`
 - 管理面：loopback 管理 API + `llmgw` CLI
-  - `status`、`config get|set|unset|reload`、`model list|show|enable|disable|pin|unpin|pins`
+  - `status`、`config get|set|unset|reload|diff`、`model list|show|enable|disable|pin|unpin|pins`
+  - `config set --base` 用 yaml.Node 原地修改基线并保留注释；`config diff` 对比有效值与基线
   - `quota status`（如实返回 M4 未接入）、`agent list|snippet`、`decision tail`、`key list`
   - 基线 `config.yaml` ⊕ `data/overrides.yaml` 分层，原子写入，校验失败回滚，审计日志
 - SIGHUP 与 CLI 共用的热加载（需重启项不被热采纳）
@@ -55,7 +56,6 @@ MiniMax / DeepSeek 模型池中选择模型；管理面只有 CLI + loopback 管
 
 - P1 SQLite 用量明细、影子流量与质量回归脚本、分时段调度
 - P2 L2 语义缓存、分类器路由、级联升级
-- `config set --base`（保留注释的基线编辑）、`config diff`
 - 额度耗尽后的同模型按量 Key 切换（当前按 DESIGN §5.3/§6.5 由路由改选按量模型）
 
 ## 构建与运行
@@ -148,7 +148,9 @@ llmgw model list
 llmgw model pin deepseek/deepseek-v4-pro --agent codex   # 持久 pin，立即生效
 llmgw model pins
 llmgw config set routing.alpha 0.75                      # 写 overrides 并热生效
+llmgw config set routing.alpha 0.70 --base               # 原地修改基线，保留注释
 llmgw config get routing.mode
+llmgw config diff                                        # 有效值 vs 基线差异
 llmgw agent snippet claude-code
 llmgw decision tail -n 20 --agent codex
 llmgw quota status

@@ -81,7 +81,7 @@ func usage() {
   llmgw version                          版本信息
 
 管理命令（经 loopback 管理 API，待实现）:
-  status · config get|set|unset|reload · model list|show|enable|disable|pin|unpin|pins
+  status · config get|set|unset|reload|diff · model list|show|enable|disable|pin|unpin|pins
   quota status|set|cooldown clear · agent list|snippet · decision tail · key list
 `)
 }

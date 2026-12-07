@@ -383,6 +383,64 @@ func TestAdminQuotaStatusAndManualSet(t *testing.T) {
 	}
 }
 
+func TestAdminConfigSetBaseAndDiff(t *testing.T) {
+	h := newHarness(t)
+
+	// overrides 与基线的差异应出现在 diff 中。
+	rec := h.request(t, http.MethodPut, "/admin/config", "admin-token",
+		map[string]any{"path": "routing.alpha", "value": 0.77})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("override 状态码 = %d", rec.Code)
+	}
+	rec = h.request(t, http.MethodGet, "/admin/config/diff", "admin-token", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("diff 状态码 = %d", rec.Code)
+	}
+	var diff struct {
+		Changes []struct {
+			Path string `json:"path"`
+		} `json:"changes"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &diff)
+	found := false
+	for _, ch := range diff.Changes {
+		if ch.Path == "routing.alpha" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("diff 未包含 routing.alpha: %+v", diff.Changes)
+	}
+
+	// 基线原地修改（保留注释）并热加载。
+	rec = h.request(t, http.MethodPut, "/admin/config", "admin-token",
+		map[string]any{"path": "routing.min_quality.c1", "value": 0.71, "persist": "base"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("persist base 状态码 = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	if got := h.store.Get().Routing.MinQuality.C1; got != 0.71 {
+		t.Errorf("基线修改后 min_quality.c1 = %v", got)
+	}
+	baseData, _ := os.ReadFile(h.basePath)
+	if !strings.Contains(string(baseData), "c1: 0.71") {
+		t.Errorf("基线文件未更新: %s", baseData)
+	}
+
+	// 非法基线修改必须回滚。
+	rec = h.request(t, http.MethodPut, "/admin/config", "admin-token",
+		map[string]any{"path": "routing.mode", "value": "cheapest", "persist": "base"})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("非法基线状态码 = %d，期望 400", rec.Code)
+	}
+	if got := h.store.Get().Routing.Mode; got != "strong_only" {
+		t.Errorf("非法修改后路由模式 = %q", got)
+	}
+	baseData, _ = os.ReadFile(h.basePath)
+	if strings.Contains(string(baseData), "cheapest") {
+		t.Errorf("非法修改未回滚: %s", baseData)
+	}
+}
+
 func TestAdminAuditOnSuccess(t *testing.T) {
 	h := newHarness(t)
 	h.request(t, http.MethodPut, "/admin/config", "admin-token",

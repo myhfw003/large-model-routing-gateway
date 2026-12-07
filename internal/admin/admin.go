@@ -64,6 +64,7 @@ func New(d Deps) (*Server, error) {
 	r.Use(s.authMiddleware)
 	r.Get("/admin/status", s.handleStatus)
 	r.Get("/admin/config", s.handleConfigGet)
+	r.Get("/admin/config/diff", s.handleConfigDiff)
 	r.Put("/admin/config", s.handleConfigSet)
 	r.Delete("/admin/config", s.handleConfigDelete)
 	r.Post("/admin/config/reload", s.handleConfigReload)

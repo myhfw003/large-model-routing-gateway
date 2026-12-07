@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -82,8 +84,12 @@ func (s *Server) handleConfigSet(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusBadRequest, "path 不能为空")
 		return
 	}
-	if body.Persist != "" && body.Persist != "override" {
-		writeAdminError(w, http.StatusNotImplemented, "persist=base 的注释保留编辑尚未实现，请使用 override")
+	if body.Persist != "" && body.Persist != "override" && body.Persist != "base" {
+		writeAdminError(w, http.StatusBadRequest, "persist 必须是 override 或 base")
+		return
+	}
+	if body.Persist == "base" {
+		s.handleConfigSetBase(w, r, body.Path, body.Value)
 		return
 	}
 
@@ -113,6 +119,104 @@ func (s *Server) handleConfigSet(w http.ResponseWriter, r *http.Request) {
 	writeAdminJSON(w, http.StatusOK, map[string]any{
 		"path": body.Path, "value": body.Value, "restart_required": restart,
 	})
+}
+
+// handleConfigSetBase 用 yaml.Node 原地修改基线文件，保留注释（§10.3）。
+func (s *Server) handleConfigSetBase(w http.ResponseWriter, r *http.Request, path string, value any) {
+	if s.deps.BasePath == "" {
+		writeAdminError(w, http.StatusInternalServerError, "未配置基线文件路径")
+		return
+	}
+	old, err := os.ReadFile(s.deps.BasePath)
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	restore := func() { _ = os.WriteFile(s.deps.BasePath, old, 0o644) }
+
+	if err := config.SetBaseYAML(s.deps.BasePath, path, value); err != nil {
+		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if _, err := config.LoadLayered(s.deps.BasePath, s.deps.OverridesPath); err != nil {
+		restore()
+		writeAdminError(w, http.StatusBadRequest, "校验失败: "+err.Error())
+		return
+	}
+	restart := restartRequired(path)
+	if !restart {
+		if err := s.deps.Reload(); err != nil {
+			restore()
+			writeAdminError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	s.audit.write(auditEntry{
+		Remote: r.RemoteAddr, Command: "config set --base", Path: path,
+		New: value, Result: "成功",
+	})
+	writeAdminJSON(w, http.StatusOK, map[string]any{
+		"path": path, "value": value, "restart_required": restart, "persisted": "base",
+	})
+}
+
+func (s *Server) handleConfigDiff(w http.ResponseWriter, r *http.Request) {
+	base, err := config.Load(s.deps.BasePath)
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, "读取基线失败: "+err.Error())
+		return
+	}
+	baseMap, err := config.ToMap(base)
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	effMap, err := config.ToMap(s.deps.Config.Get())
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	changes := diffMaps("", baseMap, effMap)
+	sort.Slice(changes, func(i, j int) bool { return changes[i].Path < changes[j].Path })
+	writeAdminJSON(w, http.StatusOK, map[string]any{"changes": changes})
+}
+
+type configChange struct {
+	Path      string `json:"path"`
+	Base      any    `json:"base"`
+	Effective any    `json:"effective"`
+}
+
+func diffMaps(prefix string, base, eff map[string]any) []configChange {
+	var out []configChange
+	keys := make(map[string]bool, len(base)+len(eff))
+	for k := range base {
+		keys[k] = true
+	}
+	for k := range eff {
+		keys[k] = true
+	}
+	for k := range keys {
+		path := k
+		if prefix != "" {
+			path = prefix + "." + k
+		}
+		b, bok := base[k]
+		e, eok := eff[k]
+		bm, bIsMap := b.(map[string]any)
+		em, eIsMap := e.(map[string]any)
+		switch {
+		case bIsMap && eIsMap:
+			out = append(out, diffMaps(path, bm, em)...)
+		case bIsMap != eIsMap:
+			out = append(out, configChange{Path: path, Base: b, Effective: e})
+		case !bok || !eok:
+			out = append(out, configChange{Path: path, Base: b, Effective: e})
+		case !reflect.DeepEqual(b, e):
+			out = append(out, configChange{Path: path, Base: b, Effective: e})
+		}
+	}
+	return out
 }
 
 func (s *Server) handleConfigDelete(w http.ResponseWriter, r *http.Request) {
