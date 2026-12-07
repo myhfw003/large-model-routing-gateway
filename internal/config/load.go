@@ -83,6 +83,10 @@ func (c *Config) applyDefaults() {
 		a.MaxBodyBytes = 1 << 20
 	}
 
+	if c.Protocols.AnthropicMessages.Version == "" {
+		c.Protocols.AnthropicMessages.Version = "2023-06-01"
+	}
+
 	if c.Agents.IdentifyHeader == "" {
 		c.Agents.IdentifyHeader = "X-GW-Agent"
 	}

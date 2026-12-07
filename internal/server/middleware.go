@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"net/http"
+	"strings"
 
 	"github.com/yourorg/large-model-routing-gateway/internal/identity"
 )
@@ -42,13 +43,14 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 
 		found := identity.ExtractKeys(cfg.Agents.AuthHeaders, r.Header.Get)
 		secret, present, conflict := identity.PrimaryKey(cfg.Agents.AuthHeaders, found)
+		protocol := protocolForPath(r.URL.Path)
 		if !present || conflict {
-			writeAuthError(w, "缺少认证信息或认证头冲突")
+			writeAuthError(w, protocol, "缺少认证信息或认证头冲突")
 			return
 		}
 		client, ok := keys.Lookup(secret)
 		if !ok {
-			writeAuthError(w, "虚拟 Key 无效")
+			writeAuthError(w, protocol, "虚拟 Key 无效")
 			return
 		}
 		ctx := context.WithValue(r.Context(), ctxClient, client)
@@ -56,11 +58,21 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 	})
 }
 
-func writeAuthError(w http.ResponseWriter, msg string) {
-	if w.Header().Get("X-Request-Id") != "" {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="llmgw"`)
+func writeAuthError(w http.ResponseWriter, protocol, msg string) {
+	w.Header().Set("WWW-Authenticate", `Bearer realm="llmgw"`)
+	writeErrorFor(w, protocol, http.StatusUnauthorized, "authentication_error", msg, "invalid_api_key")
+}
+
+// protocolForPath 在认证失败等早期阶段按路径推断入站协议。
+func protocolForPath(path string) string {
+	switch {
+	case strings.Contains(path, "/v1/messages"):
+		return "messages"
+	case strings.Contains(path, "/v1/responses"):
+		return "responses"
+	default:
+		return "chat"
 	}
-	writeErrorJSON(w, http.StatusUnauthorized, "authentication_error", msg, "invalid_api_key")
 }
 
 func requestID(r *http.Request) string {

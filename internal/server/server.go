@@ -97,6 +97,8 @@ func (s *Server) routes() http.Handler {
 		// /chat/completions 是裸 origin 客户端的并列别名，不做路径重写（§4.2）。
 		r.Post("/v1/chat/completions", s.handleChat)
 		r.Post("/chat/completions", s.handleChat)
+		r.Post("/v1/messages", s.handleMessages)
+		r.Post("/v1/messages/count_tokens", s.handleCountTokens)
 		r.Get("/v1/models", s.handleModels)
 	})
 	return r

@@ -5,12 +5,20 @@ MiniMax / DeepSeek 模型池中选择模型；管理面只有 CLI + loopback 管
 
 完整设计见 [DESIGN.md](DESIGN.md)。本 README 只描述**当前代码已实现的范围**。
 
-## 当前实现范围（M1 主链路）
+## 当前实现范围（M1 + M2）
 
 已实现：
 
 - `POST /v1/chat/completions` 与并列别名 `POST /chat/completions`（裸 origin 客户端兜底）
-- 非流式与 SSE 流式；SSE 逐 chunk 透传，上游 `ping` 注释行原样转发
+- `POST /v1/messages` 与 `POST /v1/messages/count_tokens`（Claude Code / MiniMax Code）
+- 非流式与 SSE 流式；Chat 与 Anthropic 两套事件序列；上游 `ping` 原样转发
+- Anthropic 完整流式序列：`message_start` → `content_block_start/delta/stop` →
+  `message_delta` → `message_stop`，不输出 `[DONE]`
+- Claude Code 字段吸收：`cache_control`（IR 保真、不转发）、`thinking.adaptive`、
+  `output_config.effort`、`context_management`、`tool_reference`、`advisor` 工具、
+  `tool.strict` / `tool.defer_loading`、中段 `role: system` 转 user 前缀、
+  历史 `thinking` / `redacted_thinking` 剥离
+- Anthropic 错误体形状、`anthropic-version` 校验、`retry-after` 整数秒
 - 统一 IR + Chat Completions 编解码（文本 / 图像 / 工具调用 / tool_result / reasoning_content）
 - 上游适配：DeepSeek 与 MiniMax 的 OpenAI 兼容端点；订阅 Key 与按量 Key 分离
 - 路由引擎：`strong_only` 模式（`auto` = strong 档）、`auto:cheap` = light 档、
@@ -28,7 +36,6 @@ MiniMax / DeepSeek 模型池中选择模型；管理面只有 CLI + loopback 管
 
 **尚未实现**（按 DESIGN 路线图）：
 
-- M2 Anthropic Messages / Claude Code 专有端点与字段吸收
 - M3 OpenAI Responses / Codex（含 `previous_response_id` 会话状态）
 - M4 额度闸门（Redis Lua 预扣 / `remains` 同步 / 在线校准 / 冷却）、三维限流、
   按 Agent 的并发隔离压测
@@ -58,6 +65,31 @@ export MINIMAX_PAYG_KEY=sk-...           # MiniMax 按量 Key（额度耗尽后�
 
 ## 客户端接入
 
+Anthropic 系客户端（Claude Code / MiniMax Code）使用裸 origin：
+
+```bash
+curl -sS http://127.0.0.1:8080/v1/messages \
+  -H "x-api-key: $GATEWAY_API_KEY" -H "anthropic-version: 2023-06-01" \
+  -H 'content-type: application/json' \
+  -d '{"model":"auto","max_tokens":64,
+       "messages":[{"role":"user","content":"只回复 OK"}]}'
+```
+
+Claude Code 的典型环境变量：
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
+export ANTHROPIC_AUTH_TOKEN=<网关虚拟 Key>
+export ANTHROPIC_MODEL=auto
+export ANTHROPIC_DEFAULT_SONNET_MODEL=auto
+export ANTHROPIC_DEFAULT_OPUS_MODEL=auto
+export ANTHROPIC_DEFAULT_HAIKU_MODEL=auto:cheap
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+```
+
+`llmgw agent snippet claude-code` 会按当前监听地址生成同样的片段。
+官方声明：Claude Code 经网关路由到非 Claude 模型「可用但不受官方支持」。
+
 OpenAI 兼容客户端（WorkBuddy / Cline / OpenCode / Qwen Code 等）：
 
 ```bash
@@ -72,7 +104,6 @@ curl -sS http://127.0.0.1:8080/v1/chat/completions \
 - 单次请求固定模型：`-H "X-GW-Model: deepseek/deepseek-v4-pro"`，
   或把 `model` 写成 `provider/model`。
 
-Anthropic 系客户端（Claude Code）所需的 `/v1/messages` 属于 M2，本版本尚未提供。
 `llmgw agent snippet codex` 生成的 Codex 片段依赖 M3 的 Responses 协议，当前仅作接入参考。
 
 ## CLI 管理
@@ -99,6 +130,7 @@ internal/config/       配置加载、校验、分层 overrides、原子快照
 internal/identity/     虚拟 Key 与认证头归一化
 internal/protocol/ir/  统一内部表示
 internal/protocol/chat Chat Completions 解码 / 编码 / SSE
+internal/protocol/messages Anthropic Messages 解码 / 编码 / SSE 事件序列
 internal/provider/     上游 Chat Completions 客户端与错误分类
 internal/router/       别名与 pin 解析、复杂度、硬过滤、效用打分
 internal/cost/         峰谷定价与成本计算
@@ -116,3 +148,5 @@ internal/telemetry/    决策日志
 - 订阅额度闸门未启用：当前订阅模型按「额度内」处理，`MarginalCost=0`。
 - 上游额度耗尽类 429 的识别按关键词保守判断，M4 用真实响应校准。
 - 冻结前缀依赖上游自动前缀缓存，决策日志已记录 `cache_read_tokens`，尚未做稳定性断言。
+- Anthropic `tool_choice` 与 server-side tool 在网关侧吸收并记入 `Absorbed`，不转发上游。
+- thinking 块回写时不带真实签名（非 Anthropic 上游无法生成），仅在流式事件中转发文本。

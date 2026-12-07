@@ -15,9 +15,11 @@ import (
 	"github.com/yourorg/large-model-routing-gateway/internal/cost"
 	"github.com/yourorg/large-model-routing-gateway/internal/protocol/chat"
 	"github.com/yourorg/large-model-routing-gateway/internal/protocol/ir"
+	"github.com/yourorg/large-model-routing-gateway/internal/protocol/messages"
 	"github.com/yourorg/large-model-routing-gateway/internal/provider"
 	"github.com/yourorg/large-model-routing-gateway/internal/router"
 	"github.com/yourorg/large-model-routing-gateway/internal/telemetry"
+	"github.com/yourorg/large-model-routing-gateway/internal/token"
 )
 
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
@@ -73,7 +75,7 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 	})
 	if err != nil {
 		s.logFailure(r, req, nil, started, 0, err)
-		writeRouterError(w, err)
+		writeRouterError(w, err, req.Protocol)
 		return
 	}
 	req.Model = res.Target
@@ -82,7 +84,7 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 	decision, err := s.engine.Decide(req, cfg, s.health, nil, time.Now())
 	if err != nil {
 		s.logFailure(r, req, decision, started, 0, err)
-		writeRouterError(w, err)
+		writeRouterError(w, err, req.Protocol)
 		return
 	}
 	decision.PinConflict = res.PinConflict
@@ -128,7 +130,7 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Reques
 
 	if resp == nil {
 		s.logFailure(r, req, decision, started, attempts, lastErr)
-		writeUpstreamError(w, lastErr)
+		writeUpstreamError(w, lastErr, req.Protocol)
 		return
 	}
 
@@ -136,10 +138,17 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Reques
 	w.Header().Set("X-GW-Decision", decisionHeader(decision))
 	w.Header().Set("X-GW-Attempt", strconv.Itoa(attempts))
 
-	data, err := chat.EncodeResponse(resp, req.ClientModel)
+	var data []byte
+	var err error
+	switch req.Protocol {
+	case "messages":
+		data, err = messages.EncodeResponse(resp, req.ClientModel)
+	default:
+		data, err = chat.EncodeResponse(resp, req.ClientModel)
+	}
 	if err != nil {
 		s.logFailure(r, req, decision, started, attempts, err)
-		writeErrorJSON(w, http.StatusInternalServerError, "server_error", "响应编码失败", "encode_error")
+		writeErrorFor(w, req.Protocol, http.StatusInternalServerError, "server_error", "响应编码失败", "encode_error")
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -184,7 +193,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 
 	if ch == nil {
 		s.logFailure(r, req, decision, started, attempts, lastErr)
-		writeUpstreamError(w, lastErr)
+		writeUpstreamError(w, lastErr, req.Protocol)
 		return
 	}
 
@@ -192,7 +201,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		s.logFailure(r, req, decision, started, attempts, fmt.Errorf("ResponseWriter 不支持 Flush"))
-		writeErrorJSON(w, http.StatusInternalServerError, "server_error", "不支持流式响应", "stream_unsupported")
+		writeErrorFor(w, req.Protocol, http.StatusInternalServerError, "server_error", "不支持流式响应", "stream_unsupported")
 		return
 	}
 
@@ -205,7 +214,13 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
-	enc := chat.NewStreamEncoder(w, flusher.Flush, req.ClientModel)
+	var enc streamEncoder
+	switch req.Protocol {
+	case "messages":
+		enc = messages.NewStreamEncoder(w, flusher.Flush, req.ClientModel, token.EstimateRequest(req))
+	default:
+		enc = chat.NewStreamEncoder(w, flusher.Flush, req.ClientModel)
+	}
 
 	// 首包超时：只统计上游第一个真实事件（start 由网关自己产生，不算）。
 	timedOut := make(chan struct{}, 1)
@@ -236,7 +251,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 						s.health.RecordFailure(used.ID, time.Now())
 						timeoutErr := fmt.Errorf("上游首包超时（%s）", cfg.Server.FirstByteTimeout.Std())
 						s.logFailure(r, req, decision, started, attempts, timeoutErr)
-						writeStreamError(w, flusher, "upstream_timeout", "上游首包超时")
+						writeStreamError(w, flusher, req.Protocol, "upstream_timeout", "上游首包超时")
 						return
 					default:
 					}
@@ -265,7 +280,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 					s.health.RecordFailure(used.ID, time.Now())
 				}
 				s.logFailure(r, req, decision, started, attempts, ev.Err)
-				writeStreamError(w, flusher, "upstream_error", "上游流式响应中断")
+				writeStreamError(w, flusher, req.Protocol, "upstream_error", "上游流式响应中断")
 				return
 			}
 			if ev.Kind == ir.EventUsage && ev.Usage != nil {
@@ -281,10 +296,26 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 	}
 }
 
-func writeStreamError(w http.ResponseWriter, flusher http.Flusher, typ, msg string) {
+func writeStreamError(w http.ResponseWriter, flusher http.Flusher, protocol, typ, msg string) {
+	if protocol == "messages" {
+		var out anthropicErrorResponse
+		out.Type = "error"
+		out.Error.Type = anthropicErrorType(http.StatusBadGateway)
+		out.Error.Message = msg
+		data, _ := json.Marshal(out)
+		_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", data)
+		flusher.Flush()
+		return
+	}
 	data, _ := json.Marshal(errorResponse{Error: errorDetail{Message: msg, Type: typ, Code: typ}})
 	_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
 	flusher.Flush()
+}
+
+// streamEncoder 是协议无关的流式编码接口。
+type streamEncoder interface {
+	Write(ir.Event) error
+	Close() error
 }
 
 // attemptModels 生成「首选 + 兜底链」，并按 max_attempts 截断。

@@ -377,11 +377,26 @@ func upstreamMessages(req *ir.Request) []upstreamMessage {
 	for _, m := range req.Messages {
 		switch m.Role {
 		case ir.RoleUser, ir.RoleSystem:
-			// 对话中段的 system（Claude Code 提醒）转成 user 前缀。
-			role := "user"
+			// Anthropic 的 tool_result 是 user 消息里的块，转成上游的 tool 消息；
+			// 对话中段的 system（Claude Code 提醒）则转成 user 前缀。
+			var others []ir.Part
+			for _, p := range m.Parts {
+				if p.Kind == ir.PartToolResult {
+					out = append(out, upstreamMessage{
+						Role:       "tool",
+						ToolCallID: p.ToolCallID,
+						Content:    rawToText(p.Output),
+					})
+					continue
+				}
+				others = append(others, p)
+			}
+			if len(others) == 0 {
+				continue
+			}
 			out = append(out, upstreamMessage{
-				Role:    role,
-				Content: userContent(m.Parts),
+				Role:    "user",
+				Content: userContent(others),
 				Name:    m.Name,
 			})
 		case ir.RoleAssistant:

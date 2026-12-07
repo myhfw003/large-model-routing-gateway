@@ -60,9 +60,10 @@ type Message struct {
 
 // Tool 是一个工具定义。
 type Tool struct {
-	Name        string
-	Description string
-	Parameters  json.RawMessage // JSON Schema
+	Name         string
+	Description  string
+	Parameters   json.RawMessage // JSON Schema
+	CacheControl *CacheControl   // Anthropic tools[].cache_control，保真但不转发上游
 }
 
 // GenParams 是生成参数。
