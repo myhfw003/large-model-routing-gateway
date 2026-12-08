@@ -7,7 +7,20 @@ import (
 	"time"
 )
 
+// base 是测试的基准时刻。用例里所有「熔断发生时刻」都取自它，
+// 观察时刻由 SnapshotAt / 注入时钟显式给出，避免依赖真实系统时间。
 var base = time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+
+// newTestRegistry 创建一个时钟固定在 base 的注册表。
+//
+// 熔断状态机依赖时间：冷却期一过，模型就进入半开。
+// 若让 Snapshot 读真实时间，断言会随日历漂移（曾出现过「写死的基准日期
+// 一过，测试必失败」的问题），因此统一把时钟钉在 base。
+func newTestRegistry() *Registry {
+	r := NewWith(testConfig())
+	r.SetClock(func() time.Time { return base })
+	return r
+}
 
 func testConfig() Config {
 	return Config{
@@ -41,14 +54,14 @@ func TestZeroConfigFallsBackToDefaults(t *testing.T) {
 }
 
 func TestUnknownModelIsHealthy(t *testing.T) {
-	r := NewWith(testConfig())
+	r := newTestRegistry()
 	if !r.Healthy("never-seen", base) || !r.Admit("never-seen", base) {
 		t.Error("没有记录的模型应视为健康")
 	}
 }
 
 func TestConsecutiveFailuresOpen(t *testing.T) {
-	r := NewWith(testConfig())
+	r := newTestRegistry()
 	r.RecordFailure("m", base)
 	r.RecordFailure("m", base)
 	if !r.Healthy("m", base) {
@@ -71,7 +84,7 @@ func TestConsecutiveFailuresOpen(t *testing.T) {
 }
 
 func TestSuccessResetsCounters(t *testing.T) {
-	r := NewWith(testConfig())
+	r := newTestRegistry()
 	r.RecordFailure("m", base)
 	r.RecordFailure("m", base)
 	r.RecordSuccess("m", time.Second)
@@ -87,7 +100,7 @@ func TestSuccessResetsCounters(t *testing.T) {
 }
 
 func TestCooldownThenHalfOpenSingleProbe(t *testing.T) {
-	r := NewWith(testConfig())
+	r := newTestRegistry()
 	for i := 0; i < 3; i++ {
 		r.RecordFailure("m", base)
 	}
@@ -121,14 +134,14 @@ func TestCooldownThenHalfOpenSingleProbe(t *testing.T) {
 	if !r.Healthy("m", after) || !r.Admit("m", after) {
 		t.Error("探测成功后应恢复")
 	}
-	st := r.Snapshot()["m"]
+	st := r.SnapshotAt(after)["m"]
 	if st.ConsecutiveFailures != 0 || st.HalfOpen || !st.OpenUntil.IsZero() {
 		t.Errorf("恢复后快照 = %+v", st)
 	}
 }
 
 func TestHalfOpenProbeFailureReopensImmediately(t *testing.T) {
-	r := NewWith(testConfig())
+	r := newTestRegistry()
 	for i := 0; i < 3; i++ {
 		r.RecordFailure("m", base)
 	}
@@ -147,7 +160,7 @@ func TestHalfOpenProbeFailureReopensImmediately(t *testing.T) {
 }
 
 func TestHalfOpenProbeTimeoutReleasesSlot(t *testing.T) {
-	r := NewWith(testConfig())
+	r := newTestRegistry()
 	for i := 0; i < 3; i++ {
 		r.RecordFailure("m", base)
 	}
@@ -166,7 +179,7 @@ func TestHalfOpenProbeTimeoutReleasesSlot(t *testing.T) {
 }
 
 func TestReleaseDoesNotCountAsFailure(t *testing.T) {
-	r := NewWith(testConfig())
+	r := newTestRegistry()
 	for i := 0; i < 3; i++ {
 		r.RecordFailure("m", base)
 	}
@@ -178,14 +191,18 @@ func TestReleaseDoesNotCountAsFailure(t *testing.T) {
 	if !r.Admit("m", after) {
 		t.Error("归还后应允许新的探测")
 	}
-	st := r.Snapshot()["m"]
-	if st.ConsecutiveFailures != 3 || st.HalfOpen {
-		t.Errorf("Release 不应改变失败计数或关闭熔断: %+v", st)
+	// 在半开时刻观察：Release 只归还探测名额，不计失败、也不关闭熔断。
+	st := r.SnapshotAt(after)["m"]
+	if st.ConsecutiveFailures != 3 {
+		t.Errorf("Release 不应计入失败: %+v", st)
+	}
+	if st.OpenUntil != base.Add(time.Minute) {
+		t.Errorf("Release 不应关闭熔断，OpenUntil = %v", st.OpenUntil)
 	}
 }
 
 func TestConsecutiveTimeoutsOpen(t *testing.T) {
-	r := NewWith(testConfig()) // 失败阈值 3，超时阈值 2
+	r := newTestRegistry() // 失败阈值 3，超时阈值 2
 	r.RecordTimeout("m", base)
 	if !r.Healthy("m", base) {
 		t.Fatal("一次超时不应熔断")
@@ -200,7 +217,7 @@ func TestConsecutiveTimeoutsOpen(t *testing.T) {
 	}
 
 	// 成功清零超时计数。
-	r2 := NewWith(testConfig())
+	r2 := newTestRegistry()
 	r2.RecordTimeout("m", base)
 	r2.RecordSuccess("m", time.Second)
 	r2.RecordTimeout("m", base)
@@ -322,7 +339,7 @@ func TestWindowShrinkKeepsRecent(t *testing.T) {
 }
 
 func TestLatencyP95AndWindow(t *testing.T) {
-	r := NewWith(testConfig()) // 延迟窗口 5
+	r := newTestRegistry() // 延迟窗口 5
 	for i := 1; i <= 5; i++ {
 		r.RecordSuccess("m", time.Duration(i)*time.Millisecond)
 	}
@@ -338,7 +355,7 @@ func TestLatencyP95AndWindow(t *testing.T) {
 }
 
 func TestSetConfigKeepsState(t *testing.T) {
-	r := NewWith(testConfig())
+	r := newTestRegistry()
 	r.RecordFailure("m", base)
 	r.RecordFailure("m", base)
 
@@ -355,7 +372,7 @@ func TestSetConfigKeepsState(t *testing.T) {
 }
 
 func TestModelsAreIndependent(t *testing.T) {
-	r := NewWith(testConfig())
+	r := newTestRegistry()
 	for i := 0; i < 3; i++ {
 		r.RecordFailure("a", base)
 	}

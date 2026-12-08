@@ -92,6 +92,8 @@ type Registry struct {
 	mu     sync.Mutex
 	models map[string]*state
 	cfg    Config
+	// now 是读取当前时间的时钟。测试可替换，使时间相关的断言可复现。
+	now func() time.Time
 }
 
 type state struct {
@@ -111,7 +113,26 @@ func New() *Registry { return NewWith(DefaultConfig()) }
 
 // NewWith 按指定参数创建注册表，零值字段使用默认值。
 func NewWith(cfg Config) *Registry {
-	return &Registry{models: make(map[string]*state), cfg: cfg.withDefaults()}
+	return &Registry{models: make(map[string]*state), cfg: cfg.withDefaults(), now: time.Now}
+}
+
+// SetClock 替换读取当前时间的时钟，仅供测试使用。
+// 生产代码不应调用：熔断状态的语义依赖真实时间。
+func (r *Registry) SetClock(now func() time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if now == nil {
+		now = time.Now
+	}
+	r.now = now
+}
+
+// clock 返回当前时间。调用方必须已持有锁。
+func (r *Registry) clock() time.Time {
+	if r.now == nil {
+		return time.Now()
+	}
+	return r.now()
 }
 
 // SetConfig 热替换熔断参数，已有的状态保留。
@@ -315,10 +336,24 @@ func p95(latencies []time.Duration) time.Duration {
 }
 
 // Snapshot 返回全部模型的健康快照，用于 /admin/status 与指标。
+//
+// 观察时刻取自注入时钟。测试用 SetClock 固定时间，
+// 避免「写死的基准时间一过，断言随日历漂移」。
 func (r *Registry) Snapshot() map[string]Status {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	now := time.Now()
+	return r.snapshotAt(r.clock())
+}
+
+// SnapshotAt 按指定时刻返回健康快照，供需要显式观察时刻的调用方与测试使用。
+func (r *Registry) SnapshotAt(now time.Time) map[string]Status {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.snapshotAt(now)
+}
+
+// snapshotAt 生成快照。调用方必须已持有锁。
+func (r *Registry) snapshotAt(now time.Time) map[string]Status {
 	out := make(map[string]Status, len(r.models))
 	for name, s := range r.models {
 		expired := !s.openUntil.IsZero() && !now.Before(s.openUntil)
