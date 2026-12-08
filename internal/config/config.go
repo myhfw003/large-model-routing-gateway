@@ -353,6 +353,7 @@ type TelemetryConfig struct {
 	ShadowTimeout      Duration `yaml:"shadow_timeout"`
 	MetricsAddr        string   `yaml:"metrics_addr"`
 	UsageDB            string   `yaml:"usage_db"`
+	UsageRetention     Duration `yaml:"usage_retention"` // 用量明细保留期；0 表示永久保留
 }
 
 // ModelByID 按模型 ID 查找模型配置。

@@ -203,4 +203,5 @@ telemetry:
   shadow_max_concurrent: 2                            # 并发影子调用上限，防止挤占上游配额
   shadow_timeout: 120s                                # 单次影子调用与等待主请求结果的超时
   metrics_addr: ":9090"
-  usage_db: "data/usage.db"                          # SQLite，可选
+  usage_db: "data/usage.db"                          # SQLite 用量明细；留空则关闭
+  usage_retention: 0                                 # 保留期，如 720h；0 = 永久保留

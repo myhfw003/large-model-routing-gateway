@@ -55,6 +55,12 @@ func (c *Config) applyDefaults() {
 	}
 
 	r := &c.Redis
+	if r.AddrEnv == "" {
+		r.AddrEnv = "REDIS_ADDR"
+	}
+	if r.PasswordEnv == "" {
+		r.PasswordEnv = "REDIS_PASSWORD"
+	}
 	if r.PoolSize == 0 {
 		r.PoolSize = 32
 	}

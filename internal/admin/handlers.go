@@ -674,6 +674,7 @@ func restartRequired(path string) bool {
 	for _, prefix := range []string{
 		"server.addr", "admin.addr", "admin.token_env", "admin.overrides_file",
 		"redis.", "protocols.", "telemetry.decision_log", "telemetry.shadow_log", "telemetry.metrics_addr",
+		"telemetry.usage_db", "telemetry.usage_retention",
 	} {
 		if path == prefix || strings.HasPrefix(path, prefix) {
 			return true

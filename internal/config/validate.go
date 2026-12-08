@@ -236,6 +236,9 @@ func (c *Config) Validate() error {
 	if err := c.validateShadowModel(tel.ShadowModel); err != nil {
 		add("%s", err)
 	}
+	if tel.UsageRetention.Std() < 0 {
+		add("telemetry.usage_retention 不能为负")
+	}
 
 	h := c.Health
 	if h.FailureThreshold < 1 {

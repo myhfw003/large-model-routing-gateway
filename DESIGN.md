@@ -124,7 +124,7 @@ flowchart TB
 - **Redis**：配额窗口原子计数、限流滑动窗口、L1/L2 缓存索引、Responses API 会话状态。单进程但配额逻辑仍走 Lua 原子操作，为将来多实例留好接口。
 - **config.yaml + overrides.yaml**：模型池、定价、额度窗口、路由权重、协议开关；有效配置 = 基线 ⊕ CLI 覆盖。支持 `SIGHUP` / fsnotify / CLI 热加载，`atomic.Pointer[Config]` 整体替换。
 - **管理 API / CLI**：独立 loopback 监听，admin token 鉴权；所有运行时变更经同一套校验与审计，见 §10。
-- **决策日志**：JSON Lines 写本地文件 + Prometheus 指标；用量明细可选落 SQLite（`modernc.org/sqlite`，纯 Go 无 CGO）。
+- **决策日志**：JSON Lines 写本地文件 + Prometheus 指标；用量明细可选落 SQLite（`modernc.org/sqlite`，纯 Go 无 CGO）。已实现（2026-12-08）：`telemetry.usage_db` 非空时异步复制决策记录到 `usage_records` 表，WAL + 单写连接，250ms 或 100 条批量提交；队列满丢弃不阻塞请求；`usage_retention` 控制保留期（0 = 永久）。JSONL 仍是主记录，SQLite 仅用于对账与多维查询。
 
 ---
 
@@ -826,7 +826,7 @@ func EffectiveCost(m ModelSpec, u Usage, now time.Time, hitRatio float64) float6
 > **稳定前缀校验（已实现，2026-12-08）**：
 > - **golden 断言**：`internal/server/prefix_test.go` 对三套协议断言上游收到的 messages 与工具定义和客户端发出的顺序、内容逐字一致（无重排、无注入、system 数组不合并、工具参数逐字透传），且下一轮的上游请求必须以上一轮为前缀。
 > - **运行时校验**：`cache.Tracker` 按会话（虚拟 Key + Agent + 首条 user 消息）记住上一轮的 system、工具定义与每条历史消息的哈希，逐轮比对；结论 `prefix_state`（`first` / `stable` / `changed`）与原因 `prefix_break`（`system` / `tools` / `history` / `trimmed`）写入决策日志与 `X-GW-Decision`，指标 `llmgw_prefix_breaks_total` 按原因计数。不转发上游的字段（thinking、`cache_control`、工具参数的 key 顺序）不参与比对。
-> - **局限**：chat / messages 没有会话 ID，首条消息相同的两个对话会被当成同一个，偶发一次误报；网关自己裁剪上下文时记为 `trimmed`。
+> - **局限**：chat / messages 没有会话 ID，首条消息相同的两个对话会被当成同一个，偶发一次误报；网关自己裁剪上下文时记为 `trimmed`；缓存命中不经过上游，不复用原始请求的结论，记录中 `prefix_state` 为空。
 
 > **稳定前缀规范**（上游是自动前缀缓存，前缀逐字稳定是唯一可控变量）：网关不得重排 messages、不得在 system 前注入时间戳或随机 ID、不得把 system 数组合并为单个字符串（Claude Code 归因块要求独立数组项）；工具定义的顺序与 JSON 序列化必须确定（Go map 统一按 key 排序）；历史消息里的 `reasoning_content` 等扩展字段不得回写到上游（是否触发 400 在 M1 实测）。缓存键按「规范化后的完整 prompt」计算；`X-GW-Cache: off` 可显式关闭。前缀命中率必须用 `cache_read_tokens` 实测验证，不能只看厂商文档。
 
@@ -1059,7 +1059,8 @@ telemetry:
   shadow_max_concurrent: 2                            # 并发影子调用上限，防止挤占上游配额
   shadow_timeout: 120s                                # 单次影子调用与等待主请求结果的超时
   metrics_addr: ":9090"
-  usage_db: "data/usage.db"                          # SQLite，可选
+  usage_db: "data/usage.db"                          # SQLite 用量明细；留空则关闭
+  usage_retention: 0                                 # 保留期，如 720h；0 = 永久保留
 ```
 
 ---
@@ -1132,6 +1133,7 @@ telemetry:
 | `telemetry.shadow_traffic_ratio` / `shadow_model` / `shadow_store_content` / `shadow_max_concurrent` / `shadow_timeout` | 热生效（影子日志文件在启动时打开，路径不变） |
 | `scheduling.*` | 热生效（队列后端在启动时确定：有 Redis 用 Redis，否则进程内存储） |
 | `health.*` | 热生效（已有熔断状态保留，按新阈值继续判定） |
+| `telemetry.usage_db` / `telemetry.usage_retention` | 需重启（数据库连接与清理周期在启动时确定） |
 
 > 热更新只替换整个配置快照，禁止逐字段修改共享结构体（§4.14）。进行中的请求继续使用其解析时的配置与决策。
 
@@ -1367,7 +1369,7 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 2. 是否把 `deepseek-v4-pro` 作为订阅耗尽后的**唯一** C2 兜底，还是允许再接第三家厂商？
 3. Responses API 会话状态保留期（默认 30 天）与是否允许跨虚拟 Key 共享；当前默认按 client 隔离。
 4. **已确认**：影子流量 P0 设为 0，打开复杂度路由后再设 2%。
-5. 决策日志是否需要长期落库（SQLite）还是仅 JSONL + Prometheus。
+5. ✅ **已闭环（2026-12-08）**：JSONL 作为主记录保持写前即返回；SQLite 作为**可选副本**（`telemetry.usage_db`）用于长期对账与多维查询，异步写入、不影响请求，`usage_retention` 控制保留期。
 6. ✅ **已闭环（2026-12-07）**：WorkBuddy「添加模型」界面明示 **「仅支持 OpenAI 兼容协议 API」** → 协议固定 Chat Completions、认证仅 Bearer、Profile 归入 OpenAI 系，**无需 Anthropic 兼容分支**，三协议中它只占 `chat` 一条（Claude Code / MiniMax Code 仍需 Messages，Codex 仍需 Responses）。**仅剩** `base_url` 是否带 `/v1` 待首次连接验证，已由 §4.2 并列路径别名兜底，不阻塞实现。
 7. 是否需要为关键 Agent 预留订阅额度比例（`quota_share`），还是完全先到先得；当前默认不预留。
 8. 是否需要 Gemini 原生协议（`generateContent` / `streamGenerateContent`）以覆盖 Gemini CLI 类客户端；点名的四个 Agent 均不需要，暂列 P2。

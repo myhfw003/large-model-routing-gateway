@@ -639,6 +639,9 @@ func (s *Server) logOutcome(r *http.Request, req *ir.Request, decision *router.D
 	if err := s.decisions.Log(rec); err != nil {
 		log.Printf("写决策日志失败: %v", err)
 	}
+	if s.usage != nil {
+		s.usage.Record(rec)
+	}
 	if s.metrics != nil {
 		client := clientName(r)
 		s.metrics.ObserveRequest(req.Protocol, client, req.AgentProfile, decision.Model, decision.Tier,

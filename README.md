@@ -61,6 +61,8 @@ MiniMax / DeepSeek 模型池中选择模型；管理面只有 CLI + loopback 管
 - 模型别名与 `GET /v1/models`（内置档位 + 模型池 + `provider/model` + 全量别名）
 - 虚拟 Key 认证（`x-api-key` / `Authorization: Bearer`，冲突 401，常量时间比较）
 - 决策日志 JSONL、`X-GW-Decision` / `X-GW-Attempt` 响应头、`/healthz`、`HEAD /api/hello`
+- 用量明细可选落 SQLite（`telemetry.usage_db`）：异步批量写入、WAL、队列满时丢弃并计数，
+  不影响请求；`usage_retention` 控制保留期，`0` 表示永久保留
 - 管理面：loopback 管理 API + `llmgw` CLI
   - `status`、`config get|set|unset|reload|diff`、`model list|show|enable|disable|pin|unpin|pins`
   - `config set --base` 用 yaml.Node 原地修改基线并保留注释；`config diff` 对比有效值与基线
@@ -70,8 +72,7 @@ MiniMax / DeepSeek 模型池中选择模型；管理面只有 CLI + loopback 管
 
 **尚未实现**（按 DESIGN 路线图）：
 
-- P1 SQLite 用量明细（DESIGN §16 第 5 条仍未定：是否需要长期落库）
-- P2 L2 语义缓存、分类器路由、级联升级
+- P2 L2 语义缓存、分类器路由、级联升级（见下）
 - 额度耗尽后的同模型按量 Key 切换（当前按 DESIGN §5.3/§6.5 由路由改选按量模型）
 
 ## 构建与运行
@@ -181,6 +182,34 @@ curl -sS http://127.0.0.1:8080/v1/tasks/task_xxx \
 - 排队阶段不调用上游、不预扣额度；执行时走完整的路由、额度与日志链路。
 - 任务按虚拟 Key 隔离，其他 Key 轮询返回 404；结果保留 `scheduling.task_ttl`。
 
+## 用量明细（SQLite）
+
+决策日志 JSONL 仍是主记录；`telemetry.usage_db` 非空时，同一条决策记录会异步复制到
+SQLite，便于长期对账与任意维度查询。写入在后台批量进行，队列满时丢弃并计入
+`llmgw_usage_dropped` 对应的进程内计数（日志可见），不影响请求。
+
+```bash
+# 最近 24 小时按客户端与模型汇总
+sqlite3 data/usage.db "
+  SELECT client, model, COUNT(*) AS n, SUM(total_tokens) AS tokens, ROUND(SUM(cost), 6) AS yuan
+  FROM usage_records WHERE ts >= (strftime('%s','now','-1 day')*1000)
+  GROUP BY client, model ORDER BY n DESC;"
+
+# 前缀变化最多的会话
+sqlite3 data/usage.db "
+  SELECT client, agent, prefix_break, COUNT(*) AS n
+  FROM usage_records WHERE ts >= (strftime('%s','now','-7 day')*1000)
+    AND prefix_break != ''
+  GROUP BY client, agent, prefix_break ORDER BY n DESC;"
+```
+
+表 `usage_records` 以 `request_id` 为主键（重复写入覆盖），字段与决策日志一一对应：
+`ts`（Unix 毫秒）、`client` / `agent` / `protocol`、`requested_model` / `model` / `provider` /
+`tier` / `mode` / `complexity`、`input_tokens` / `output_tokens` / `cache_read_tokens` /
+`total_tokens` / `cost`、`status` / `error` / `attempts`、`ttft_ms` / `duration_ms`、
+`usage_estimated` / `cache_hit`、`prefix_hash` / `prefix_state` / `prefix_break`、
+`shadow_model`、`absorbed`（JSON）。`usage_retention` 大于 0 时启动与每日清理旧记录。
+
 ## Prometheus 看板
 
 `deploy/grafana/llmgw-dashboard.json` 是随仓库交付的 Grafana 看板（需要 Grafana 10+）：
@@ -268,6 +297,7 @@ internal/agent/        Agent Profile 识别
 internal/server/       业务 HTTP 面与请求生命周期
 internal/admin/        loopback 管理 API 与审计
 internal/telemetry/    决策日志、影子对比日志、JSONL 写入
+internal/usage/        SQLite 用量明细（异步批量写入与保留期清理）
 ```
 
 ## 已知限制
@@ -305,6 +335,11 @@ internal/telemetry/    决策日志、影子对比日志、JSONL 写入
 - Responses 协议的延迟任务在空闲时段重新解码，`previous_response_id` 按执行时刻的
   会话状态展开；会话已过期时该任务返回 400 并作为结果保存。
 - 延迟任务执行结果完整保存在队列后端（含响应体），大响应会占用 Redis 内存。
+- 用量库写入是异步的：进程被强杀时最多丢失 250ms 内的记录；队列满（4096 条）时
+  新记录被丢弃，可结合决策日志补账。
+- SQLite 使用 WAL，运行时同目录会出现 `usage.db-wal` / `usage.db-shm` 文件，属正常现象。
+- `request_id` 为主键：同一请求先记成功再记失败时会覆盖，只保留最后一条。
+- 缓存命中的记录 `prefix_state` 为空：命中不经过上游，不复用原始请求的前缀结论。
 - 指标带 client 维度后时间序列基数随虚拟 Key 数量增长；建议每个 Agent 一个虚拟 Key，
   不需要的 Key 不要配置。
 - 熔断器状态保存在进程内存，重启后清零；多进程部署时各进程独立判定。

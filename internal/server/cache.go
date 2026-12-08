@@ -24,6 +24,11 @@ func (s *Server) serveCached(w http.ResponseWriter, r *http.Request, req *ir.Req
 }
 
 func (s *Server) logCacheHit(r *http.Request, req *ir.Request, decision router.Decision, started time.Time) {
+	// 缓存命中的决策来自命中条目的原始请求；它没有经过路由与上游，
+	// 前缀校验结论描述的不是这次命中，清空以免误报（§7）。
+	decision.PrefixState = ""
+	decision.PrefixBreak = ""
+
 	rec := telemetry.DecisionRecord{
 		TS:             time.Now(),
 		RequestID:      req.RequestID,
@@ -40,6 +45,9 @@ func (s *Server) logCacheHit(r *http.Request, req *ir.Request, decision router.D
 	}
 	if err := s.decisions.Log(rec); err != nil {
 		log.Printf("写决策日志失败: %v", err)
+	}
+	if s.usage != nil {
+		s.usage.Record(rec)
 	}
 	if s.metrics != nil {
 		client := clientName(r)

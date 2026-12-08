@@ -1,0 +1,296 @@
+// Package usage 把请求用量异步落 SQLite，便于长期对账（DESIGN §3.3 / §8）。
+//
+// 决策日志 JSONL 仍是主记录；SQLite 是可选副本，写入失败只记日志，
+// 绝不阻塞或影响请求。未配置 telemetry.usage_db 时不打开数据库。
+package usage
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	_ "modernc.org/sqlite" // 纯 Go SQLite 驱动，注册为 "sqlite"
+
+	"github.com/yourorg/large-model-routing-gateway/internal/telemetry"
+)
+
+const (
+	queueSize    = 4096
+	batchSize    = 100
+	flushEvery   = 250 * time.Millisecond
+	pruneEvery   = 24 * time.Hour
+	writeTimeout = 5 * time.Second
+)
+
+const schema = `
+CREATE TABLE IF NOT EXISTS usage_records (
+  request_id       TEXT PRIMARY KEY,
+  ts               INTEGER NOT NULL,              -- Unix 毫秒
+  client           TEXT NOT NULL DEFAULT '',
+  agent            TEXT NOT NULL DEFAULT '',
+  protocol         TEXT NOT NULL DEFAULT '',
+  requested_model  TEXT NOT NULL DEFAULT '',
+  model            TEXT NOT NULL DEFAULT '',
+  provider         TEXT NOT NULL DEFAULT '',
+  tier             TEXT NOT NULL DEFAULT '',
+  mode             TEXT NOT NULL DEFAULT '',
+  complexity       REAL NOT NULL DEFAULT 0,
+  input_tokens     INTEGER NOT NULL DEFAULT 0,
+  output_tokens    INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+  total_tokens     INTEGER NOT NULL DEFAULT 0,
+  cost             REAL NOT NULL DEFAULT 0,
+  status           TEXT NOT NULL DEFAULT '',
+  error            TEXT NOT NULL DEFAULT '',
+  ttft_ms          INTEGER NOT NULL DEFAULT 0,
+  duration_ms      INTEGER NOT NULL DEFAULT 0,
+  attempts         INTEGER NOT NULL DEFAULT 1,
+  usage_estimated  INTEGER NOT NULL DEFAULT 0,
+  cache_hit        INTEGER NOT NULL DEFAULT 0,
+  prefix_hash      TEXT NOT NULL DEFAULT '',
+  prefix_state     TEXT NOT NULL DEFAULT '',
+  prefix_break     TEXT NOT NULL DEFAULT '',
+  shadow_model     TEXT NOT NULL DEFAULT '',
+  absorbed         TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_records(ts);
+CREATE INDEX IF NOT EXISTS idx_usage_client_ts ON usage_records(client, ts);
+CREATE INDEX IF NOT EXISTS idx_usage_model_ts ON usage_records(model, ts);
+`
+
+// Store 是 SQLite 用量库。Record 非阻塞，后台批量写入。
+type Store struct {
+	db        *sql.DB
+	ch        chan telemetry.DecisionRecord
+	done      chan struct{}
+	wg        sync.WaitGroup
+	retention time.Duration
+
+	enqueued atomic.Int64
+	written  atomic.Int64
+	dropped  atomic.Int64
+}
+
+// Open 打开（必要时创建）用量库，建表并启动后台写入。
+//
+// retention > 0 时启动时清理一次，之后每 24 小时按该时长清理旧记录；
+// retention 为 0 表示永久保留。
+func Open(path string, retention time.Duration) (*Store, error) {
+	if path == "" {
+		return nil, fmt.Errorf("用量库路径为空")
+	}
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, fmt.Errorf("创建用量库目录: %w", err)
+		}
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, fmt.Errorf("打开用量库: %w", err)
+	}
+	// SQLite 只允许一个写者；单连接避免 SQLITE_BUSY。
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;`); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("初始化用量库: %w", err)
+	}
+	if _, err := db.Exec(schema); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("创建用量表: %w", err)
+	}
+
+	s := &Store{
+		db:        db,
+		ch:        make(chan telemetry.DecisionRecord, queueSize),
+		done:      make(chan struct{}),
+		retention: retention,
+	}
+	s.wg.Add(1)
+	go s.loop()
+	return s, nil
+}
+
+// Record 把一条决策记录排入写队列。队列满时丢弃并计数，不阻塞请求。
+func (s *Store) Record(rec telemetry.DecisionRecord) {
+	if s == nil {
+		return
+	}
+	s.enqueued.Add(1)
+	select {
+	case s.ch <- rec:
+	default:
+		s.dropped.Add(1)
+		s.written.Add(1) // 视为已处理，避免 WaitIdle 一直被阻塞
+	}
+}
+
+func (s *Store) loop() {
+	defer s.wg.Done()
+	ticker := time.NewTicker(flushEvery)
+	defer ticker.Stop()
+
+	var prune *time.Ticker
+	var pruneC <-chan time.Time
+	if s.retention > 0 {
+		prune = time.NewTicker(pruneEvery)
+		pruneC = prune.C
+		defer prune.Stop()
+	}
+
+	batch := make([]telemetry.DecisionRecord, 0, batchSize)
+	flush := func() {
+		if len(batch) == 0 {
+			return
+		}
+		s.writeBatch(batch)
+		batch = batch[:0]
+	}
+
+	for {
+		select {
+		case rec := <-s.ch:
+			batch = append(batch, rec)
+			if len(batch) >= batchSize {
+				flush()
+			}
+		case <-ticker.C:
+			flush()
+		case <-pruneC:
+			s.prune(time.Now())
+		case <-s.done:
+			// 退出前把队列里已有的记录写掉，避免丢最后一批。
+			for {
+				select {
+				case rec := <-s.ch:
+					batch = append(batch, rec)
+					if len(batch) >= batchSize {
+						flush()
+					}
+					continue
+				default:
+				}
+				break
+			}
+			flush()
+			return
+		}
+	}
+}
+
+func (s *Store) writeBatch(batch []telemetry.DecisionRecord) {
+	ctx, cancel := context.WithTimeout(context.Background(), writeTimeout)
+	defer cancel()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		log.Printf("用量库开启事务失败（丢弃 %d 条）: %v", len(batch), err)
+		s.written.Add(int64(len(batch)))
+		return
+	}
+	stmt, err := tx.PrepareContext(ctx, `INSERT OR REPLACE INTO usage_records (
+	  request_id, ts, client, agent, protocol, requested_model, model, provider, tier, mode,
+	  complexity, input_tokens, output_tokens, cache_read_tokens, total_tokens, cost,
+	  status, error, ttft_ms, duration_ms, attempts, usage_estimated, cache_hit,
+	  prefix_hash, prefix_state, prefix_break, shadow_model, absorbed
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+	if err != nil {
+		_ = tx.Rollback()
+		log.Printf("用量库准备语句失败（丢弃 %d 条）: %v", len(batch), err)
+		s.written.Add(int64(len(batch)))
+		return
+	}
+	defer stmt.Close()
+
+	for _, rec := range batch {
+		absorbed, _ := json.Marshal(rec.Absorbed)
+		if _, err := stmt.ExecContext(ctx,
+			rec.RequestID, rec.TS.UnixMilli(), rec.Client, rec.Agent, rec.Protocol,
+			rec.RequestedModel, rec.Decision.Model, rec.Decision.Provider, rec.Decision.Tier, rec.Decision.Mode,
+			rec.Decision.Complexity, rec.InputTokens, rec.OutputTokens, rec.CacheRead, rec.TotalTokens, rec.Cost,
+			rec.Status, rec.Error, rec.TTFTMs, rec.DurationMs, rec.Attempts, boolInt(rec.UsageEstimated), boolInt(rec.CacheHit),
+			rec.PrefixHash, rec.Decision.PrefixState, rec.Decision.PrefixBreak, rec.Decision.ShadowModel, string(absorbed),
+		); err != nil {
+			log.Printf("用量库写入 %s 失败: %v", rec.RequestID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		log.Printf("用量库提交失败（%d 条）: %v", len(batch), err)
+	}
+	s.written.Add(int64(len(batch)))
+}
+
+// Prune 删除早于 now-retention 的记录。retention 为 0 时不做任何事。
+func (s *Store) Prune(ctx context.Context, now time.Time) (int64, error) {
+	if s == nil || s.retention <= 0 {
+		return 0, nil
+	}
+	return s.pruneAt(ctx, now)
+}
+
+func (s *Store) prune(now time.Time) {
+	ctx, cancel := context.WithTimeout(context.Background(), writeTimeout)
+	defer cancel()
+	if _, err := s.pruneAt(ctx, now); err != nil {
+		log.Printf("用量库清理失败: %v", err)
+	}
+}
+
+func (s *Store) pruneAt(ctx context.Context, now time.Time) (int64, error) {
+	cutoff := now.Add(-s.retention).UnixMilli()
+	res, err := s.db.ExecContext(ctx, `DELETE FROM usage_records WHERE ts < ?`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// WaitIdle 等到已排队的记录全部处理完（或超时）。用于测试与优雅关闭。
+func (s *Store) WaitIdle(timeout time.Duration) bool {
+	if s == nil {
+		return true
+	}
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if s.written.Load() >= s.enqueued.Load() {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return false
+}
+
+// Dropped 返回因队列满而丢弃的记录数。
+func (s *Store) Dropped() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.dropped.Load()
+}
+
+// Close 停止后台写入并关闭数据库。
+func (s *Store) Close() error {
+	if s == nil {
+		return nil
+	}
+	select {
+	case <-s.done:
+	default:
+		close(s.done)
+	}
+	s.wg.Wait()
+	return s.db.Close()
+}
+
+func boolInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}

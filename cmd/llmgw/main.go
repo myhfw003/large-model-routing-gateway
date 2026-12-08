@@ -30,6 +30,7 @@ import (
 	"github.com/yourorg/large-model-routing-gateway/internal/server"
 	"github.com/yourorg/large-model-routing-gateway/internal/tasks"
 	"github.com/yourorg/large-model-routing-gateway/internal/telemetry"
+	usageStorePkg "github.com/yourorg/large-model-routing-gateway/internal/usage"
 )
 
 var (
@@ -136,6 +137,15 @@ func cmdServe(args []string) error {
 		defer shadowLog.Close()
 	}
 
+	var usageStore *usageStorePkg.Store
+	if cfg.Telemetry.UsageDB != "" {
+		usageStore, err = usageStorePkg.Open(cfg.Telemetry.UsageDB, cfg.Telemetry.UsageRetention.Std())
+		if err != nil {
+			return fmt.Errorf("打开用量库: %w", err)
+		}
+		defer usageStore.Close()
+	}
+
 	store := config.NewStore(cfg)
 	breaker := health.NewWith(healthConfig(cfg.Health))
 	quotaManager, rdb := setupQuota(ctx, cfg, store, providers.HTTPClient())
@@ -163,6 +173,7 @@ func cmdServe(args []string) error {
 		Cache:     l1Cache,
 		Metrics:   prom,
 		TaskStore: taskStore,
+		Usage:     usageStore,
 	})
 	if err != nil {
 		return err
@@ -342,6 +353,13 @@ func logStartup(cfg *config.Config, keys *identity.KeyRing, cfgPath string) {
 	if cfg.Scheduling.Enabled {
 		log.Printf("分时段调度: 已启用（并发 %d，队列上限 %d，轮询间隔 %s）；高峰期的 X-GW-Deferrable 请求返回 202 并在空闲时段执行",
 			cfg.Scheduling.Workers, cfg.Scheduling.MaxQueue, cfg.Scheduling.PollInterval.Std())
+	}
+	if cfg.Telemetry.UsageDB != "" {
+		retention := "永久"
+		if cfg.Telemetry.UsageRetention.Std() > 0 {
+			retention = cfg.Telemetry.UsageRetention.Std().String()
+		}
+		log.Printf("用量明细: SQLite %s（保留 %s）", cfg.Telemetry.UsageDB, retention)
 	}
 	if cfg.Telemetry.ShadowTrafficRatio > 0 {
 		log.Printf("影子流量: 抽样 %.2f%%，基线 %s，日志 %s（含完整 prompt 与输出，注意保留期）",

@@ -27,6 +27,11 @@ import (
 	"github.com/yourorg/large-model-routing-gateway/internal/telemetry"
 )
 
+// UsageRecorder 是用量明细落库的最小接口；nil 表示不落库（§3.3）。
+type UsageRecorder interface {
+	Record(telemetry.DecisionRecord)
+}
+
 // Deps 是 Server 的依赖集合。
 type Deps struct {
 	Config    *config.Store
@@ -41,6 +46,8 @@ type Deps struct {
 	Metrics   *metrics.Metrics
 	// TaskStore 是分时段调度的延迟任务队列；nil 表示不支持延迟（关闭或未配置）。
 	TaskStore tasks.Store
+	// Usage 是用量明细落库；nil 表示未配置 telemetry.usage_db。
+	Usage UsageRecorder
 }
 
 // Server 持有进程内共享依赖，每个请求独立处理（§4.14）。
@@ -59,6 +66,7 @@ type Server struct {
 	agents    atomic.Pointer[agent.Registry]
 	limiter   *limit.Limiter
 	taskStore tasks.Store
+	usage     UsageRecorder
 	prefix    *cache.Tracker
 
 	shadowStats    shadowCounters
@@ -86,6 +94,7 @@ func New(d Deps) (*Server, error) {
 		engine:    router.NewEngine(),
 		limiter:   limit.New(),
 		taskStore: d.TaskStore,
+		usage:     d.Usage,
 		prefix:    cache.NewTracker(),
 		now:       time.Now,
 	}
