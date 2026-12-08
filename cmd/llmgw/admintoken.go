@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -96,9 +97,11 @@ func persistAdminToken(path, token string) error {
 }
 
 // ensureAdminToken 解析 serve 侧管理 token，优先级：环境变量 > token 文件 > 生成并落盘。
+// 环境变量命中时也会尽力镜像到 token 文件，保证「任意目录执行 CLI」时读到同一个 token。
 func ensureAdminToken(envName, tokenFile string) (string, error) {
 	tokenFile = expandHome(tokenFile)
 	if t := os.Getenv(envName); t != "" {
+		mirrorAdminToken(envName, tokenFile, t)
 		return t, nil
 	}
 	if token, ok, err := loadAdminTokenFile(tokenFile); err != nil {
@@ -114,6 +117,17 @@ func ensureAdminToken(envName, tokenFile string) (string, error) {
 		return "", fmt.Errorf("写入 %s: %w", tokenFile, err)
 	}
 	return token, nil
+}
+
+// mirrorAdminToken 若文件缺失或内容不一致，则把 env 命中到的 token 镜像到 token 文件。
+// 镜像失败不影响启动（env token 仍然有效），仅记日志。
+func mirrorAdminToken(envName, tokenFile, token string) {
+	if existing, ok, err := loadAdminTokenFile(tokenFile); err == nil && ok && existing == token {
+		return
+	}
+	if err := persistAdminToken(tokenFile, token); err != nil {
+		log.Printf("告警: 无法把 %s 镜像到 %s: %v（CLI 在未设置该环境变量的 shell 中将无法自动读 token）", envName, tokenFile, err)
+	}
 }
 
 // readAdminToken 解析 CLI 侧管理 token，优先级：环境变量 > token 文件；均缺失时报错。

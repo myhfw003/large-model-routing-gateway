@@ -48,8 +48,13 @@ func TestEnsureAdminTokenPrefersEnv(t *testing.T) {
 	if token != "env-token" {
 		t.Errorf("token = %q，期望 env-token", token)
 	}
-	if _, err := os.Stat(tokenFile); !os.IsNotExist(err) {
-		t.Errorf("环境变量已提供时不应写 token 文件")
+	// 环境变量命中时也应镜像到文件，保证 CLI 侧无需设置环境变量即可读取。
+	data, err := os.ReadFile(tokenFile)
+	if err != nil {
+		t.Fatalf("环境变量命中时应镜像到 token 文件: %v", err)
+	}
+	if got := strings.TrimSpace(string(data)); got != "env-token" {
+		t.Errorf("镜像内容 = %q，期望 env-token", got)
 	}
 }
 
