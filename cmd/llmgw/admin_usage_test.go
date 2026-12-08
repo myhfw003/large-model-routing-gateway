@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -8,7 +9,62 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"text/tabwriter"
 )
+
+func TestFormatWan(t *testing.T) {
+	cases := []struct {
+		in   int64
+		want string
+	}{
+		{0, "0"},
+		{1, "1"},
+		{999, "999"},
+		{1000, "1000"},    // 不足 5 位不加逗号
+		{9999, "9999"},    // 4 位整不加逗号
+		{10000, "1,0000"}, // 恰好一万
+		{12345, "1,2345"},
+		{10841053, "1084,1053"},    // 1084 万 1053
+		{100000000, "1,0000,0000"}, // 一亿
+		{1234567890, "12,3456,7890"},
+		{-12345, "-1,2345"}, // 负数保留符号
+	}
+	for _, c := range cases {
+		if got := formatWan(c.in); got != c.want {
+			t.Errorf("formatWan(%d) = %q，期望 %q", c.in, got, c.want)
+		}
+	}
+}
+
+// 确认分隔符只作用于计数类列，成本与耗时列不受影响。
+func TestWriteUsageCellsFormatting(t *testing.T) {
+	var buf bytes.Buffer
+	tw := tabwriter.NewWriter(&buf, 0, 0, 2, ' ', 0)
+	writeUsageCells(tw, usageRow{
+		Calls: 151, OK: 136, Errors: 14, Cancelled: 1, CacheHits: 0,
+		InputTokens: 10750941, OutputTokens: 90112,
+		CacheReadTokens: 10203812, TotalTokens: 10841053,
+		Cost: 7.005911, AvgTTFTMs: 1383, AvgDurationMs: 8387,
+	})
+	if err := tw.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		"1075,0941", "9,0112", "1020,3812", "1084,1053", // 万分位计数
+		"7.005911", // 成本保持 6 位小数
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("输出缺少 %q:\n%s", want, out)
+		}
+	}
+	// 小数值不应被加分隔符。
+	for _, bad := range []string{"1,51", "1,36", "8,387"} {
+		if strings.Contains(out, bad) {
+			t.Errorf("输出不应出现 %q:\n%s", bad, out)
+		}
+	}
+}
 
 func TestUsageCommand(t *testing.T) {
 	var gotSince, gotGroup string

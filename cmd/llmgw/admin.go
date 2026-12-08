@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -839,11 +840,46 @@ func cmdUsage(args []string) error {
 	return tw.Flush()
 }
 
+// formatWan 按「万分位」给整数加分隔符：每 4 位一组，用逗号隔开。
+// 中文读者习惯以「万」为单位，10841053 → "1084,1053" 一眼可读出「1084 万 1053」，
+// 比千分位 10,841,053 更省心。不足 5 位不加逗号；负数保留符号。
+func formatWan(n int64) string {
+	s := strconv.FormatInt(n, 10)
+	neg := strings.HasPrefix(s, "-")
+	if neg {
+		s = s[1:]
+	}
+	if len(s) <= 4 {
+		if neg {
+			return "-" + s
+		}
+		return s
+	}
+	// 第一组可能不足 4 位（按总长度对 4 取余），其余每组 4 位。
+	head := len(s) % 4
+	if head == 0 {
+		head = 4
+	}
+	var b strings.Builder
+	b.WriteString(s[:head])
+	for i := head; i < len(s); i += 4 {
+		b.WriteByte(',')
+		b.WriteString(s[i : i+4])
+	}
+	if neg {
+		return "-" + b.String()
+	}
+	return b.String()
+}
+
 // writeUsageCells 输出指标列（不含首列 KEY），以换行结尾。
+// 计数类指标按万分位分隔；成本与耗时保持原样（数值小或需保留精度）。
 func writeUsageCells(tw *tabwriter.Writer, row usageRow) {
-	fmt.Fprintf(tw, "%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%.6f\t%.0f\t%.0f\n",
-		row.Calls, row.OK, row.Errors, row.Cancelled, row.CacheHits,
-		row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.TotalTokens,
+	fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%.6f\t%.0f\t%.0f\n",
+		formatWan(row.Calls), formatWan(row.OK), formatWan(row.Errors),
+		formatWan(row.Cancelled), formatWan(row.CacheHits),
+		formatWan(row.InputTokens), formatWan(row.OutputTokens),
+		formatWan(row.CacheReadTokens), formatWan(row.TotalTokens),
 		row.Cost, row.AvgTTFTMs, row.AvgDurationMs)
 }
 
