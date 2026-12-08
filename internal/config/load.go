@@ -77,7 +77,7 @@ func (c *Config) applyDefaults() {
 
 	a := &c.Admin
 	if a.Addr == "" {
-		a.Addr = "127.0.0.1:1007"
+		a.Addr = "127.0.0.1:10007"
 	}
 	if a.TokenEnv == "" {
 		a.TokenEnv = "GW_ADMIN_TOKEN"

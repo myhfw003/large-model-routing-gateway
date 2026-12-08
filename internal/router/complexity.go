@@ -3,8 +3,8 @@ package router
 import (
 	"strings"
 
-	"github.com/yourorg/large-model-routing-gateway/internal/config"
-	"github.com/yourorg/large-model-routing-gateway/internal/protocol/ir"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
 )
 
 // 复杂度分档。

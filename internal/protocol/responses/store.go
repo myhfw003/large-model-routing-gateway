@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/yourorg/large-model-routing-gateway/internal/protocol/ir"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
 )
 
 // Session 是 Responses API 的会话状态：展开后的 messages 与本次输出（§4.6）。

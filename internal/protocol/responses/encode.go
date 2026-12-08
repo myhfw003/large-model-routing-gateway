@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/yourorg/large-model-routing-gateway/internal/protocol/ir"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
 )
 
 // Encoded 是非流式 Responses 响应的编码结果。

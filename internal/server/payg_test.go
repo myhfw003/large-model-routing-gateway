@@ -12,13 +12,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yourorg/large-model-routing-gateway/internal/config"
-	"github.com/yourorg/large-model-routing-gateway/internal/health"
-	"github.com/yourorg/large-model-routing-gateway/internal/identity"
-	"github.com/yourorg/large-model-routing-gateway/internal/protocol/responses"
-	"github.com/yourorg/large-model-routing-gateway/internal/provider"
-	"github.com/yourorg/large-model-routing-gateway/internal/quota"
-	"github.com/yourorg/large-model-routing-gateway/internal/telemetry"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/health"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/identity"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/responses"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/provider"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/quota"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/telemetry"
 )
 
 // paygConfig 只有 MiniMax 订阅模型；额度后端为空（闸门必然拒绝）。

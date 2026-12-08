@@ -1,0 +1,229 @@
+# llmgw 配置（由 llmgw init 生成于 {{.GeneratedAt}}）
+# 密钥只从环境变量读取，本文件不保存任何密钥。
+# 修改后运行 llmgw doctor -c <本文件> 自检。完整字段说明见仓库 DESIGN.md §9。
+
+server:
+  addr: "{{.ServerAddr}}"   # 本机 Agent 场景默认只监听 loopback
+  read_timeout: 30s
+  write_timeout: 0s          # SSE 长连接，不设全局写超时
+  first_byte_timeout: 30s
+  max_body_bytes: 10485760
+  max_concurrent_streams: 64
+  allow_anonymous: false
+  api_keys:                  # 虚拟 Key，仅引用环境变量
+    - { name: default, env: {{.GatewayKeyEnv}} }
+    # 想按 Agent 归因时再加，例如：
+    # - { name: claude-code, env: GW_KEY_CLAUDE }
+
+admin:
+  enabled: true
+  addr: "{{.AdminAddr}}"      # 必须回环；不要暴露到 0.0.0.0
+  token_env: GW_ADMIN_TOKEN    # 未设置时管理 API 不启动（fail-safe）
+  overrides_file: "data/overrides.yaml"
+  audit_log: "logs/admin-audit.jsonl"
+  max_body_bytes: 1048576
+
+isolation:
+  cache_key_include_client: true
+  response_state_namespace: client
+  limits:
+    per_agent: { rpm: 120, tpm: 200000, concurrent: 16 }
+    global:    { concurrent: 64 }
+
+health:
+  failure_threshold: 5
+  cooldown: 30s
+  probe_timeout: 30s
+  timeout_threshold: 3
+  failure_rate_threshold: 0   # 0 = 关闭失败率信号
+  failure_rate_window: 50
+  failure_rate_min_samples: 20
+  latency_window: 50
+
+redis:                       # 可选；不设置 REDIS_ADDR 时用进程内存储
+  addr_env: REDIS_ADDR
+  password_env: REDIS_PASSWORD
+  db: 0
+  pool_size: 32
+  responses_ttl: 720h
+
+protocols:
+  chat_completions: { enabled: true }
+  anthropic_messages: { enabled: true, version: "2023-06-01" }
+  responses: { enabled: true }
+
+agents:
+  identify_header: "X-GW-Agent"
+  unknown_model: route
+  auth_headers: ["x-api-key", "authorization"]
+  profiles:
+    - name: claude-code
+      protocol: messages
+      base_url_hint: origin
+      features: { count_tokens: true, beta: true, thinking: true, cache_control: true, tool_use: true, model_discovery: true }
+      default_hints: { quality: balanced }
+    - name: codex
+      protocol: responses
+      base_url_hint: v1
+      features: { model_discovery: true, previous_response_id: true, tool_use: true, stream_required: true }
+      default_hints: { quality: balanced }
+    - name: minimax-code
+      protocol: messages
+      base_url_hint: origin
+      features: { thinking: true, cache_control: true, tool_use: true, long_context: true }
+      default_hints: { quality: high }
+    - name: workbuddy
+      protocol: chat
+      base_url_hint: v1
+      features: { tool_use: true, model_discovery: true, stream_required: true }
+      default_hints: { quality: balanced }
+    - name: openai-generic
+      protocol: chat
+      base_url_hint: v1
+      features: { tool_use: true, model_discovery: true }
+
+model_aliases:               # 客户端硬编码名 -> 档位/模型
+  claude-sonnet-4-6: auto:strong
+  claude-opus-4-1: auto:strong
+  claude-haiku-4-5: auto:cheap
+  gpt-5-codex: auto:strong
+  gpt-5.1: auto
+{{if .MiniMax}}  "MiniMax-M4[1m]": MiniMax-M4
+  MiniMax-M2.7: MiniMax-M4
+{{end}}
+providers:
+{{if .DeepSeek}}  deepseek:
+    base_url: "https://api.deepseek.com"
+    api_key_env: DEEPSEEK_API_KEY
+    timeout: 120s
+{{end}}{{if .MiniMax}}  minimax:
+    base_url: "https://api.minimax.cn/v1"
+{{if eq .MiniMaxMode "payg"}}    api_key_env: MINIMAX_API_KEY
+{{else}}    subscription_key_env: MINIMAX_SUB_KEY
+    payg_key_env: MINIMAX_PAYG_KEY
+{{end}}    timeout: 120s
+{{end}}{{if .Custom}}  {{.CustomName}}:
+    base_url: "{{.CustomBaseURL}}"
+    api_key_env: {{.CustomKeyEnv}}
+    timeout: 120s
+{{end}}
+pricing:                     # 单位：元/百万 token；订阅套餐内模型不参与按量计费
+  peak_hours: "Mon-Fri 09:00-12:00,14:00-18:00 Asia/Shanghai"
+  holidays: []
+{{if or .DeepSeek .Custom (and .MiniMax (eq .MiniMaxMode "payg"))}}  models:
+{{if .DeepSeek}}    deepseek-v4-pro:
+      peak: { in: 9.0, out: 27.0, cache_hit: 0.30 }
+      off:  { in: 4.5, out: 13.5, cache_hit: 0.15 }
+    deepseek-flash:
+      peak: { in: 2.0, out: 8.0, cache_hit: 0.04 }
+      off:  { in: 1.0, out: 4.0, cache_hit: 0.02 }
+{{end}}{{if and .MiniMax (eq .MiniMaxMode "payg")}}    MiniMax-M4:                # 参考价，请按官方价目核对
+      peak: { in: 10.0, out: 30.0, cache_hit: 0.5 }
+      off:  { in: 5.0, out: 15.0, cache_hit: 0.25 }
+    MiniMax-M3.1-Flash:        # 待按官方价目填写，0 表示暂不计成本
+      peak: { in: 0.0, out: 0.0, cache_hit: 0.0 }
+      off:  { in: 0.0, out: 0.0, cache_hit: 0.0 }
+{{end}}{{if .Custom}}    "{{.CustomModel}}":          # 0 表示暂不计成本，按官方价目填写
+      peak: { in: {{.CustomPriceIn}}, out: {{.CustomPriceOut}}, cache_hit: {{.CustomPriceHit}} }
+      off:  { in: {{.CustomPriceIn}}, out: {{.CustomPriceOut}}, cache_hit: {{.CustomPriceHit}} }
+{{end}}{{else}}  models: {}   # 当前只有订阅模型，不参与按量计价
+{{end}}
+{{if and .MiniMax (ne .MiniMaxMode "payg")}}plans:
+  minimax_tokenplan_max:
+    sync:
+      enabled: true
+      url: "https://www.minimax.cn/v1/token_plan/remains"
+      key_env: MINIMAX_SUB_KEY
+      interval: 30s
+      stale_after: 2m
+    window:
+      name: general_5h
+      api_model_name: general
+      safety_pct: 3
+      stale_safety_pct: 10
+      hard_stop_after: 10m
+    week: unlimited
+    ignore: [video]
+    consumption:             # 100% 窗口对应的 token 数，运行时在线校准
+      MiniMax-M4: 15000000
+      MiniMax-M3.1-Flash: 150000000
+
+{{end}}models:
+{{if .DeepSeek}}  - id: deepseek-v4-pro
+    provider: deepseek
+    tier: strong
+    quality: 0.95
+    capabilities: [reasoning, code, tools, json]
+    context_limit: 1000000
+    max_output: 384000
+  - id: deepseek-flash
+    provider: deepseek
+    tier: light
+    quality: 0.80
+    capabilities: [vision, tools, json]
+    context_limit: 1000000
+    max_output: 384000
+{{end}}{{if .MiniMax}}  - id: MiniMax-M4
+    provider: minimax
+    tier: strong
+{{if ne .MiniMaxMode "payg"}}    plan: minimax_tokenplan_max
+{{end}}    quality: 0.92
+    capabilities: [reasoning, code, tools, json]
+    context_limit: 1000000
+    max_output: 262144
+  - id: MiniMax-M3.1-Flash
+    provider: minimax
+    tier: light
+{{if ne .MiniMaxMode "payg"}}    plan: minimax_tokenplan_max
+{{end}}    quality: 0.78
+    capabilities: [tools, json]
+    context_limit: 1000000
+{{end}}{{if .Custom}}  - id: "{{.CustomModel}}"
+    provider: {{.CustomName}}
+    tier: {{.CustomTier}}
+    quality: {{.CustomQuality}}
+    capabilities: [tools]
+    context_limit: {{.CustomContext}}
+{{if .CustomMaxOutput}}    max_output: {{.CustomMaxOutput}}
+{{end}}{{end}}
+routing:
+  mode: strong_only
+  alpha: 0.62
+  pin:
+    model: ""
+    apply_to_cheap: false
+    on_quota_exhausted: fail
+    on_unhealthy: fail
+  complexity:
+    weights: { prompt_tokens: 0.20, code_math_kw: 0.20, has_tools: 0.15, multi_step_kw: 0.15, turns: 0.10, reasoning_effort: 0.10, long_output: 0.10 }
+    thresholds: { c0: 0.35, c1: 0.70 }
+  min_quality: { c0: 0.00, c1: 0.75, c2: 0.90 }
+  weights: { quality: 0.45, cost: 0.25, subscription: 0.20, latency: 0.07, risk: 0.03 }
+  fallback: [{{range $i, $m := .Fallback}}{{if $i}}, {{end}}{{printf "%q" $m}}{{end}}]
+  max_attempts: 2
+  on_subscription_exhausted: route
+
+cache:
+  l1_exact: { enabled: true, ttl: 24h }
+  l2_semantic: { enabled: false, threshold: 0.90 }
+  stable_prefix: true
+
+scheduling:
+  enabled: false
+  workers: 2
+  max_queue: 1000
+  task_ttl: 168h
+  poll_interval: 30s
+  max_task_bytes: 1048576
+
+telemetry:
+  decision_log: "logs/decision.jsonl"
+  shadow_traffic_ratio: 0.00
+  shadow_log: "logs/shadow.jsonl"
+  shadow_model: ""
+  shadow_store_content: true
+  shadow_max_concurrent: 2
+  shadow_timeout: 120s
+  metrics_addr: ":9090"
+  usage_db: "data/usage.db"
+  usage_retention: 0

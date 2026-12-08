@@ -3,8 +3,8 @@ package server
 import (
 	"net/http"
 
-	"github.com/yourorg/large-model-routing-gateway/internal/protocol/ir"
-	"github.com/yourorg/large-model-routing-gateway/internal/protocol/responses"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/responses"
 )
 
 // handleResponses 服务 OpenAI Responses API（Codex CLI）。

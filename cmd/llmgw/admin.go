@@ -32,7 +32,7 @@ type adminClient struct {
 func newAdminClient() (*adminClient, error) {
 	base := os.Getenv("GW_ADMIN_ADDR")
 	if base == "" {
-		base = "http://127.0.0.1:1007"
+		base = "http://127.0.0.1:10007"
 	}
 	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
 		base = "http://" + base
@@ -554,7 +554,7 @@ func cmdAgent(args []string) error {
 	case "snippet":
 		name := argOr(args, 1)
 		if name == "" {
-			return &exitError{Code: 1, Msg: "用法: llmgw agent snippet <claude-code|codex|workbuddy|minimax-code|openai-generic>"}
+			return &exitError{Code: 1, Msg: "用法: llmgw agent snippet <claude-code|ccs|codex|workbuddy|minimax-code|openai-generic>"}
 		}
 		return printSnippet(c, name)
 	}
@@ -569,8 +569,7 @@ func printSnippet(c *adminClient, name string) error {
 	origin := "http://" + addr
 	switch name {
 	case "claude-code":
-		fmt.Printf(`# 注意：/v1/messages 协议在 M2 实现，当前版本尚未提供
-export ANTHROPIC_BASE_URL=%s
+		fmt.Printf(`export ANTHROPIC_BASE_URL=%s
 export ANTHROPIC_AUTH_TOKEN=<网关虚拟 Key>
 export ANTHROPIC_MODEL=auto
 export ANTHROPIC_DEFAULT_SONNET_MODEL=auto
@@ -578,9 +577,37 @@ export ANTHROPIC_DEFAULT_OPUS_MODEL=auto
 export ANTHROPIC_DEFAULT_HAIKU_MODEL=auto:cheap
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 `, origin)
+	case "ccs":
+		fmt.Printf(`# ccs（cc-switch 1.x）新增本地网关配置：
+# 1. 保存为 ~/.claude/profiles/llmgw.json，把 AUTH_TOKEN 换成网关虚拟 Key
+#    （必须与 server.api_keys 引用的环境变量值一致）。
+{
+  "id": "llmgw",
+  "name": "llmgw",
+  "description": "本地大模型路由网关",
+  "config": {
+    "env": {
+      "ANTHROPIC_BASE_URL": "%s",
+      "ANTHROPIC_AUTH_TOKEN": "<网关虚拟 Key>",
+      "ANTHROPIC_MODEL": "auto",
+      "ANTHROPIC_DEFAULT_SONNET_MODEL": "auto",
+      "ANTHROPIC_DEFAULT_OPUS_MODEL": "auto",
+      "ANTHROPIC_DEFAULT_HAIKU_MODEL": "auto:cheap",
+      "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+    }
+  }
+}
+# 2. 切换：
+#      ccs list
+#      ccs use llmgw
+# 3. 新开终端启动 Claude Code（切换只影响之后启动的进程）。
+#
+# BASE_URL 是裸 origin，不要加 /v1。其它 ccs / cc-switch 版本如果没有
+# profiles 目录，把同样的 env 键值写进 ~/.claude/settings.json 的 env 字段即可。
+# 切换前确认网关已启动；切回官方配置用 ccs use <对应配置名>。
+`, origin)
 	case "minimax-code":
-		fmt.Printf(`# 注意：/v1/messages 协议在 M2 实现，当前版本尚未提供
-export ANTHROPIC_BASE_URL=%s
+		fmt.Printf(`export ANTHROPIC_BASE_URL=%s
 export ANTHROPIC_AUTH_TOKEN=<网关虚拟 Key>
 export ANTHROPIC_MODEL=auto
 export ANTHROPIC_DEFAULT_SONNET_MODEL=auto

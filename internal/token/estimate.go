@@ -9,7 +9,7 @@ package token
 import (
 	"unicode"
 
-	"github.com/yourorg/large-model-routing-gateway/internal/protocol/ir"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
 )
 
 // EstimateText 估算一段文本的 token 数。

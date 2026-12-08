@@ -12,3 +12,6 @@
 *.out
 .idea/
 .vscode/
+
+# 本地实际配置（由 llmgw init 生成）
+/configs/config.yaml

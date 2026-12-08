@@ -5,10 +5,10 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/yourorg/large-model-routing-gateway/internal/cache"
-	"github.com/yourorg/large-model-routing-gateway/internal/protocol/ir"
-	"github.com/yourorg/large-model-routing-gateway/internal/router"
-	"github.com/yourorg/large-model-routing-gateway/internal/telemetry"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/cache"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/router"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/telemetry"
 )
 
 // serveCached 直接返回 L1 缓存响应，不参与路由与额度预扣。

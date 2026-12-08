@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yourorg/large-model-routing-gateway/internal/cache"
-	"github.com/yourorg/large-model-routing-gateway/internal/config"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/cache"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
 )
 
 func cacheConfig(upstreamURL string) *config.Config {

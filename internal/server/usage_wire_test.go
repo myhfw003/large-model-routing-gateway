@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yourorg/large-model-routing-gateway/internal/cache"
-	"github.com/yourorg/large-model-routing-gateway/internal/config"
-	"github.com/yourorg/large-model-routing-gateway/internal/telemetry"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/cache"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/telemetry"
 )
 
 // fakeUsage 记录服务器交给用量落库的记录。

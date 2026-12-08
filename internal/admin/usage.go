@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/yourorg/large-model-routing-gateway/internal/usage"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/usage"
 )
 
 // UsageQuerier 是管理面需要的用量查询能力。

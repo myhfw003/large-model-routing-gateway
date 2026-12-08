@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/yourorg/large-model-routing-gateway/internal/config"
-	"github.com/yourorg/large-model-routing-gateway/internal/protocol/ir"
-	"github.com/yourorg/large-model-routing-gateway/internal/provider"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/provider"
 )
 
 // quotaDeniedError 表示订阅额度闸门在预扣阶段拒绝，应映射为 429 而不是上游错误。

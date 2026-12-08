@@ -17,24 +17,24 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
-	"github.com/yourorg/large-model-routing-gateway/internal/admin"
-	"github.com/yourorg/large-model-routing-gateway/internal/cache"
-	"github.com/yourorg/large-model-routing-gateway/internal/config"
-	"github.com/yourorg/large-model-routing-gateway/internal/cost"
-	"github.com/yourorg/large-model-routing-gateway/internal/health"
-	"github.com/yourorg/large-model-routing-gateway/internal/identity"
-	"github.com/yourorg/large-model-routing-gateway/internal/metrics"
-	"github.com/yourorg/large-model-routing-gateway/internal/protocol/responses"
-	"github.com/yourorg/large-model-routing-gateway/internal/provider"
-	"github.com/yourorg/large-model-routing-gateway/internal/quota"
-	"github.com/yourorg/large-model-routing-gateway/internal/server"
-	"github.com/yourorg/large-model-routing-gateway/internal/tasks"
-	"github.com/yourorg/large-model-routing-gateway/internal/telemetry"
-	usageStorePkg "github.com/yourorg/large-model-routing-gateway/internal/usage"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/admin"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/cache"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/cost"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/health"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/identity"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/metrics"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/responses"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/provider"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/quota"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/server"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/tasks"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/telemetry"
+	usageStorePkg "gitee.com/myhfw003/large-model-routing-gateway/internal/usage"
 )
 
 var (
-	version   = "0.5.0"
+	version   = "0.6.0"
 	buildTime = "unknown"
 )
 
@@ -58,6 +58,8 @@ func run(args []string) error {
 	switch args[0] {
 	case "serve":
 		return cmdServe(args[1:])
+	case "init":
+		return cmdInit(args[1:])
 	case "version":
 		fmt.Printf("llmgw %s\n构建时间: %s\nGo 版本: %s\n", version, buildTime, runtime.Version())
 		return nil
@@ -78,6 +80,7 @@ func usage() {
 	fmt.Print(`llmgw —— 大模型路由网关
 
 用法:
+  llmgw init [-o configs/config.yaml] [--provider deepseek,minimax]   生成配置
   llmgw serve [-c configs/config.yaml]   启动网关
   llmgw doctor [-c ...] [--json]         启动前自检
   llmgw version                          版本信息
@@ -94,6 +97,9 @@ func usage() {
 func loadConfig(path string) (*config.Config, error) {
 	cfg, err := config.Load(path)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w\n提示：还没有配置文件，先运行 llmgw init -o %s", err, path)
+		}
 		return nil, err
 	}
 	if _, err := cost.ParseSchedule(cfg.Pricing.PeakHours); err != nil {
@@ -421,7 +427,22 @@ func cmdDoctor(args []string) error {
 		}
 
 		_, pWarnings := provider.NewRegistry(cfg, os.Getenv)
-		add("上游密钥", len(pWarnings) == 0, detailOrOK(pWarnings, "所有引用的环境变量均已设置"))
+		usable := false
+		for _, p := range cfg.Providers {
+			for _, env := range []string{p.APIKeyEnv, p.SubscriptionKeyEnv, p.PaygKeyEnv} {
+				if env != "" && os.Getenv(env) != "" {
+					usable = true
+				}
+			}
+		}
+		switch {
+		case len(pWarnings) == 0:
+			add("上游密钥", true, "所有引用的环境变量均已设置")
+		case usable:
+			add("上游密钥", true, "至少一个厂商可用；"+detailOrOK(pWarnings, ""))
+		default:
+			add("上游密钥", false, "没有任何上游密钥可用；"+detailOrOK(pWarnings, ""))
+		}
 
 		logger, err := telemetry.NewDecisionLogger(cfg.Telemetry.DecisionLog)
 		if err != nil {
@@ -443,10 +464,10 @@ func cmdDoctor(args []string) error {
 			}
 		}
 
-		if os.Getenv("GW_ADMIN_TOKEN") == "" {
-			add("管理 Token", false, "GW_ADMIN_TOKEN 未设置，管理 API 将不启动（fail-safe）")
+		if os.Getenv(cfg.Admin.TokenEnv) == "" {
+			add("管理 Token", true, fmt.Sprintf("%s 未设置，管理 API 不会启动（可选；需要 llmgw status 等命令时再设置）", cfg.Admin.TokenEnv))
 		} else {
-			add("管理 Token", true, "GW_ADMIN_TOKEN 已设置")
+			add("管理 Token", true, fmt.Sprintf("%s 已设置", cfg.Admin.TokenEnv))
 		}
 	}
 

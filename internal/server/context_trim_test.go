@@ -4,9 +4,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yourorg/large-model-routing-gateway/internal/config"
-	"github.com/yourorg/large-model-routing-gateway/internal/protocol/ir"
-	"github.com/yourorg/large-model-routing-gateway/internal/token"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/token"
 )
 
 func TestTrimForContextDropsOldestTurns(t *testing.T) {

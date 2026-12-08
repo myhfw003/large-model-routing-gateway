@@ -8,12 +8,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/yourorg/large-model-routing-gateway/internal/config"
-	"github.com/yourorg/large-model-routing-gateway/internal/cost"
-	"github.com/yourorg/large-model-routing-gateway/internal/protocol/ir"
-	"github.com/yourorg/large-model-routing-gateway/internal/router"
-	"github.com/yourorg/large-model-routing-gateway/internal/telemetry"
-	"github.com/yourorg/large-model-routing-gateway/internal/token"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/cost"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/router"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/telemetry"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/token"
 )
 
 // 影子流量（§8）：按比例把同一请求额外发给强模型，只记录不返回。

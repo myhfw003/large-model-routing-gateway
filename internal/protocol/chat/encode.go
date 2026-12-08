@@ -8,7 +8,7 @@ import (
 	"io"
 	"time"
 
-	"github.com/yourorg/large-model-routing-gateway/internal/protocol/ir"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
 )
 
 type usageJSON struct {

@@ -78,36 +78,105 @@ MiniMax / DeepSeek 模型池中选择模型；管理面只有 CLI + loopback 管
 
 - L2 语义缓存、分类器路由、级联升级
 
-## 构建与运行
+## 快速开始
 
-需要 Go 1.23+（本机使用 `~/sdk/go1.27.4/go/bin/go`）。
+需要 Go 1.27.4+（`go.mod` 要求；本机使用 `~/sdk/go1.27.4/go/bin/go`）。
 
 ```bash
+git clone https://gitee.com/myhfw003/large-model-routing-gateway.git
+cd large-model-routing-gateway
 go build -o llmgw ./cmd/llmgw
-go test -race ./...
+```
 
-export GW_KEY_CLAUDE=sk-cc               # 可选：给每个 Agent 一个虚拟 Key
-export GATEWAY_API_KEY=sk-generic        # 至少一个虚拟 Key
-export DEEPSEEK_API_KEY=sk-...           # 上游按量 Key
-export MINIMAX_SUB_KEY=sk-...            # MiniMax 订阅 Key
-export MINIMAX_PAYG_KEY=sk-...           # MiniMax 按量 Key（保留）
-export REDIS_ADDR=127.0.0.1:6379         # 可选；额度与会话状态用 Redis 持久化
-export REDIS_PASSWORD=...                # 可选
+生成配置。交互式运行会依次询问厂商和计费方式，并打印需要设置的环境变量：
+
+```bash
+./llmgw init
+```
+
+非交互用法：
+
+```bash
+./llmgw init --provider deepseek,minimax -o configs/config.yaml
+./llmgw init --provider minimax --minimax-mode payg
+./llmgw init --provider custom \
+  --custom-name myvendor --custom-base-url https://api.example.com/v1 \
+  --custom-model my-model --custom-key-env MY_API_KEY
+```
+
+默认生成 `configs/config.yaml`（已加入 `.gitignore`，不会误提交）。
+仓库携带的 `configs/config.example.yaml` 是包含全部字段的参考示例；
+生成的配置比它更短，只包含你选择的厂商和模型。已有配置时 `init` 会先备份为
+`.bak-时间戳` 再覆盖；日常微调用 `llmgw config set` 或直接编辑，不要重复生成。
+
+设置密钥并启动：
+
+```bash
+export GATEWAY_API_KEY=sk-...      # 网关虚拟 Key（自己定，客户端用它认证）
+export GW_ADMIN_TOKEN=sk-admin     # 管理 API Token（不设置则不启动管理面）
+export DEEPSEEK_API_KEY=sk-...     # 选了 deepseek 时
+export MINIMAX_SUB_KEY=sk-...      # 选了 minimax 订阅时
+export MINIMAX_PAYG_KEY=sk-...     # MiniMax 按量 Key（可选）
+export MINIMAX_API_KEY=sk-...      # 选了 minimax 按量时
+export REDIS_ADDR=127.0.0.1:6379   # 可选；额度与会话状态用 Redis 持久化
 
 ./llmgw doctor -c configs/config.yaml
 ./llmgw serve -c configs/config.yaml
 ```
 
-未设置任何虚拟 Key 且 `server.allow_anonymous: false` 时网关拒绝启动。
-管理 API 仅在设置 `GW_ADMIN_TOKEN` 后启动（默认 `127.0.0.1:1007`）。
-Prometheus 指标默认监听 `:9090`，访问 `http://127.0.0.1:9090/metrics`。
+默认端口：业务 `127.0.0.1:10008`、管理 `127.0.0.1:10007`，都大于 1024，
+普通用户无需 root 或 CAP_NET_BIND_SERVICE。未设置任何虚拟 Key 且
+`server.allow_anonymous: false` 时网关拒绝启动。Prometheus 指标默认监听
+`:9090`，访问 `http://127.0.0.1:9090/metrics`。
+
+## 配置厂商与模型
+
+`llmgw init` 内置三套预设，选择后直接生成可运行的配置：
+
+| 预设 | 生成内容 | 需要的环境变量 |
+|---|---|---|
+| `deepseek` | `deepseek-v4-pro`（strong）+ `deepseek-flash`（light），含峰谷价 | `DEEPSEEK_API_KEY` |
+| `minimax`（默认订阅） | `MiniMax-M4`（strong）+ `MiniMax-M3.1-Flash`（light），绑定 5 小时套餐窗口 | `MINIMAX_SUB_KEY`，按量兜底再设 `MINIMAX_PAYG_KEY` |
+| `minimax --minimax-mode payg` | 同两个模型，不绑定套餐，按 `pricing` 计费 | `MINIMAX_API_KEY` |
+| `custom` | 任意 OpenAI 兼容厂商与一个模型 | `--custom-key-env` 指定的变量 |
+
+手动添加厂商或模型时，只需要同时改三处：
+
+```yaml
+providers:                 # 1. 厂商地址与密钥环境变量
+  myvendor:
+    base_url: "https://api.example.com/v1"
+    api_key_env: MY_API_KEY
+    timeout: 120s
+
+pricing:                   # 2. 按量价格（订阅套餐模型可省略）
+  models:
+    my-model: { peak: { in: 1.0, out: 3.0, cache_hit: 0.1 },
+                off:  { in: 0.5, out: 1.5, cache_hit: 0.05 } }
+
+models:                    # 3. 加入模型池，tier 决定参与 strong 还是 light 档
+  - id: my-model
+    provider: myvendor
+    tier: strong
+    quality: 0.90          # 0~1，路由打分用；没有测量依据时给个占位值
+    capabilities: [tools, json]
+    context_limit: 128000
+```
+
+改完运行 `./llmgw doctor -c configs/config.yaml` 自检；启动网关后可用
+`./llmgw model list` 确认模型已进入模型池。`routing.fallback` 里写的是模型 ID（不带厂商前缀），
+新增 strong 模型后记得把它加进去。客户端始终请求 `auto` / `auto:strong` / `auto:cheap`，
+由网关按 `tier`、质量、成本、额度与健康状态选择具体模型。
+
+价格留 0 不会阻止启动，但该模型的成本指标会记为 0；请按厂商价目表填写。
+MiniMax 订阅模型的费用体现为套餐窗口百分比，不走 `pricing`。
 
 ## 客户端接入
 
 Anthropic 系客户端（Claude Code / MiniMax Code）使用裸 origin：
 
 ```bash
-curl -sS http://127.0.0.1:1008/v1/messages \
+curl -sS http://127.0.0.1:10008/v1/messages \
   -H "x-api-key: $GATEWAY_API_KEY" -H "anthropic-version: 2023-06-01" \
   -H 'content-type: application/json' \
   -d '{"model":"auto","max_tokens":64,
@@ -117,7 +186,7 @@ curl -sS http://127.0.0.1:1008/v1/messages \
 Claude Code 的典型环境变量：
 
 ```bash
-export ANTHROPIC_BASE_URL=http://127.0.0.1:1008
+export ANTHROPIC_BASE_URL=http://127.0.0.1:10008
 export ANTHROPIC_AUTH_TOKEN=<网关虚拟 Key>
 export ANTHROPIC_MODEL=auto
 export ANTHROPIC_DEFAULT_SONNET_MODEL=auto
@@ -129,10 +198,47 @@ export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 `llmgw agent snippet claude-code` 会按当前监听地址生成同样的片段。
 官方声明：Claude Code 经网关路由到非 Claude 模型「可用但不受官方支持」。
 
+用 ccs / cc-switch 在多个服务商之间切换时，把网关当成一个普通的 Anthropic
+兼容服务商即可。cc-switch 1.x 的配置放在 `~/.claude/profiles/<id>.json`，
+新增 `~/.claude/profiles/llmgw.json`：
+
+```json
+{
+  "id": "llmgw",
+  "name": "llmgw",
+  "description": "本地大模型路由网关",
+  "config": {
+    "env": {
+      "ANTHROPIC_BASE_URL": "http://127.0.0.1:10008",
+      "ANTHROPIC_AUTH_TOKEN": "<网关虚拟 Key>",
+      "ANTHROPIC_MODEL": "auto",
+      "ANTHROPIC_DEFAULT_SONNET_MODEL": "auto",
+      "ANTHROPIC_DEFAULT_OPUS_MODEL": "auto",
+      "ANTHROPIC_DEFAULT_HAIKU_MODEL": "auto:cheap",
+      "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+    }
+  }
+}
+```
+
+然后 `ccs list`、`ccs use llmgw`，新开终端启动 Claude Code。其他 ccs 版本如果
+没有 profiles 目录，把同样的 `env` 键值写进 `~/.claude/settings.json` 的 `env` 字段。
+
+三个要点：
+
+- `ANTHROPIC_BASE_URL` 填裸 origin `http://127.0.0.1:10008`，不要加 `/v1`；
+  Claude Code 会自己拼 `/v1/messages`，加了会变成 `/v1/v1/messages`。
+- `ANTHROPIC_AUTH_TOKEN` 必须与网关 `server.api_keys` 引用的环境变量值一致。
+  每个 Agent 用一个独立虚拟 Key，还能在 `llmgw usage --group-by client` 里分开统计。
+- 切换前先确认网关在运行；切换只影响之后启动的 Claude Code 进程，切回官方配置用
+  `ccs use <官方配置名>`。
+
+`llmgw agent snippet ccs` 会按当前监听地址输出可直接保存的完整 JSON。
+
 OpenAI 兼容客户端（WorkBuddy / Cline / OpenCode / Qwen Code 等）：
 
 ```bash
-curl -sS http://127.0.0.1:1008/v1/chat/completions \
+curl -sS http://127.0.0.1:10008/v1/chat/completions \
   -H "Authorization: Bearer $GATEWAY_API_KEY" -H 'content-type: application/json' \
   -d '{"model":"auto","stream":false,"max_tokens":64,
        "messages":[{"role":"user","content":"只回复 OK"}]}'
@@ -152,7 +258,7 @@ model_provider = "gateway"
 
 [model_providers.gateway]
 name = "llmgw"
-base_url = "http://127.0.0.1:1008/v1"
+base_url = "http://127.0.0.1:10008/v1"
 env_key = "GATEWAY_API_KEY"
 wire_api = "responses"
 ```
@@ -188,13 +294,13 @@ pricing:
 
 ```bash
 # 高峰期提交：返回 202 与任务 ID
-curl -sS -D - http://127.0.0.1:1008/v1/chat/completions \
+curl -sS -D - http://127.0.0.1:10008/v1/chat/completions \
   -H "Authorization: Bearer $GATEWAY_API_KEY" -H "X-GW-Deferrable: true" \
   -H 'content-type: application/json' \
   -d '{"model":"auto","messages":[{"role":"user","content":"整理这份日志"}]}'
 
 # 轮询：排队中返回 202，完成后回放原协议响应
-curl -sS http://127.0.0.1:1008/v1/tasks/task_xxx \
+curl -sS http://127.0.0.1:10008/v1/tasks/task_xxx \
   -H "Authorization: Bearer $GATEWAY_API_KEY"
 ```
 
@@ -304,6 +410,7 @@ L1 缓存，重复跑同一批日志不会重复计费。订阅额度内模型�
 ## CLI 管理
 
 ```bash
+llmgw init                              # 生成配置（新增厂商/模型时重新生成）
 export GW_ADMIN_TOKEN=...
 llmgw status
 llmgw model list
@@ -329,7 +436,7 @@ llmgw quota cooldown clear               # 清除额度耗尽冷却
 ## 代码结构
 
 ```
-cmd/llmgw/             serve / version / doctor / 管理 CLI
+cmd/llmgw/             init / serve / version / doctor / 管理 CLI
 scripts/                质量回归脚本（shadow_report / regression / gwjudge）
 deploy/grafana/         Grafana 看板 JSON
 internal/config/       配置加载、校验、分层 overrides、原子快照
@@ -405,3 +512,7 @@ internal/usage/        SQLite 用量明细（异步批量写入与保留期清�
   把流量提前切走，属于路由行为变化，需要观察明确后再开启。
 - 半开状态只放行一个探测请求，其余请求走兜底链；探测请求本身可能失败并让渠道重新熔断，
   这是预期行为，不是故障放大。
+
+## 许可证
+
+[MIT](LICENSE)

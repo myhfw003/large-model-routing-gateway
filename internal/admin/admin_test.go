@@ -10,12 +10,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yourorg/large-model-routing-gateway/internal/config"
-	"github.com/yourorg/large-model-routing-gateway/internal/health"
-	"github.com/yourorg/large-model-routing-gateway/internal/quota"
-	"github.com/yourorg/large-model-routing-gateway/internal/router"
-	"github.com/yourorg/large-model-routing-gateway/internal/telemetry"
-	"github.com/yourorg/large-model-routing-gateway/internal/usage"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/health"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/quota"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/router"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/telemetry"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/usage"
 )
 
 const baseYAML = `
@@ -117,7 +117,7 @@ func newHarness(t *testing.T) *harness {
 		Quota:         quota.NewManager(store, quota.NewMemoryBackend(), "memory", func(string) string { return "k" }, nil),
 		Usage:         usageStore,
 		Token:         "admin-token",
-		AdminAddr:     "127.0.0.1:1007",
+		AdminAddr:     "127.0.0.1:10007",
 		AuditPath:     auditPath,
 		DecisionsPath: decisionLog,
 		Reload:        reload,

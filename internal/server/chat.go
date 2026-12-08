@@ -11,17 +11,17 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/yourorg/large-model-routing-gateway/internal/cache"
-	"github.com/yourorg/large-model-routing-gateway/internal/config"
-	"github.com/yourorg/large-model-routing-gateway/internal/cost"
-	"github.com/yourorg/large-model-routing-gateway/internal/protocol/chat"
-	"github.com/yourorg/large-model-routing-gateway/internal/protocol/ir"
-	"github.com/yourorg/large-model-routing-gateway/internal/protocol/messages"
-	"github.com/yourorg/large-model-routing-gateway/internal/protocol/responses"
-	"github.com/yourorg/large-model-routing-gateway/internal/provider"
-	"github.com/yourorg/large-model-routing-gateway/internal/router"
-	"github.com/yourorg/large-model-routing-gateway/internal/telemetry"
-	"github.com/yourorg/large-model-routing-gateway/internal/token"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/cache"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/cost"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/chat"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/messages"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/responses"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/provider"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/router"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/telemetry"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/token"
 )
 
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {

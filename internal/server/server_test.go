@@ -13,12 +13,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yourorg/large-model-routing-gateway/internal/config"
-	"github.com/yourorg/large-model-routing-gateway/internal/health"
-	"github.com/yourorg/large-model-routing-gateway/internal/identity"
-	"github.com/yourorg/large-model-routing-gateway/internal/protocol/responses"
-	"github.com/yourorg/large-model-routing-gateway/internal/provider"
-	"github.com/yourorg/large-model-routing-gateway/internal/telemetry"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/health"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/identity"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/responses"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/provider"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/telemetry"
 )
 
 func testConfig(upstreamURL string) *config.Config {

@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/yourorg/large-model-routing-gateway/internal/protocol/ir"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
 )
 
 // UpstreamError 是上游返回的非 2xx 响应，保留状态码与原始 body 供错误映射和分类。

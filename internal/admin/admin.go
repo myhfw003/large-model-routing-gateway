@@ -16,10 +16,10 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
-	"github.com/yourorg/large-model-routing-gateway/internal/config"
-	"github.com/yourorg/large-model-routing-gateway/internal/health"
-	"github.com/yourorg/large-model-routing-gateway/internal/identity"
-	"github.com/yourorg/large-model-routing-gateway/internal/quota"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/health"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/identity"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/quota"
 )
 
 // Deps 是管理 API 的依赖。
