@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -189,18 +190,46 @@ model_aliases:
 	}
 }
 
-// 仓库里的 configs/config.yaml 必须随时可加载，否则网关起不来。
+// 仓库里的 configs/config.example.yaml 必须随时可加载，否则网关起不来。
+//
+// 它是随仓库分发的示例配置；本地实际的 configs/config.yaml 含真实模型池
+// 与定价，被 .gitignore 排除，干净克隆（CI）里不存在，因此不能作为断言对象。
 func TestRepositoryConfigIsValid(t *testing.T) {
+	path := filepath.Join("..", "..", "configs", "config.example.yaml")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("加载 %s 失败: %v", path, err)
+	}
+	if len(cfg.Models) == 0 {
+		t.Fatal("configs/config.example.yaml 里没有模型")
+	}
+	if cfg.Routing.Mode != ModeComplexity {
+		t.Errorf("routing.mode 应为 %q，实际为 %q", ModeComplexity, cfg.Routing.Mode)
+	}
+	for _, m := range cfg.Models {
+		if m.Plan == "" {
+			if _, ok := cfg.Pricing.Models[m.ID]; !ok {
+				t.Errorf("按量模型 %q 缺少定价", m.ID)
+			}
+		}
+	}
+}
+
+// 本地实际的 configs/config.yaml 若存在也必须可加载。
+//
+// 该文件被 .gitignore 排除（里面有真实模型池与定价），干净克隆里没有；
+// 因此存在才校验，不存在不算失败。
+func TestLocalConfigIsValidIfPresent(t *testing.T) {
 	path := filepath.Join("..", "..", "configs", "config.yaml")
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		t.Skip("configs/config.yaml 不存在（干净克隆或未生成），跳过")
+	}
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatalf("加载 %s 失败: %v", path, err)
 	}
 	if len(cfg.Models) == 0 {
 		t.Fatal("configs/config.yaml 里没有模型")
-	}
-	if cfg.Routing.Mode != ModeComplexity {
-		t.Errorf("routing.mode 应为 %q，实际为 %q", ModeComplexity, cfg.Routing.Mode)
 	}
 	for _, m := range cfg.Models {
 		if m.Plan == "" {
