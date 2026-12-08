@@ -1,10 +1,12 @@
 package router
 
 import (
+	"regexp"
 	"strings"
 
 	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
 	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/token"
 )
 
 // 复杂度分档。
@@ -25,39 +27,87 @@ const (
 	FeatureLongOutput      = "long_output"
 )
 
-var codeMathKeywords = []string{
-	"算法", "证明", "重构", "调试", "复杂度", "架构", "性能优化", "推导", "数学", "代码审查",
-	"algorithm", "refactor", "prove", "complexity", "debug", "architecture",
-}
+// 任务类型提示，写入决策日志，便于回放调参。
+const (
+	TaskSimple   = "simple"
+	TaskStandard = "standard"
+	TaskComplex  = "complex"
+)
 
-var multiStepKeywords = []string{
-	"先", "然后", "再", "设计", "方案", "对比", "分步", "逐步", "规划",
-	"step by step", "plan", "design", "compare", "analyze",
-}
+// 硬任务信号：出现即说明任务本身需要推理或系统性排查。
+var hardTaskPatterns = compileAll(
+	`算法|证明|推导|复杂度|重构|调试|架构|性能优化|并发|死锁|内存泄漏|竞态|根因|分布式|一致性|事务隔离|索引优化|安全漏洞|逆向`,
+	`(?i)\b(algorithm|refactor(?:ing)?|prove|proof|complexity|debug(?:ging)?|architecture|deadlock|race condition|root cause|performance optimi[sz]ation|concurren(?:cy|t)|distributed|migration|security vulnerability|exploit)\b`,
+)
+
+// 多步 / 规划信号。
+var multiStepPatterns = compileAll(
+	`第[一二三四五六七八九十0-9]+步|先.{0,40}?(?:再|然后|接着)|分步|逐步|按步骤|方案|对比.{0,12}(?:方案|实现|选型)|规划|拆解|设计`,
+	`(?i)\b(step[ -]by[ -]step|plan(?:ning)?|design(?:ing)?|compare|analysis|analy[sz]e|multi[ -]step|break ?down|trade[ -]?offs?)\b`,
+)
+
+// 长输出信号。只看用户显式表达，不采信 max_tokens：Agent 客户端普遍把上限设得很大。
+var longOutputPatterns = compileAll(
+	`详细|完整|全面|深入|逐一|逐条|逐项|长篇|篇幅|写一篇`,
+	`(?i)\b(detailed|comprehensive|in[ -]depth|thorough(?:ly)?|write a (?:long|detailed)|essay|report)\b`,
+)
+
+// 明确的重任务：直接抬到 C2，避免被「简单任务」信号误压低。
+var complexTaskPatterns = compileAll(
+	`重构|性能(?:优化|分析|调优|瓶颈|测试)|从零(?:实现|搭建|开发)|完整(?:实现|方案|设计)|多文件|端到端|(?:系统|架构|接口|协议|表结构|数据库|模块).{0,8}设计|设计.{0,8}(?:系统|架构|接口|协议|表结构|数据库|模块)|(?:实现|编写).{0,8}算法|根因|排查|定位.{0,8}(?:原因|问题)`,
+	`(?i)\b(refactor(?:ing)?|from scratch|end[ -]to[ -]end|multi[ -]file|root cause|design (?:a|an|the) (?:system|architecture|api|protocol|schema)|performance optimi[sz]ation|prove|proof)\b`,
+)
+
+// 明确的简单任务：满足「无重任务信号 + 当前轮文本不过长」时压到 C0。
+var simpleTaskPatterns = compileAll(
+	`^(?:你好|您好|hi|hello|hey|早上好|下午好|晚上好|谢谢|多谢|thanks|thank you)[\s!！。.,，?？~～]*$`,
+	`翻译|translate`,
+	`总结|摘要|概括|summari[sz]e|tl;?dr`,
+	`改写|润色|rewrite|polish|rephrase`,
+	`格式化|排版|format(?:t?ing)?`,
+	`起名|命名|rename`,
+	`commit message|提交信息|写注释|加注释`,
+	`什么是|是什么意思|解释一下|explain (?:what|how)|what is`,
+)
+
+// 只有「继续」一类的简短追问，不应覆盖原任务文本。
+var continuationPattern = regexp.MustCompile(`(?i)^(继续|接着|往下|go on|continue|ok|okay|好的|可以|行|嗯)[\s!！。.,，?？~～]*$`)
+
+// simpleCapTokens 是简单任务压档的文本长度上限。
+// 超长文本即使命中「翻译 / 总结」也可能包含大量上下文，交回加权评分判断。
+const simpleCapTokens = 1024
 
 // Complexity 是一次复杂度评分的结果。
 type Complexity struct {
 	Score    float64            `json:"score"`
 	Bucket   string             `json:"bucket"`
+	Task     string             `json:"task,omitempty"`
 	Features map[string]float64 `json:"features"`
 }
 
 // ScoreComplexity 按可配置权重计算复杂度分（§5.2）。
 //
-// P0 的 strong_only 模式不依赖该结果选型，但照常计算并写入决策日志，
-// 为后续打开复杂度路由积累数据。
+// 特征只取「当前任务文本」：最近一条带正文的用户消息。
+// 系统提示与整段历史不参与关键词匹配，避免 Agent 系统提示和长会话把简单请求恒定判成 C2。
+// promptTokens 是整段请求的估算值，仅在找不到任务文本时兜底使用。
 func ScoreComplexity(req *ir.Request, cfg *config.Config, promptTokens int) Complexity {
 	weights := cfg.Routing.Complexity.Weights
-	text := requestText(req)
+	taskText := currentTaskText(req)
+	taskTokens := token.EstimateText(taskText)
+	if taskTokens == 0 {
+		taskTokens = promptTokens
+	}
 
+	hardHit := hardTaskPatterns.match(taskText)
+	multiHit := multiStepPatterns.match(taskText)
 	f := map[string]float64{
-		FeaturePromptTokens:    promptTokenBucket(promptTokens),
-		FeatureCodeMathKW:      boolScore(containsAny(text, codeMathKeywords)),
-		FeatureHasTools:        boolScore(len(req.Tools) > 0),
-		FeatureMultiStepKW:     boolScore(containsAny(text, multiStepKeywords)),
+		FeaturePromptTokens:    promptTokenBucket(taskTokens),
+		FeatureCodeMathKW:      boolScore(hardHit),
+		FeatureHasTools:        toolLoopScore(req),
+		FeatureMultiStepKW:     boolScore(multiHit),
 		FeatureTurns:           turnScore(req.TurnCount()),
 		FeatureReasoningEffort: effortScore(req.Params.ReasoningEffort),
-		FeatureLongOutput:      longOutputScore(req),
+		FeatureLongOutput:      boolScore(longOutputPatterns.match(taskText)),
 	}
 
 	var score float64
@@ -71,7 +121,24 @@ func ScoreComplexity(req *ir.Request, cfg *config.Config, promptTokens int) Comp
 		score = 1
 	}
 
+	// 显式任务类型优先于加权分：重任务抬到 C1 阈值以上（C2），
+	// 简单任务压到 C0 阈值一半以下（C0）。阈值仍由配置决定。
+	// 简单任务压档要求文本不长且不含重任务 / 多步信号，避免「总结性能优化方案」这类混合请求被误压。
 	th := cfg.Routing.Complexity.Thresholds
+	hint := TaskStandard
+	switch {
+	case complexTaskPatterns.match(taskText):
+		hint = TaskComplex
+		if score < th.C1 {
+			score = th.C1
+		}
+	case simpleTaskPatterns.match(taskText) && !hardHit && !multiHit && taskTokens <= simpleCapTokens:
+		hint = TaskSimple
+		if cap := th.C0 / 2; score > cap {
+			score = cap
+		}
+	}
+
 	bucket := BucketC2
 	switch {
 	case score < th.C0:
@@ -79,7 +146,61 @@ func ScoreComplexity(req *ir.Request, cfg *config.Config, promptTokens int) Comp
 	case score < th.C1:
 		bucket = BucketC1
 	}
-	return Complexity{Score: score, Bucket: bucket, Features: f}
+	return Complexity{Score: score, Bucket: bucket, Task: hint, Features: f}
+}
+
+// currentTaskText 返回当前任务文本：最近一条带正文的用户消息。
+//
+// Agent 循环里最后一条用户消息通常只有 tool_result，不含正文；
+// 此时向前找最近一条带正文的用户消息，而不是把工具结果算进复杂度。
+// 纯「继续」类追问也向前回溯一条，避免把原任务误判成简单任务。
+func currentTaskText(req *ir.Request) string {
+	var texts []string
+	for _, m := range req.Messages {
+		if m.Role != ir.RoleUser && m.Role != ir.RoleTool {
+			continue
+		}
+		var b strings.Builder
+		for _, p := range m.Parts {
+			if p.Kind == ir.PartText && p.Text != "" {
+				b.WriteString(p.Text)
+				b.WriteByte('\n')
+			}
+		}
+		if s := strings.TrimSpace(b.String()); s != "" {
+			texts = append(texts, s)
+		}
+	}
+	if len(texts) == 0 {
+		return ""
+	}
+	last := texts[len(texts)-1]
+	if continuationPattern.MatchString(last) && len(texts) > 1 {
+		return texts[len(texts)-2]
+	}
+	return last
+}
+
+// toolLoopScore 判断工具特征的强度。
+//
+// 声明了 tools 只说明客户端具备工具能力，不代表本轮复杂度：给 0.4。
+// 最近三条消息里出现 tool_use / tool_result 才说明处于工具循环：给 1。
+func toolLoopScore(req *ir.Request) float64 {
+	if len(req.Tools) == 0 {
+		return 0
+	}
+	start := len(req.Messages) - 3
+	if start < 0 {
+		start = 0
+	}
+	for _, m := range req.Messages[start:] {
+		for _, p := range m.Parts {
+			if p.Kind == ir.PartToolUse || p.Kind == ir.PartToolResult {
+				return 1
+			}
+		}
+	}
+	return 0.4
 }
 
 func promptTokenBucket(tokens int) float64 {
@@ -102,11 +223,12 @@ func boolScore(b bool) float64 {
 	return 0
 }
 
+// turnScore 只把很长的会话当作弱信号：轮次多不等于任务难。
 func turnScore(turns int) float64 {
-	if turns <= 1 {
+	if turns <= 2 {
 		return 0
 	}
-	s := float64(turns-1) / 10
+	s := float64(turns-2) / 20
 	if s > 1 {
 		return 1
 	}
@@ -124,38 +246,23 @@ func effortScore(effort string) float64 {
 	}
 }
 
-func longOutputScore(req *ir.Request) float64 {
-	if req.Params.MaxOutputTokens >= 8192 {
-		return 1
+// textPatterns 是预编译的文本匹配集合。
+type textPatterns []*regexp.Regexp
+
+func compileAll(exprs ...string) textPatterns {
+	out := make(textPatterns, 0, len(exprs))
+	for _, expr := range exprs {
+		out = append(out, regexp.MustCompile("(?s)"+expr))
 	}
-	if req.Params.MaxOutputTokens >= 4096 {
-		return 0.6
-	}
-	if containsAny(requestText(req), []string{"详细", "完整", "全面", "detailed", "comprehensive"}) {
-		return 0.5
-	}
-	return 0
+	return out
 }
 
-func requestText(req *ir.Request) string {
-	var b strings.Builder
-	for _, p := range req.System {
-		b.WriteString(p.Text)
-		b.WriteByte('\n')
+func (p textPatterns) match(text string) bool {
+	if text == "" {
+		return false
 	}
-	for _, m := range req.Messages {
-		for _, p := range m.Parts {
-			b.WriteString(p.Text)
-			b.WriteByte('\n')
-		}
-	}
-	return b.String()
-}
-
-func containsAny(text string, keywords []string) bool {
-	lower := strings.ToLower(text)
-	for _, kw := range keywords {
-		if strings.Contains(lower, strings.ToLower(kw)) {
+	for _, re := range p {
+		if re.MatchString(text) {
 			return true
 		}
 	}

@@ -15,20 +15,22 @@ import (
 
 // Decision 是一次路由决策的可解释结果（§5.5）。
 type Decision struct {
-	Model           string       `json:"model"`
-	Provider        string       `json:"provider"`
-	Tier            string       `json:"tier"`
-	Mode            string       `json:"mode"`
-	PinSource       string       `json:"pin_source,omitempty"`
-	PinConflict     bool         `json:"pin_conflict,omitempty"`
-	RequestedModel  string       `json:"requested_model"`
-	Complexity      float64      `json:"complexity"`
-	Bucket          string       `json:"bucket,omitempty"`
-	Reason          string       `json:"reason"`
-	Scores          []ModelScore `json:"scores,omitempty"`
-	Fallback        []string     `json:"fallback,omitempty"`
-	EstimatedCost   float64      `json:"estimated_cost"`
-	EstimatedTokens int          `json:"estimated_tokens"`
+	Model           string             `json:"model"`
+	Provider        string             `json:"provider"`
+	Tier            string             `json:"tier"`
+	Mode            string             `json:"mode"`
+	PinSource       string             `json:"pin_source,omitempty"`
+	PinConflict     bool               `json:"pin_conflict,omitempty"`
+	RequestedModel  string             `json:"requested_model"`
+	Complexity      float64            `json:"complexity"`
+	Bucket          string             `json:"bucket,omitempty"`
+	TaskHint        string             `json:"task_hint,omitempty"`
+	Features        map[string]float64 `json:"complexity_features,omitempty"`
+	Reason          string             `json:"reason"`
+	Scores          []ModelScore       `json:"scores,omitempty"`
+	Fallback        []string           `json:"fallback,omitempty"`
+	EstimatedCost   float64            `json:"estimated_cost"`
+	EstimatedTokens int                `json:"estimated_tokens"`
 	// ShadowModel 非空表示本次请求被影子流量抽样，值是影子基线模型（§8）。
 	ShadowModel string `json:"shadow_model,omitempty"`
 	// 稳定前缀校验结论（§7）：first | stable | changed；PrefixBreak 是变化原因。
@@ -150,6 +152,9 @@ func (e *Engine) decideAuto(req *ir.Request, cfg *config.Config, h Health, q Quo
 	}
 
 	mode := cfg.Routing.Mode
+	// costFirst 表示当前档位允许 light 模型：先取全部候选，再按 tier 分区，
+	// light 有可用模型就用 light，light 全部不可用才回退 strong（§5.3）。
+	costFirst := false
 	switch req.Model {
 	case ir.AliasAutoCheap:
 		// auto:cheap 是客户端对后台小任务的显式选择，P0 也不跟随 strong_only（§5.4）。
@@ -163,8 +168,10 @@ func (e *Engine) decideAuto(req *ir.Request, cfg *config.Config, h Health, q Quo
 			switch cx.Bucket {
 			case BucketC0:
 				c.MinQuality = cfg.Routing.MinQuality.C0
+				costFirst = true
 			case BucketC1:
 				c.MinQuality = cfg.Routing.MinQuality.C1
+				costFirst = true
 			default:
 				c.Tier = config.TierStrong
 				c.MinQuality = cfg.Routing.MinQuality.C2
@@ -176,6 +183,7 @@ func (e *Engine) decideAuto(req *ir.Request, cfg *config.Config, h Health, q Quo
 	}
 	if strings.EqualFold(req.Hints.Quality, "high") {
 		c.Tier = config.TierStrong
+		costFirst = false
 		if c.MinQuality < cfg.Routing.MinQuality.C2 {
 			c.MinQuality = cfg.Routing.MinQuality.C2
 		}
@@ -185,11 +193,31 @@ func (e *Engine) decideAuto(req *ir.Request, cfg *config.Config, h Health, q Quo
 	if len(accepted) == 0 {
 		return &Decision{
 			Mode: mode, RequestedModel: req.ClientModel,
-			Complexity: cx.Score, Bucket: cx.Bucket,
+			Complexity: cx.Score, Bucket: cx.Bucket, TaskHint: cx.Task, Features: cx.Features,
 			Reason:          "没有满足约束的候选模型",
 			Scores:          append(accepted, rejected...),
 			EstimatedTokens: est,
 		}, newError(CodeNoCandidate, "没有满足约束的候选模型：%s", summarizeRejects(rejected))
+	}
+
+	// allAccepted 保留完整候选用于决策日志；accepted 收窄为最终可选的档位。
+	allAccepted := accepted
+	fallbackPool := accepted
+	tierNote := ""
+	usedLightTier := false
+	if costFirst {
+		light, strong := splitByTier(accepted)
+		switch {
+		case len(light) > 0:
+			accepted = light
+			usedLightTier = true
+			// 兜底链：其余 light 在前，strong 在后。首选失败时仍可升档保质量。
+			fallbackPool = append(append([]ModelScore{}, light[1:]...), strong...)
+		case len(strong) > 0:
+			accepted = strong
+			fallbackPool = strong
+			tierNote = fmt.Sprintf("；%s 档 light 模型不可用，回退 strong", cx.Bucket)
+		}
 	}
 
 	chosen := accepted[0]
@@ -203,22 +231,41 @@ func (e *Engine) decideAuto(req *ir.Request, cfg *config.Config, h Health, q Quo
 		reason += "，订阅额度内边际成本 0"
 	}
 	if mode == config.ModeComplexity {
-		reason += fmt.Sprintf("；复杂度 %.2f → %s", cx.Score, cx.Bucket)
+		reason += fmt.Sprintf("；任务=%s，复杂度 %.2f → %s", cx.Task, cx.Score, cx.Bucket)
+		if usedLightTier {
+			reason += "，优先 light 档"
+		}
+		reason += tierNote
 	} else {
-		reason += fmt.Sprintf("；复杂度 %.2f → %s（仅记录，strong_only 不参与选型）", cx.Score, cx.Bucket)
+		reason += fmt.Sprintf("；任务=%s，复杂度 %.2f → %s（仅记录，strong_only 不参与选型）",
+			cx.Task, cx.Score, cx.Bucket)
 	}
 
+	scores := append(append([]ModelScore{}, allAccepted...), rejected...)
 	return &Decision{
 		Model: chosen.Model, Provider: chosen.Provider, Tier: chosen.Tier,
 		Mode: mode, RequestedModel: req.ClientModel,
-		Complexity: cx.Score, Bucket: cx.Bucket,
+		Complexity: cx.Score, Bucket: cx.Bucket, TaskHint: cx.Task, Features: cx.Features,
 		Reason:          reason,
-		Scores:          append(accepted, rejected...),
-		Fallback:        fallbackRefs(cfg, accepted, chosen.Model),
+		Scores:          scores,
+		Fallback:        fallbackRefs(cfg, fallbackPool, chosen.Model),
 		EstimatedCost:   chosen.Cost,
 		EstimatedTokens: est,
 		Payg:            chosen.Payg,
 	}, nil
+}
+
+// splitByTier 把候选按 strong / light 分区，保持 evaluate 的 utility 降序。
+func splitByTier(scores []ModelScore) (light, strong []ModelScore) {
+	for _, s := range scores {
+		switch s.Tier {
+		case config.TierLight:
+			light = append(light, s)
+		case config.TierStrong:
+			strong = append(strong, s)
+		}
+	}
+	return light, strong
 }
 
 // fallbackRefs 生成兜底链：配置顺序优先，再补上其余通过硬过滤的候选。

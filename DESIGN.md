@@ -554,15 +554,17 @@ flowchart LR
 
 | 特征 | 权重示例 | 说明 |
 |---|---|---|
-| prompt token 数（分桶） | 0.20 | `<512 → 0`、`512~4K → 0.4`、`4K~32K → 0.7`、`>32K → 1.0` |
-| 代码 / 数学关键词 | 0.20 | 正则命中：算法、证明、重构、debug、复杂度分析等 |
-| 是否带 tools | 0.15 | Agent / 多步工具调用倾向强模型 |
-| 多步 / 规划关键词 | 0.15 | "先…再…"、"设计"、"对比并给出方案" |
-| 消息轮数 | 0.10 | 长会话提高分档 |
+| 当前任务 token 数（分桶） | 0.20 | `<512 → 0`、`512~4K → 0.4`、`4K~32K → 0.7`、`>32K → 1.0`；只算当前任务文本，不算整段历史 |
+| 代码 / 数学关键词 | 0.20 | 正则命中：算法、证明、重构、debug、复杂度分析等；英文用词边界 |
+| 工具循环强度 | 0.15 | 未声明 tools → 0；只声明 → 0.4；最近三条消息出现 `tool_use` / `tool_result` → 1 |
+| 多步 / 规划关键词 | 0.15 | 短语级命中："先…再…"、"第 N 步"、"设计"、"对比并给出方案" |
+| 消息轮数 | 0.10 | 弱信号：`≤2` 轮为 0，之后每轮 0.05，封顶 1 |
 | 显式 `reasoning_effort=high` | 0.10 | 客户端显式声明 |
-| 期望长输出 | 0.10 | `max_tokens` 较大或含"详细/完整" |
+| 期望长输出 | 0.10 | 只看"详细/完整/全面/in depth"等显式表达；**不采信 `max_tokens`** |
 
 分档：`score < 0.35 → C0`、`0.35 ≤ score < 0.70 → C1`、`≥ 0.70 → C2`。全部阈值与权重配置化。
+
+**2026-12-08 精度修订**：特征只取「当前任务文本」——最近一条带正文的用户消息；系统提示与整段历史不参与关键词匹配，避免 Claude Code 等 Agent 的系统提示和长会话把简单请求恒定判成 C2。Agent 循环里最后一条用户消息通常只有 `tool_result`，此时向前找最近一条带正文的用户消息；纯「继续」类追问沿用上一条任务文本。另有两类显式覆盖：命中重任务短语（重构、从零实现、系统设计、根因分析等）时分数抬到 `c1` 阈值以上；命中简单任务短语（问候、翻译、总结、改写、格式化、什么是等）、任务文本不超过 1K token 且不含重任务 / 多步信号时压到 `c0` 阈值一半以下。任务类型写入 `Decision.task_hint`（simple / standard / complex）。
 
 ### 5.3 硬过滤（保证质量底线的关键）
 
@@ -574,6 +576,8 @@ flowchart LR
 4. **订阅额度**：按 §6.2 的闸门预检，`pct_remaining - inflight_pct - safety_pct < est_pct` 即剔除该订阅模型。
 5. **成本预算**：单次 `EstimatedCost > X-GW-Max-Cost` 或日预算耗尽则剔除。
 6. **兜底链同规则**：§5.6 的 fallback 链必须经过同一套 1~5 过滤，C2 任务不得 failover 到 `tier=light` 模型。
+
+**成本优先的档位选择（2026-12-08）**：`mode: complexity` 且分档为 C0/C1 时，先不限定档位取全部候选，再按 tier 分区：light 有可用候选就选 light；light 全部被硬过滤才回退 strong。兜底链按「其余 light → strong」排列，首选失败仍可升档保质量。C2 始终 strong。`X-GW-Quality: high` 与 `auto:strong` 直接强制 strong，不受该规则影响。
 
 ### 5.4 效用打分
 
@@ -589,6 +593,8 @@ utility = wq·Quality − wc·EffectiveCost + ws·QuotaRemainRatio − wl·Laten
 **结果示例**：C1 任务、`MiniMax` 额度余量 72% → `MiniMax-M4` 因 `EffectiveCost=0 + 订阅加权` 排第一；额度耗尽后该模型被硬过滤，`deepseek-flash`（空闲时段）升为首选。
 
 **P0 阶段的质量优先模式（已确认）**：`routing.mode: strong_only` 时，`auto` 与 `auto:strong` 等价 strong 档，复杂度分档只写入日志，不参与选型。理由：`quality` 目前是占位值，没有测量依据，而硬过滤完全依赖它。待影子流量与回归集给出质量保持率数据后，再切到 `routing.mode: complexity`。
+
+**2026-12-08 进展**：复杂度分类器与成本优先档位选择已按上述精度修订实现，`mode` 暂保持 `strong_only`，先用决策日志和影子流量观察分档与选型，确认不明显降智后再切 `complexity`。
 
 **`auto:cheap` 是例外（v0.2 修订）**：它映射到 light 档（M3.1 Flash / `deepseek-flash`），不跟随 `strong_only`。理由有二：这是客户端对后台小任务的显式选择（Claude Code 的 `ANTHROPIC_DEFAULT_HAIKU_MODEL`）；M0 实测 M3.1 Flash 的额度消耗速率约为 M4 的十分之一，让后台任务走 light 档能显著延长 5 小时窗口的可用时间（§6.5）。
 
