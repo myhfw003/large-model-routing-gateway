@@ -1413,7 +1413,7 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 |---|---|---|
 | 静态检查 | `go vet ./...` 通过 | 本地实跑，退出码 0 |
 | 单元测试 | ~~**有 1 项失败**，属时间依赖型「定时炸弹」~~ **已于 2026-12-08 修复** | 原 `internal/health/registry_test.go:10` 写死 `base = 2026-12-08 10:00 UTC`，`Snapshot()` 用真实 `time.Now()`；冷却期一过 `TestReleaseDoesNotCountAsFailure` 必失败。已改为注入时钟（`Registry.SetClock`）+ `SnapshotAt(now)` 显式指定观察时刻，并修正该用例的断言语义（`HalfOpen` 表示「冷却期已过」，不能用来表达「熔断是否关闭」，后者应断言 `OpenUntil`）。现 `go test ./... -race` 全绿 |
-| 持续集成 | 流水线只存在于 GitHub；本地只配了 Gitee 远程 | `.github/workflows/ci.yml`、`release.yml`；`git remote -v` 仅 Gitee。未认证访问 `api.github.com/repos/myhfw003/large-model-routing-gateway` 返回 404（私有仓库也返回 404，无法据此断定仓库不存在） |
+| 持续集成 | 流水线只存在于 GitHub；本地只配了 Gitee 远程。**2026-12-08 已修复：干净克隆中 `go vet` 与 `go test ./... -race` 首次全绿**（此前 CI 从未通过，两处失败叠加：`internal/health` 时间依赖测试 + `internal/config` 断言了被 .gitignore 排除的 `configs/config.yaml`，干净克隆里不存在） | `.github/workflows/ci.yml`、`release.yml`；`git remote -v` 仅 Gitee。未认证访问 `api.github.com/repos/myhfw003/large-model-routing-gateway` 返回 404（私有仓库也返回 404，无法据此断定仓库不存在）。已用 `git clone` + `go test ./...` 实跑验证 |
 | 版本信息 | 源码构建得到 0.6.0 / 构建时间 unknown，与最近发行版 0.6.1 不一致 | `cmd/llmgw/main.go:37` 默认值；`dist/` 内为 0.6.1 |
 | 文档一致性 | README 提到 GitHub Releases 镜像，其「发布版本」一节的 `git remote add github` 命令仍是 `<你的账号>` 占位；`release.yml` 本身干净（goreleaser + softprops 自动挂载二进制） | README:597「发布版本」；`.github/workflows/release.yml` 实查 |
 | 覆盖率 | `internal/agent` 0%、`internal/token` 0%、`cmd/llmgw` 32.9%、`internal/tasks` 43.0%、`internal/quota` 56.4%，其余 60%~98% | `go test ./... -cover` 实跑 |
