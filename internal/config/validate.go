@@ -10,9 +10,9 @@ import (
 
 // 路由模式。
 const (
-	// ModeStrongOnly 表示 P0 的质量优先模式：auto 等价 auto:strong。
+	// ModeStrongOnly 是质量优先模式：auto 等价 auto:strong，复杂度分档只记录不参与选型。
 	ModeStrongOnly = "strong_only"
-	// ModeComplexity 表示按复杂度分档路由。
+	// ModeComplexity 表示按复杂度分档路由，是默认模式。
 	ModeComplexity = "complexity"
 )
 

@@ -592,11 +592,11 @@ utility = wq·Quality − wc·EffectiveCost + ws·QuotaRemainRatio − wl·Laten
 
 **结果示例**：C1 任务、`MiniMax` 额度余量 72% → `MiniMax-M4` 因 `EffectiveCost=0 + 订阅加权` 排第一；额度耗尽后该模型被硬过滤，`deepseek-flash`（空闲时段）升为首选。
 
-**P0 阶段的质量优先模式（已确认）**：`routing.mode: strong_only` 时，`auto` 与 `auto:strong` 等价 strong 档，复杂度分档只写入日志，不参与选型。理由：`quality` 目前是占位值，没有测量依据，而硬过滤完全依赖它。待影子流量与回归集给出质量保持率数据后，再切到 `routing.mode: complexity`。
+**`strong_only` 质量优先模式（保留为可选项）**：`routing.mode: strong_only` 时，`auto` 与 `auto:strong` 等价 strong 档，复杂度分档只写入日志，不参与选型。适用场景是 `quality` 尚无测量依据、宁可保守的场景。
 
-**2026-12-08 进展**：复杂度分类器与成本优先档位选择已按上述精度修订实现，`mode` 暂保持 `strong_only`，先用决策日志和影子流量观察分档与选型，确认不明显降智后再切 `complexity`。
+**2026-12-08 决策：默认切到 `complexity`**：复杂度分类器与成本优先档位选择已按上述精度修订实现，基线配置 `configs/config.yaml`、`configs/config.example.yaml` 与 `llmgw init` 模板的 `routing.mode` 均改为 `complexity`。依据是决策日志实测——`complexity` 模式运行 73 条请求，72 条成功，选型分布 `MiniMax-M3.1-Flash` 54 / `deepseek-flash` 12 / `deepseek-v4-pro` 7（C0 17 / C1 50 / C2 6），总成本 0.0115 元。C2 档仍强制 strong 档，兜底链为「其余 light → strong」，首选取失败时仍能升档保质量。`strong_only` 保留为配置项，需要时可通过 `routing.mode` 热切换回退。
 
-**`auto:cheap` 是例外（v0.2 修订）**：它映射到 light 档（M3.1 Flash / `deepseek-flash`），不跟随 `strong_only`。理由有二：这是客户端对后台小任务的显式选择（Claude Code 的 `ANTHROPIC_DEFAULT_HAIKU_MODEL`）；M0 实测 M3.1 Flash 的额度消耗速率约为 M4 的十分之一，让后台任务走 light 档能显著延长 5 小时窗口的可用时间（§6.5）。
+**`auto:cheap` 不受 mode 影响**：`auto:cheap` 始终映射到 light 档（M3.1 Flash / `deepseek-flash`）。理由有二：这是客户端对后台小任务的显式选择（Claude Code 的 `ANTHROPIC_DEFAULT_HAIKU_MODEL`）；M0 实测 M3.1 Flash 的额度消耗速率约为 M4 的十分之一，让后台任务走 light 档能显著延长 5 小时窗口的可用时间（§6.5）。
 
 ### 5.5 决策与可解释性
 
@@ -1030,7 +1030,7 @@ models:                       # quality 全部是占位值，没有测量依据�
     max_output: 384000
 
 routing:
-  mode: strong_only          # strong_only（P0 默认，auto 等价 auto:strong）| complexity
+  mode: complexity           # complexity（默认，按复杂度分档，C0/C1 优先 light 档）| strong_only（auto 等价 auto:strong）
   alpha: 0.62
   pin:                       # 固定模型：绕过自动路由，见 §5.7
     model: ""                # 例 "deepseek/deepseek-v4-pro"；空表示不固定
@@ -1311,7 +1311,7 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 1. 工程骨架、`config.yaml` 加载与校验、Redis 连接、结构化日志与指标；`atomic.Pointer[Config]` 配置快照。
 2. IR 定义 + Chat Completions Decoder/Encoder（含 SSE 与 usage 归一化）→ 打通主链路。
 3. Provider 适配器（DeepSeek / MiniMax）+ `/v1/models`（含 `provider/model` 形式）+ 逃生舱。
-4. 路由引擎（`strong_only` 模式 + 硬过滤 + Decision）+ **固定模型解析与直连（§5.7）** + 成本统计 + 决策日志。
+4. 路由引擎（`complexity` 模式 + 硬过滤 + Decision）+ **固定模型解析与直连（§5.7）** + 成本统计 + 决策日志。
 5. WorkBuddy 冒烟用例（走最薄的 chat 链路）+ 固定模型冒烟用例。
 6. 管理面最小集：`llmgw serve / status / config get|set / model list|pin / quota status` + loopback 管理 API + admin token + overrides 持久化 + 审计日志（§10）。
 
@@ -1364,7 +1364,7 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 | Claude Code 流式被判定为连接丢弃 | 完整事件序列直到 `message_stop`；`ping` 透传；禁止缓冲 |
 | Codex 的 custom tool 与 reasoning `encrypted_content` 无法由非 OpenAI 上游复现 | §4.6 的映射与丢弃策略；M3 抓包核对 |
 | failover 绕过质量下限，把 C2 任务降到 light 档 | fallback 链经过 §5.3 同一套硬过滤 |
-| 质量分是占位值，硬过滤形同虚设 | P0 用 `strong_only` 模式；影子流量与回归集校准后再放开 |
+| 质量分是占位值，硬过滤形同虚设 | 默认 `complexity` 模式但 C0/C1 档有质量下限（`min_quality.c0/c1`）；C2 强制 strong 档兜底；影子流量与回归集持续校准 |
 | Agent 硬编码模型名返回 404 / 不在 `/v1/models` 目录 | 完整模型名解析链（固定形式 / 别名 / auto / 未知兜底）+ 未知名按 `auto` 路由 + 目录包含别名（§4.9） |
 | base_url 形状错误（root vs `/v1`） | 接入矩阵明确标注、启动自检打印两种示例地址、`/admin/agents` 生成接入片段 |
 | Agent 自带重试与网关 failover 叠加放大调用量 | 响应头 `X-GW-Attempt`、按 `request_id` 去重、文档建议客户端 `request_max_retries=0` 调试期 |

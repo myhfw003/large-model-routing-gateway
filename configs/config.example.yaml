@@ -166,7 +166,7 @@ models:                       # quality 全部是占位值，没有测量依据�
     max_output: 384000
 
 routing:
-  mode: strong_only          # strong_only（P0 默认，auto 等价 auto:strong）| complexity
+  mode: complexity           # complexity（默认，按复杂度分档，C0/C1 优先 light 档）| strong_only（auto 等价 auto:strong）
   alpha: 0.62
   pin:                       # 固定模型：绕过自动路由，见 §5.7
     model: ""                # 例 "deepseek/deepseek-v4-pro"；空表示不固定

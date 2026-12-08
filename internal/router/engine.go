@@ -157,7 +157,7 @@ func (e *Engine) decideAuto(req *ir.Request, cfg *config.Config, h Health, q Quo
 	costFirst := false
 	switch req.Model {
 	case ir.AliasAutoCheap:
-		// auto:cheap 是客户端对后台小任务的显式选择，P0 也不跟随 strong_only（§5.4）。
+		// auto:cheap 是客户端对后台小任务的显式选择，不受 routing.mode 影响（§5.4）。
 		c.Tier = config.TierLight
 		c.MinQuality = cfg.Routing.MinQuality.C1
 	case ir.AliasAutoStrong:

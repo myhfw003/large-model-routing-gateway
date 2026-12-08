@@ -552,8 +552,8 @@ llmgw quota cooldown clear               # 清除额度耗尽冷却
 - Anthropic 错误体形状、`anthropic-version` 校验、`retry-after` 整数秒
 - 统一 IR + Chat Completions 编解码（文本 / 图像 / 工具调用 / tool_result / reasoning_content）
 - 上游适配：DeepSeek 与 MiniMax 的 OpenAI 兼容端点；订阅 Key 与按量 Key 分离
-- 路由引擎：`strong_only` 模式（`auto` = strong 档）、`auto:cheap` = light 档、
-  硬过滤（档位 / 质量 / 能力 / 上下文 / 健康 / 预算）、效用打分、有序兜底链
+- 路由引擎：`complexity` 模式（默认，按复杂度分档，C0/C1 优先 light 档）、`auto:strong` = strong 档、
+  `auto:cheap` = light 档、硬过滤（档位 / 质量 / 能力 / 上下文 / 健康 / 预算）、效用打分、有序兜底链
 - 固定模型：`X-GW-Model`、请求体 `provider/model`、别名、Agent / 虚拟 Key / 全局 pin；
   `X-GW-Pin: off` 跳过持久 pin；`X-GW-Model` 不转发上游
 - 模型别名与 `GET /v1/models`（内置档位 + 模型池 + `provider/model` + 全量别名）

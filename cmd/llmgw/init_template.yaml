@@ -187,7 +187,7 @@ pricing:                     # 单位：元/百万 token；订阅套餐内模型
 {{if .CustomMaxOutput}}    max_output: {{.CustomMaxOutput}}
 {{end}}{{end}}
 routing:
-  mode: strong_only
+  mode: complexity
   alpha: 0.62
   pin:
     model: ""

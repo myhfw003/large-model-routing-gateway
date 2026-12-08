@@ -199,8 +199,8 @@ func TestRepositoryConfigIsValid(t *testing.T) {
 	if len(cfg.Models) == 0 {
 		t.Fatal("configs/config.yaml 里没有模型")
 	}
-	if cfg.Routing.Mode != ModeStrongOnly {
-		t.Errorf("P0 阶段 routing.mode 应为 %q，实际为 %q", ModeStrongOnly, cfg.Routing.Mode)
+	if cfg.Routing.Mode != ModeComplexity {
+		t.Errorf("routing.mode 应为 %q，实际为 %q", ModeComplexity, cfg.Routing.Mode)
 	}
 	for _, m := range cfg.Models {
 		if m.Plan == "" {
