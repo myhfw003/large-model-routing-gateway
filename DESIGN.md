@@ -1457,7 +1457,7 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 | 持续集成 | **2026-12-08 已修复并首次在托管环境跑通**：主仓库迁到 GitHub（`origin`），Gitee 保留为镜像（`gitee`）；`ci.yml` 补 gofmt 检查、`go test -race`、Redis service 容器，Go 版本钉到 1.27.4。首次运行 run 48093140156 结论 success | `.github/workflows/ci.yml`；此前流水线从未在托管环境通过，且本身只跑 `go test ./...`（无 `-race`）、无 gofmt、`REDIS_TEST_ADDR` 未设置导致 Redis 集成测试必然 `t.Skip` |
 | 版本信息 | 源码构建得到 0.6.0 / 构建时间 unknown，与最近发行版 0.6.1 不一致 | `cmd/llmgw/main.go:37` 默认值；`dist/` 内为 0.6.1 |
 | 文档一致性 | **2026-12-08 已修复**：README 的下载、安装、clone、发布章节改为以 GitHub 为主、Gitee 为镜像；`git remote add github ... <你的账号>` 占位符已删除 | README「下载与安装」「发布版本」 |
-| 覆盖率 | `internal/agent` 0%、`internal/token` 0%、`cmd/llmgw` 32.9%、`internal/tasks` 43.0%、`internal/quota` 56.4%，其余 60%~98%。注意 `internal/agent` 与 `internal/token` **不是死代码**：`agent.Identify` 在 `internal/server/chat.go` 被调用，`token.EstimateRequest` 在 `router/complexity.go`、`router/engine.go`、`server/messages.go` 等多处被调用，属纯测试缺口 | `go test ./... -cover` 实跑 |
+| 覆盖率 | **2026-12-08 已修复**：`internal/agent` 从 0% 补到 **100%**，`internal/token` 从 0% 补到 **96.2%**（两个包都在主链路上：`agent.Identify` 在 `internal/server/chat.go` 被调用，`token.EstimateRequest` 在 `router/complexity.go`、`router/engine.go`、`server/messages.go` 等多处被调用，属纯测试缺口而非死代码）。当前：`internal/agent` 100%、`internal/health` 97.2%、`internal/limit` 96.6%、`internal/token` 96.2%、`internal/identity` 94.3%、`internal/metrics` 91.3%、`internal/cost` 88.3%、`internal/router` 85.6%、`internal/rotate` 82.2%、`internal/usage` 80.5%、`internal/cache` 79.4%、`internal/telemetry` 78.8%、`internal/tasks` 76.2%、`internal/protocol/messages` 76.1%、`internal/server` 73.7%、`internal/protocol/chat` 71.2%、`internal/protocol/responses` 70.8%、`internal/protocol/ir` 70.2%、`internal/provider` 69.1%、`internal/quota` 65.9%、`internal/admin` 63.1%、`internal/config` 61.1%、`cmd/llmgw` 32.9% | `go test ./... -cover` 实跑。**注意**：带 Redis 的数字才准——`internal/tasks` 无 Redis 时 37.7%、有 Redis 时 76.2%，`internal/quota` 56.4% -> 65.9% |
 | 工程配套 | 无 Dockerfile / compose / Helm / Makefile / golangci-lint / CHANGELOG / CONTRIBUTING / SECURITY / 依赖更新机器人 | 仓库根目录实查 |
 | 可观测性 | 41 处自由文本 `log.Printf`；**JSONL 轮转与保留已于 2026-12-08 实现**（`internal/rotate`，决策 / 影子 / 审计三处日志统一策略，影子日志保留期默认更短）；仍无告警规则、无链路追踪、无 pprof 开关 | `grep` 统计；`internal/rotate/rotate.go` |
 | 部署安全 | 无任何 TLS 配置；限流与熔断状态在进程内，多副本不共享 | `internal/config` 无 TLS 字段；README「已知限制」 |
@@ -1492,7 +1492,7 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 8. `golangci-lint`（含 staticcheck）、`go test -race`、`govulncheck`、覆盖率门槛。——待定。
 9. 依赖更新机器人（dependabot / renovate）。——待定：需先确定主仓库在 Gitee 还是双活。
 10. `CHANGELOG.md`、`CONTRIBUTING.md`、`SECURITY.md`、issue/PR 模板。——待定。
-11. 测试可靠性：统一注入时钟，消除写死时间；补 Redis 集成测试（现有 `redis_integration_test.go` 未进流水线）、上游 mock 的协议一致性端到端测试、压测基线（k6 / vegeta）。——待定。
+11. 测试可靠性：统一注入时钟，消除写死时间；补 Redis 集成测试、上游 mock 的协议一致性端到端测试、压测基线（k6 / vegeta）。**部分已完成（2026-12-08）**：Redis 集成测试已进流水线（`ci.yml` 带 Redis service 容器，`REDIS_TEST_ADDR` 有值），并因此暴露出延迟任务队列把过期任务写成永不过期键的缺陷（已修）。同时补齐 `internal/agent`（0% -> 100%）与 `internal/token`（0% -> 96.2%）的用例。**仍待定**：压测基线。
 12. 配置管理：JSON Schema 供编辑器补全、`config validate` 子命令、升级时的配置迁移说明。——待定。
 
 **C. 运维与可观测**
@@ -1609,9 +1609,9 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 
 | 阶段 | 内容 | 目的 |
 |---|---|---|
-| 第 1 周 | ~~修时间依赖测试~~（已完成）、~~主仓库迁到 GitHub + CI 首次托管运行~~（已完成）、~~日志轮转与保留期~~（已完成）、~~Redis 集成测试进流水线~~（已完成）、Makefile 与版本注入 | 流水线常绿、版本可追溯、数据不无限增长 |
+| 第 1 周 | ~~修时间依赖测试~~（已完成）、~~主仓库迁到 GitHub + CI 首次托管运行~~（已完成）、~~日志轮转与保留期~~（已完成）、~~Redis 集成测试进流水线~~（已完成）、~~补 `internal/agent` 与 `internal/token` 用例~~（已完成）、Makefile 与版本注入 | 流水线常绿、版本可追溯、数据不无限增长 |
 | 第 2 周 | quality 校准（用已有影子与 `scripts/gwjudge.py`）、基准报告、CHANGELOG、每 Key 成本上限、§17.4 的绕过自动路由可见性 | 让选模依据有据、账单不跑飞 |
-| 第 3 周 | install.sh、systemd unit（Redis 必须被守护）、关键路径日志带 request_id、golangci-lint、补 `internal/agent` 与 `internal/token` 用例、CSV 导出、pprof 开关 | 长期自用顺手、排障有据 |
+| 第 3 周 | install.sh、systemd unit（Redis 必须被守护）、关键路径日志带 request_id、golangci-lint、CSV 导出、pprof 开关 | 长期自用顺手、排障有据 |
 | 之后 | JSON Schema（从 struct 生成）、告警两条（额度余量 / 熔断）、配置参考与升级指南 | 可运维、可交接 |
 
 **已裁决、不做**（详见 §1.2「明确不做」与 §17.3 的逐条结论）：

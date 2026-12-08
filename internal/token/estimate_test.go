@@ -1,0 +1,143 @@
+package token
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
+)
+
+func TestEstimateText(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want int
+	}{
+		{"空串", "", 0},
+		{"单个 ASCII", "a", 1},
+		{"四个 ASCII 算一个 token", "abcd", 1},
+		{"五个 ASCII 向上取整", "abcde", 2},
+		{"单个汉字", "中", 1},
+		{"多个汉字按字计", "中文测试", 4},
+		{"日文假名按字计", "ひらがな", 4},
+		{"韩文按字计", "한국어", 3},
+		{"中英混合", "中abcd", 2},
+		{"全角标点算 other", "。", 1},
+		{"空白也算字符", " ", 1},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := EstimateText(c.in); got != c.want {
+				t.Errorf("EstimateText(%q) = %d，期望 %d", c.in, got, c.want)
+			}
+		})
+	}
+}
+
+func TestEstimateTextNeverZeroForNonEmpty(t *testing.T) {
+	// 只有 1 个 ASCII 字符时也必须至少是 1，否则缓存键与复杂度特征会失真。
+	for _, s := range []string{"a", " ", "\n", "\t"} {
+		if got := EstimateText(s); got < 1 {
+			t.Errorf("EstimateText(%q) = %d，期望至少 1", s, got)
+		}
+	}
+}
+
+func TestEstimatePart(t *testing.T) {
+	cases := []struct {
+		name string
+		in   ir.Part
+		want int
+	}{
+		{"文本段", ir.Part{Kind: ir.PartText, Text: "abcd"}, 1},
+		{"思考段与文本同口径", ir.Part{Kind: ir.PartThinking, Text: "abcd"}, 1},
+		{"图像用固定视觉预算", ir.Part{Kind: ir.PartImage}, 1024},
+		{"未知类型不计入", ir.Part{Kind: "unknown", Text: "abcd"}, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := EstimatePart(c.in); got != c.want {
+				t.Errorf("EstimatePart = %d，期望 %d", got, c.want)
+			}
+		})
+	}
+}
+
+func TestEstimatePartToolUse(t *testing.T) {
+	p := ir.Part{
+		Kind:     ir.PartToolUse,
+		ToolName: "read_file",
+		Input:    json.RawMessage(`{"path":"a.go"}`),
+	}
+	// 工具名按 4 字符 1 token 估算，入参按字节数除以 4，另有 8 的固定开销。
+	want := EstimateText("read_file") + len(p.Input)/4 + 8
+	if got := EstimatePart(p); got != want {
+		t.Errorf("EstimatePart = %d，期望 %d", got, want)
+	}
+}
+
+func TestEstimatePartToolResult(t *testing.T) {
+	p := ir.Part{
+		Kind:   ir.PartToolResult,
+		Output: json.RawMessage(`{"ok":true}`),
+	}
+	want := len(p.Output)/4 + 8
+	if got := EstimatePart(p); got != want {
+		t.Errorf("EstimatePart = %d，期望 %d", got, want)
+	}
+}
+
+func TestEstimateRequestEmpty(t *testing.T) {
+	if got := EstimateRequest(&ir.Request{}); got != 0 {
+		t.Errorf("空请求估算 = %d，期望 0", got)
+	}
+}
+
+func TestEstimateRequestCountsSystemMessagesTools(t *testing.T) {
+	req := &ir.Request{
+		System: []ir.Part{
+			{Kind: ir.PartText, Text: "abcd"}, // 1
+		},
+		Messages: []ir.Message{
+			{Role: ir.RoleUser, Parts: []ir.Part{
+				{Kind: ir.PartText, Text: "中文"}, // 2
+			}},
+			{Role: ir.RoleAssistant, Parts: []ir.Part{
+				{Kind: ir.PartText, Text: "abcd"}, // 1
+			}},
+		},
+		Tools: []ir.Tool{
+			{Name: "abcd", Description: "abcd", Parameters: json.RawMessage(`{}`)}, // 1+1+0+8
+		},
+	}
+	// system 1 + (4+2) + (4+1) + (1+1+0+8)
+	want := 1 + 6 + 5 + 10
+	if got := EstimateRequest(req); got != want {
+		t.Errorf("EstimateRequest = %d，期望 %d", got, want)
+	}
+}
+
+func TestEstimateRequestMessageOverhead(t *testing.T) {
+	// 每条消息有 4 token 的角色与分隔开销，空消息也要计入。
+	req := &ir.Request{Messages: []ir.Message{
+		{Role: ir.RoleUser},
+		{Role: ir.RoleUser},
+	}}
+	if got := EstimateRequest(req); got != 8 {
+		t.Errorf("EstimateRequest = %d，期望 8（两条消息各 4）", got)
+	}
+}
+
+func TestEstimateRequestMonotonic(t *testing.T) {
+	// 追加内容不能让估算值变小：额度预扣依赖这个单调性。
+	base := &ir.Request{Messages: []ir.Message{
+		{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: "中文"}}},
+	}}
+	grown := &ir.Request{Messages: []ir.Message{
+		{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: "中文测试内容更多"}}},
+	}}
+	if EstimateRequest(grown) <= EstimateRequest(base) {
+		t.Errorf("内容变多后估算未变大: %d <= %d",
+			EstimateRequest(grown), EstimateRequest(base))
+	}
+}

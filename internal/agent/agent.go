@@ -46,6 +46,10 @@ func (r *Registry) List() []config.AgentProfile {
 func (r *Registry) IdentifyHeader() string { return r.identifyHeader }
 
 // Identify 按显式头、路径与 User-Agent / anthropic-beta 组合识别 Agent。
+//
+// 只有配置里确实存在该 Profile 时才返回它的名字：
+// 识别结果会作为标签进入缓存键与 Prometheus 指标，
+// 返回一个没有对应 Profile 的名字会让标签与配置对不上。
 func (r *Registry) Identify(path, explicit, userAgent, anthropicBeta string) string {
 	if explicit != "" {
 		if _, ok := r.profiles[explicit]; ok {
@@ -60,20 +64,26 @@ func (r *Registry) Identify(path, explicit, userAgent, anthropicBeta string) str
 	case strings.Contains(path, "/v1/messages"):
 		switch {
 		case strings.Contains(ua, "claude") || strings.Contains(beta, "claude-code"):
-			return "claude-code"
+			return r.named("claude-code")
 		case strings.Contains(ua, "minimax"):
-			return "minimax-code"
+			return r.named("minimax-code")
 		}
 		return ""
 	case strings.Contains(path, "/v1/responses"):
-		return "codex"
+		return r.named("codex")
 	case strings.Contains(path, "/chat/completions"):
 		if strings.Contains(ua, "workbuddy") {
-			return "workbuddy"
+			return r.named("workbuddy")
 		}
-		if _, ok := r.profiles["openai-generic"]; ok {
-			return "openai-generic"
-		}
+		return r.named("openai-generic")
+	}
+	return ""
+}
+
+// named 返回 Profile 名字，Profile 不存在时返回空串。
+func (r *Registry) named(name string) string {
+	if _, ok := r.profiles[name]; ok {
+		return name
 	}
 	return ""
 }
