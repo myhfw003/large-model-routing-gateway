@@ -1403,6 +1403,180 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 
 ---
 
+## 17. 产品化差距与待定项（2026-12-08 盘点）
+
+> 本节只记录实测现状与候选决策，**全部标为待定**，确认后才进入 §14 路线图，不代表已承诺。
+
+### 17.1 实测现状（可作为基线的证据）
+
+| 项 | 现状 | 证据 |
+|---|---|---|
+| 静态检查 | `go vet ./...` 通过 | 本地实跑，退出码 0 |
+| 单元测试 | **有 1 项失败**，属时间依赖型「定时炸弹」 | `internal/health/registry_test.go:10` 写死 `base = 2026-12-08 10:00 UTC`，`Snapshot()` 用真实 `time.Now()`（`internal/health/registry.go:321`）；冷却期一过，`TestReleaseDoesNotCountAsFailure` 必失败 |
+| 持续集成 | 流水线只存在于 GitHub；本地只配了 Gitee 远程 | `.github/workflows/ci.yml`、`release.yml`；`git remote -v` 仅 Gitee。未认证访问 `api.github.com/repos/myhfw003/large-model-routing-gateway` 返回 404（私有仓库也返回 404，无法据此断定仓库不存在） |
+| 版本信息 | 源码构建得到 0.6.0 / 构建时间 unknown，与最近发行版 0.6.1 不一致 | `cmd/llmgw/main.go:37` 默认值；`dist/` 内为 0.6.1 |
+| 文档一致性 | README 提到 GitHub Releases 镜像，其「发布版本」一节的 `git remote add github` 命令仍是 `<你的账号>` 占位；`release.yml` 本身干净（goreleaser + softprops 自动挂载二进制） | README:597「发布版本」；`.github/workflows/release.yml` 实查 |
+| 覆盖率 | `internal/agent` 0%、`internal/token` 0%、`cmd/llmgw` 32.9%、`internal/tasks` 43.0%、`internal/quota` 56.4%，其余 60%~98% | `go test ./... -cover` 实跑 |
+| 工程配套 | 无 Dockerfile / compose / Helm / Makefile / golangci-lint / CHANGELOG / CONTRIBUTING / SECURITY / 依赖更新机器人 | 仓库根目录实查 |
+| 可观测性 | 41 处自由文本 `log.Printf`；JSONL 只追加不轮转；无告警规则、无链路追踪、无 pprof 开关 | `grep` 统计；`internal/telemetry/jsonl.go:24` |
+| 部署安全 | 无任何 TLS 配置；限流与熔断状态在进程内，多副本不共享 | `internal/config` 无 TLS 字段；README「已知限制」 |
+
+### 17.2 对标（2026-12-08 通过 GitHub API 核实）
+
+| 项目 | 星标 | 定位 | 已核实的工程形态 |
+|---|---|---|---|
+| LiteLLM | 64,736 | 100+ 厂商统一调用 | 版本化价格/上下文目录 `model_prices_and_context_window.json`、策略模板 `policy_templates.json` |
+| New API | 53,176 | 自托管 AI 网关 | 根目录 `Dockerfile`、`docker-compose.yml`、`web`（Web 后台）、`docs`；主题含 rerank、model-routing |
+| One API | 37,536 | LLM API 管理与分发 | 渠道 + 令牌 + 额度 + 计费范式 |
+| Portkey Gateway | 13,491 | 1600+ LLM，主打 guardrails | 根目录 `Dockerfile`、`docker-compose.yaml`、`deployment.yaml`、`docs` |
+| Bifrost | 10,294 | Go 高性能网关，LLM + MCP | 根目录 `helm-charts`、`ui`、`deploy`、`docs`、`SECURITY.md`、`Makefile` |
+
+共性：**容器化 + 声明式部署 + 管理界面 + 多租户密钥 + 价格目录 + 可观测性 + 社区工程文件**。
+本项目在「路由与订阅额度」上不弱，差距集中在外围产品工程。
+
+### 17.3 差距清单（每项待定）
+
+**A. 分发与安装**
+
+1. 容器镜像：多架构（amd64/arm64）、非 root、`HEALTHCHECK`、`docker-compose.yml` 串起 Redis + Prometheus + Grafana。——待定：是否以容器为第一安装路径。
+2. Kubernetes：Helm chart（liveness/readiness、ServiceMonitor、PDB、HPA）或至少一份 `deployment.yaml`。——待定：目标用户是否需要 K8s。
+3. 一键安装：`install.sh` / `install.ps1`（识别平台、下载、校验、装 PATH）。——待定。
+4. 包管理器：Homebrew tap / scoop / winget。——待定：Windows 场景优先 scoop 还是 winget。
+5. 系统服务：systemd unit 与 Windows 服务安装示例。——待定。
+6. 供应链：校验和签名、SBOM、GitHub/Gitee 双发行。——待定。
+
+**B. 工程底座**
+
+7. `Makefile` 统一 build/test/lint/release/version 注入。——待定。
+8. `golangci-lint`（含 staticcheck）、`go test -race`、`govulncheck`、覆盖率门槛。——待定。
+9. 依赖更新机器人（dependabot / renovate）。——待定：需先确定主仓库在 Gitee 还是双活。
+10. `CHANGELOG.md`、`CONTRIBUTING.md`、`SECURITY.md`、issue/PR 模板。——待定。
+11. 测试可靠性：统一注入时钟，消除写死时间；补 Redis 集成测试（现有 `redis_integration_test.go` 未进流水线）、上游 mock 的协议一致性端到端测试、压测基线（k6 / vegeta）。——待定。
+12. 配置管理：JSON Schema 供编辑器补全、`config validate` 子命令、升级时的配置迁移说明。——待定。
+
+**C. 运维与可观测**
+
+13. 结构化日志：`log/slog` JSON，字段带 request_id / client / agent / model / attempt。——待定。
+14. 日志轮转与保留期：decision / shadow / admin 三个 JSONL 当前只追加，影子日志含完整 prompt。——待定（也可先写「请自行 logrotate」）。
+15. 告警规则：成本超阈、熔断、额度余量、错误率。——待定。
+16. 链路追踪：OpenTelemetry（GenAI 语义约定）。——待定。
+17. liveness / readiness 分离；readiness 检查 Redis 与上游可达性。——待定。
+18. pprof 开关（仅回环）。——待定。
+19. 对外可引用的压测数据（RPS、P95、TTFT 开销）。——待定。
+
+**D. 安全与多租户**
+
+20. 虚拟 Key 生命周期：哈希入库、过期、轮换、模型白名单、IP 白名单、单 Key 预算与超限行为。当前只有环境变量引用与只读 `key list`。——待定：是否要「Key 存配置外的库」。
+21. 管理面远程化：TLS、RBAC、OIDC/SSO，或明确「必须反代」。当前单静态 token + 仅回环。——待定。
+22. 多副本：限流与熔断 Redis 化。——待定：单机优先还是多副本优先。
+23. 请求/响应钩子扩展点（guardrails / 内容审核）。——待定。
+24. prompt 脱敏策略与开关。——待定。
+
+**E. 功能**
+
+25. 协议扩展：embeddings、rerank、images、audio、batch。当前只有 chat / messages / responses。——待定。
+26. 厂商扩展：Anthropic 原生、Gemini 原生、Azure OpenAI、Bedrock、Vertex、Ollama / vLLM。——待定：教学演示是否需要本地模型。
+27. 价格与质量目录：内置版本化价格目录 + `llmgw models sync`；`quality` 目前是占位值（`configs/config.example.yaml:137` 自注）。——待定。
+28. 预算治理：每 Key 每日/每月成本上限与超限动作（拒绝/降级/告警）。当前只有 rpm/tpm/concurrent。——待定。
+29. 流量治理：按比例 canary 分流与 A/B（可复用影子链路）。——待定。
+30. P2 既有项：L2 语义缓存、分类器路由、级联升级。——维持待定。
+31. 用量检索与导出：条件检索、回放、CSV 账单。——待定。
+
+**F. 文档与生态**
+
+32. 英文 README、文档站、配置参考、OpenAPI 规范、FAQ、架构图、升级指南。——待定。
+33. 示例仓库：各 Agent 完整配置、compose 演示、看板截图。——待定。
+34. 公开 Roadmap、Discussions、good first issue、版本与安全策略。——待定。
+35. 对外基准报告：成本节省率、质量保持率（脚本已有，未整理成材料）。——待定。
+
+### 17.4 待定：订阅额度恢复后未被优先使用（2026-12-08 观察）
+
+**现象**：MiniMax 5 小时窗口恢复后（当前窗口 `12-08 20:00 ~ 12-09 00:00`，剩余 99%），仍有大量请求以 DeepSeek 按量计费，MiniMax 订阅额度闲置。
+
+**证据**（`logs/decision.jsonl`）：
+
+- 额度确实曾被闸门挡住：16:31 的决策记录里 MiniMax 两个模型被拒，原因
+  `额度闸门未通过：剩余 1%，在途 0.00%，安全余量 3%`。此时改选 DeepSeek 是**正确行为**。
+- 21:26:32 一条 `auto:cheap` 请求在额度恢复后正确落到 `MiniMax-M3.1-Flash`（成本 0）。
+  说明**自动路由路径的额度优先是生效的**。
+- 21:24 ~ 21:30 的其余请求全部是 `requested_model=deepseek-flash`、
+  `mode=pinned`、`pin_source=request`，单条成本 0.002~0.019 元。
+  统计 20:00 之后共 31 条请求，其中 30 条是客户端点名固定，合计成本 0.2227 元，
+  同期 MiniMax 额度几乎未动。
+- 实时复测（21:30）：同一时刻发两条探针——`model=auto` 的请求落到
+  `MiniMax-M3.1-Flash`（成本 0，utility 0.543），`model=deepseek-flash` 的请求
+  走 `pinned` 到 DeepSeek（成本 0.003~0.019 元/条）。决策日志中两种请求交错出现，
+  可直接对照。
+- 本次排查所用的 Claude Code 会话本身即是反例：每一轮请求体里的 `model` 都是
+  `deepseek-flash`（不是 `auto`），因此全程按量计费，MiniMax 额度闲置。
+  客户端环境变量虽为 `ANTHROPIC_MODEL=auto`，实际请求体并不一致。
+
+**客户端侧已查清（2026-12-08 21:40，尚未在网关侧做任何改动）**：
+
+- `~/.claude/settings.json` 当前确实是 `ANTHROPIC_MODEL=auto`，但该文件的修改时间是
+  16:24:04；承载本会话的 Claude Code 进程启动于 16:14:45，**早于配置切换**。
+- `~/.claude/cc-switch-backups/settings-2026-12-08T08-24-04-954Z.json`（切换前备份）
+  内容为 `ANTHROPIC_MODEL=deepseek-flash`、`ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic`，
+  `cc-switch-current-profile=deepseek`，与上面的时间线吻合。
+- 会话转录 `~/.claude/projects/.../5776068a-....jsonl` 中 189 条 assistant 记录
+  的 `model` 全部是 `deepseek-flash`。
+- 推断：Claude Code 在进程启动时把 `ANTHROPIC_MODEL` 固化为会话模型，之后即使
+  settings.json 被 cc-switch 改写也不再更新；base_url 与 token 会随配置重载更新，
+  因此请求仍打到网关，但 `model` 字段一直是启动时的值。
+
+**结论与操作**：
+
+1. cc-switch 切换 profile 不影响已在运行的 Claude Code 进程，必须重启进程
+   （或在会话内执行 `/model auto`）才会生效。
+2. 这正是 17.4 根因在客户端侧的表现：网关只能如实记录 `requested_model` 与
+   `mode=pinned / pin_source=request`，无法判断「这是客户端残留配置还是用户本意」。
+3. 排查手法可复用：`llmgw decision tail` 看 `mode` 与 `pin_source`；再看会话转录里的
+   `model` 字段；再对齐 `settings.json` 的 mtime 与进程启动时间。
+
+**根因**：`internal/router/resolve.go` 把请求体里的裸模型 ID 当作固定模型
+（`resolveName` 第 4 步，注释「裸模型 ID：全局唯一时等价于固定到其 provider」）。
+固定模型路径 `decidePinned` 直接返回，跳过复杂度评分、效用打分与订阅加权；
+只要客户端发的是 `deepseek-flash` 而不是 `auto`，网关就永远不会考虑 MiniMax 额度。
+这不是额度闸门算错，而是 **pin 语义与「订阅优先」策略的冲突**。
+
+**待定选项**：
+
+| 选项 | 做法 | 代价 |
+|---|---|---|
+| A. 保持现状，改客户端 | 客户端一律发 `auto` / `auto:cheap`，不在 Claude Code 里 `/model` 指定具体模型 | 零代码风险；依赖用户自觉，换客户端或手滑就回到按量计费 |
+| B. 裸模型名降级为「偏好」 | 新增策略（如 `routing.pin.body_model_policy: pin \| prefer`）：`prefer` 时按该模型所在档位走自动路由，额度可用即优先订阅模型 | 需要定义偏好与硬 pin 的边界、`X-GW-Decision` 可解释字段、回归用例；可能违背「客户端点名就用它」的直觉 |
+| C. 独立「订阅优先」闸门 | 新增 `routing.prefer_subscription`，对非订阅模型施加额外过滤或降权 | 只影响自动路由，对 pin 无效，解决不了本次现象 |
+| D. 额度恢复后重新协商已固定模型 | 无会话绑定，做不到 | 不建议 |
+
+**建议**：默认保持 A 的兼容语义，同时提供 B 的可选开关（默认关闭），并在
+`llmgw doctor` 或 `status` 中提示「当前有 N 个请求因客户端点名模型而绕过自动路由」，
+让「额度闲置」这件事可见。最终取舍待定。
+
+**立即可用的规避**：
+
+1. 客户端 `ANTHROPIC_MODEL=auto`、`ANTHROPIC_DEFAULT_*_MODEL=auto` / `auto:cheap`，
+   不要在会话里 `/model deepseek-flash`。当前会话的请求体是 `deepseek-flash`，
+   改完需要重启 Claude Code 进程让新环境变量生效。
+2. 用决策日志核对：`llmgw decision tail -n 20` 看 `requested_model` 与 `mode`；
+   出现 `mode=pinned / pin_source=request` 就说明客户端在点名模型。
+3. 若确认客户端无法改（第三方 Agent 硬编码模型名），再考虑启用上表的 B 方案。
+
+### 17.5 建议优先级（待定）
+
+| 阶段 | 内容 | 目的 |
+|---|---|---|
+| 第 1 周 | 修时间依赖测试、加 Makefile、CI 落到 Gitee、统一版本注入 | 流水线常绿、版本可追溯 |
+| 第 2 周 | Dockerfile + compose + install 脚本 + scoop | 新用户 5 分钟跑起来 |
+| 第 3 周 | 结构化日志 + 轮转、readiness、告警、JSON Schema、OpenAPI | 可运维、可排障 |
+| 第 4 周 | Key 管理（哈希/过期/预算/白名单）、管理面 TLS 或反代指引、多副本 Redis 化 | 可进小团队 |
+| 之后 | 厂商扩展、L2/级联、canary、文档站与英文 README | 规模与生态 |
+
+**定位建议（待定）**：不对标 LiteLLM / New API 的「厂商数量 + Web 后台」；
+保持单二进制、CLI + API、本机优先，把差异化做深：订阅额度预扣与校准、峰谷调度、
+影子流量 + 质量回归、Claude Code 一等公民。
+
+---
+
 ## 附录 A 参考资料
 
 - Bifrost（Go AI Gateway）：https://github.com/maximhq/bifrost
