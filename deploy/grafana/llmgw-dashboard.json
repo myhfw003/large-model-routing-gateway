@@ -1169,7 +1169,7 @@
     {
       "id": 24,
       "type": "timeseries",
-      "title": "熔断状态（1 = 打开）",
+      "title": "熔断状态（1 = 打开 / 半开）",
       "gridPos": {
         "h": 8,
         "w": 6,
@@ -1220,6 +1220,17 @@
           "legendFormat": "{{model}}",
           "range": true,
           "instant": false
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "range": true,
+          "instant": false,
+          "expr": "max by (model) (llmgw_circuit_half_open)",
+          "legendFormat": "{{model}}（半开）"
         }
       ]
     },

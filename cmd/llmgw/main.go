@@ -137,7 +137,7 @@ func cmdServe(args []string) error {
 	}
 
 	store := config.NewStore(cfg)
-	breaker := health.New()
+	breaker := health.NewWith(healthConfig(cfg.Health))
 	quotaManager, rdb := setupQuota(ctx, cfg, store, providers.HTTPClient())
 	prom := metrics.New()
 	startMetricsServer(ctx, cfg.Telemetry.MetricsAddr, prom, quotaManager, breaker)
@@ -182,6 +182,7 @@ func cmdServe(args []string) error {
 			return err
 		}
 		srv.Reload(next, newKeys)
+		breaker.SetConfig(healthConfig(next.Health))
 		for _, w := range warnings {
 			log.Printf("告警: %s", w)
 		}
@@ -298,7 +299,7 @@ func startMetricsServer(ctx context.Context, addr string, m *metrics.Metrics, qm
 				}
 			}
 			for model, status := range breaker.Snapshot() {
-				m.SetBreaker(model, !status.Healthy)
+				m.SetBreaker(model, !status.Healthy, status.HalfOpen)
 			}
 		}
 		refresh()
@@ -446,6 +447,20 @@ func shadowBaseline(cfg *config.Config) string {
 		return cfg.Telemetry.ShadowModel
 	}
 	return "自动（quality 最高的 strong 档）"
+}
+
+// healthConfig 把 YAML 配置转成熔断器参数。
+func healthConfig(c config.HealthConfig) health.Config {
+	return health.Config{
+		FailureThreshold:      c.FailureThreshold,
+		Cooldown:              c.Cooldown.Std(),
+		ProbeTimeout:          c.ProbeTimeout.Std(),
+		TimeoutThreshold:      c.TimeoutThreshold,
+		FailureRateWindow:     c.FailureRateWindow,
+		FailureRateMinSamples: c.FailureRateMinSamples,
+		FailureRateThreshold:  c.FailureRateThreshold,
+		LatencyWindow:         c.LatencyWindow,
+	}
 }
 
 func detailOrOK(warnings []string, okDetail string) string {

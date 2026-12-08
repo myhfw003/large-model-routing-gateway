@@ -22,6 +22,7 @@ type Metrics struct {
 	cacheHits   *prometheus.CounterVec
 	quota       *prometheus.GaugeVec
 	breaker     *prometheus.GaugeVec
+	halfOpen    *prometheus.GaugeVec
 	shadowRuns  *prometheus.CounterVec
 	shadowSkips *prometheus.CounterVec
 	shadowCost  *prometheus.CounterVec
@@ -57,7 +58,10 @@ func New() *Metrics {
 			Name: "llmgw_quota_remaining_percent", Help: "订阅窗口剩余百分比",
 		}, []string{"plan"}),
 		breaker: prometheus.NewGaugeVec(prometheus.GaugeOpts{
-			Name: "llmgw_circuit_open", Help: "熔断状态（1=打开）",
+			Name: "llmgw_circuit_open", Help: "熔断状态（1=不可选：打开，或半开且探测在途）",
+		}, []string{"model"}),
+		halfOpen: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "llmgw_circuit_half_open", Help: "熔断器处于半开（冷却已到期）",
 		}, []string{"model"}),
 		shadowRuns: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "llmgw_shadow_requests_total", Help: "影子流量对比数（按状态/主模型/影子模型）",
@@ -75,7 +79,7 @@ func New() *Metrics {
 			Name: "llmgw_prefix_breaks_total", Help: "稳定前缀校验发现的前缀变化数（按原因）",
 		}, []string{"client", "agent", "reason"}),
 	}
-	m.reg.MustRegister(m.requests, m.duration, m.ttft, m.tokens, m.cost, m.cacheHits, m.quota, m.breaker,
+	m.reg.MustRegister(m.requests, m.duration, m.ttft, m.tokens, m.cost, m.cacheHits, m.quota, m.breaker, m.halfOpen,
 		m.shadowRuns, m.shadowSkips, m.shadowCost, m.deferred, m.prefixBreak)
 	return m
 }
@@ -84,7 +88,7 @@ func New() *Metrics {
 // 看板一致性测试靠它枚举指标名与标签（不依赖指标是否已被观测过）。
 func (m *Metrics) collectors() []prometheus.Collector {
 	return []prometheus.Collector{
-		m.requests, m.duration, m.ttft, m.tokens, m.cost, m.cacheHits, m.quota, m.breaker,
+		m.requests, m.duration, m.ttft, m.tokens, m.cost, m.cacheHits, m.quota, m.breaker, m.halfOpen,
 		m.shadowRuns, m.shadowSkips, m.shadowCost, m.deferred, m.prefixBreak,
 	}
 }
@@ -140,16 +144,20 @@ func (m *Metrics) SetQuota(plan string, pct float64) {
 	m.quota.WithLabelValues(plan).Set(pct)
 }
 
-// SetBreaker 设置熔断 gauge。
-func (m *Metrics) SetBreaker(model string, open bool) {
+// SetBreaker 设置熔断 gauge：open 表示当前不可选，halfOpen 表示冷却已到期、正在探测恢复。
+func (m *Metrics) SetBreaker(model string, open, halfOpen bool) {
 	if m == nil {
 		return
 	}
-	v := 0.0
-	if open {
-		v = 1
+	m.breaker.WithLabelValues(model).Set(boolValue(open))
+	m.halfOpen.WithLabelValues(model).Set(boolValue(halfOpen))
+}
+
+func boolValue(v bool) float64 {
+	if v {
+		return 1
 	}
-	m.breaker.WithLabelValues(model).Set(v)
+	return 0
 }
 
 // ShadowSkipped 记录一次未抽样。

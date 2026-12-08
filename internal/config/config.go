@@ -38,6 +38,7 @@ type Config struct {
 	Admin        AdminConfig               `yaml:"admin"`
 	Isolation    IsolationConfig           `yaml:"isolation"`
 	Redis        RedisConfig               `yaml:"redis"`
+	Health       HealthConfig              `yaml:"health"`
 	Protocols    ProtocolsConfig           `yaml:"protocols"`
 	Agents       AgentsConfig              `yaml:"agents"`
 	ModelAliases map[string]string         `yaml:"model_aliases"`
@@ -116,6 +117,18 @@ type RedisConfig struct {
 	DB           int      `yaml:"db"`
 	PoolSize     int      `yaml:"pool_size"`
 	ResponsesTTL Duration `yaml:"responses_ttl"`
+}
+
+// HealthConfig 是熔断与健康参数（§5.3 / §5.6）。全部热生效。
+type HealthConfig struct {
+	FailureThreshold      int      `yaml:"failure_threshold"`        // 连续失败达到该次数即熔断
+	Cooldown              Duration `yaml:"cooldown"`                 // 熔断持续时间，到期后进入半开
+	ProbeTimeout          Duration `yaml:"probe_timeout"`            // 半开探测超过该时长未归还则释放名额
+	TimeoutThreshold      int      `yaml:"timeout_threshold"`        // 连续首包超时达到该次数即熔断
+	FailureRateWindow     int      `yaml:"failure_rate_window"`      // 失败率滑动窗口大小（请求数）
+	FailureRateMinSamples int      `yaml:"failure_rate_min_samples"` // 窗口内样本不足该数时不按失败率判定
+	FailureRateThreshold  float64  `yaml:"failure_rate_threshold"`   // 窗口内失败率达到该值即熔断；0 表示关闭该信号
+	LatencyWindow         int      `yaml:"latency_window"`           // 延迟滑动窗口样本数
 }
 
 // ProtocolsConfig 是入站协议开关。

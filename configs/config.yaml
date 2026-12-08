@@ -31,6 +31,16 @@ isolation:                   # 多 Agent 并发共存，见 §4.14
     per_agent: { rpm: 120, tpm: 200000, concurrent: 16 }
     global:    { concurrent: 64 }
 
+health:                      # 熔断与健康判定（§5.3 / §5.6），全部热生效
+  failure_threshold: 5       # 连续失败达到该次数即熔断
+  cooldown: 30s              # 熔断持续时长，到期后进入半开（只放行一个探测）
+  probe_timeout: 30s         # 半开探测超过该时长未归还则自动释放名额
+  timeout_threshold: 3       # 连续首包超时达到该次数即熔断
+  failure_rate_threshold: 0  # 窗口失败率达到该值即熔断；0 = 关闭该信号（默认），建议 0.5
+  failure_rate_window: 50    # 失败率滑动窗口大小（请求数）
+  failure_rate_min_samples: 20  # 窗口内样本不足该数时不按失败率判定
+  latency_window: 50         # 延迟滑动窗口样本数（用于效用打分的 P95）
+
 redis:
   addr_env: REDIS_ADDR
   password_env: REDIS_PASSWORD

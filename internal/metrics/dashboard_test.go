@@ -22,7 +22,8 @@ type dashboard struct {
 	Panels []struct {
 		Title   string `json:"title"`
 		Targets []struct {
-			Expr string `json:"expr"`
+			RefID string `json:"refId"`
+			Expr  string `json:"expr"`
 		} `json:"targets"`
 	} `json:"panels"`
 	Templating struct {
@@ -35,6 +36,8 @@ type dashboard struct {
 }
 
 // dashboardQueries 返回看板里的全部 PromQL：面板查询与模板变量定义。
+//
+// 键必须含 refId：同一面板可能有多条查询，只用标题会把前面的覆盖掉。
 func dashboardQueries(t *testing.T, d dashboard) map[string]string {
 	t.Helper()
 	out := map[string]string{}
@@ -44,7 +47,7 @@ func dashboardQueries(t *testing.T, d dashboard) map[string]string {
 				t.Errorf("面板 %q 有空查询", p.Title)
 				continue
 			}
-			out[p.Title] = target.Expr
+			out[p.Title+"#"+target.RefID] = target.Expr
 		}
 	}
 	for _, v := range d.Templating.List {
@@ -236,7 +239,7 @@ func TestDescribeMatchesGather(t *testing.T) {
 	m.ObserveCost("c", "model-a", "deepseek", 0.001)
 	m.CacheHit("c", "chat")
 	m.SetQuota("plan", 50)
-	m.SetBreaker("model-a", false)
+	m.SetBreaker("model-a", false, true)
 	m.ShadowSkipped("strong")
 	m.ObserveShadow("c", "ok", "model-a", "model-b", 0.001, "deepseek")
 	m.DeferredTask("queued")

@@ -87,6 +87,29 @@ func (c *Config) applyDefaults() {
 		c.Protocols.AnthropicMessages.Version = "2023-06-01"
 	}
 
+	h := &c.Health
+	if h.FailureThreshold == 0 {
+		h.FailureThreshold = 5
+	}
+	if h.Cooldown == 0 {
+		h.Cooldown = Duration(30 * time.Second)
+	}
+	if h.ProbeTimeout == 0 {
+		h.ProbeTimeout = Duration(30 * time.Second)
+	}
+	if h.TimeoutThreshold == 0 {
+		h.TimeoutThreshold = 3
+	}
+	if h.FailureRateWindow == 0 {
+		h.FailureRateWindow = 50
+	}
+	if h.FailureRateMinSamples == 0 {
+		h.FailureRateMinSamples = 20
+	}
+	if h.LatencyWindow == 0 {
+		h.LatencyWindow = 50
+	}
+
 	if c.Agents.IdentifyHeader == "" {
 		c.Agents.IdentifyHeader = "X-GW-Agent"
 	}

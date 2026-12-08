@@ -181,8 +181,14 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Reques
 			lastErr = err
 			continue
 		}
+		if !s.admit(m.ID) {
+			s.releaseReservation(ctx, res)
+			lastErr = breakerOpenError(m.ID)
+			continue
+		}
 		up, err := s.providers.UpstreamFor(m, m.Plan != "")
 		if err != nil {
+			s.healthRelease(m.ID)
 			s.releaseReservation(ctx, res)
 			lastErr = err
 			continue
@@ -191,14 +197,17 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Reques
 		if err == nil {
 			s.settleReservation(ctx, res, resp.Usage)
 			used = m
-			s.health.RecordSuccess(m.ID, time.Since(started))
+			s.healthSuccess(m.ID, time.Since(started))
 			break
 		}
 		lastErr = err
 		s.releaseReservation(ctx, res)
 		s.markQuotaExhausted(ctx, m, err)
 		if ctx.Err() == nil {
-			s.health.RecordFailure(m.ID, time.Now())
+			s.healthFailure(m.ID)
+		} else {
+			// 客户端取消不是渠道故障，不计入失败。
+			s.healthRelease(m.ID)
 		}
 		if ctx.Err() != nil || !provider.IsRetryable(err) {
 			break
@@ -207,10 +216,14 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Reques
 
 	if resp == nil {
 		s.logFailure(r, req, decision, started, attempts, lastErr)
-		if isQuotaDenied(lastErr) {
+		switch {
+		case isQuotaDenied(lastErr):
 			writeErrorFor(w, req.Protocol, http.StatusTooManyRequests, "insufficient_quota",
 				quotaDeniedMessage(lastErr), router.CodeQuotaExhausted)
-		} else {
+		case isBreakerOpen(lastErr):
+			writeErrorFor(w, req.Protocol, http.StatusServiceUnavailable, "service_unavailable",
+				"候选模型均处于熔断状态，请稍后重试", router.CodeModelUnavailable)
+		default:
 			writeUpstreamError(w, lastErr, req.Protocol)
 		}
 		return nil, ""
@@ -280,8 +293,15 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 			res = nil
 			continue
 		}
+		if !s.admit(m.ID) {
+			s.releaseReservation(streamCtx, res)
+			res = nil
+			lastErr = breakerOpenError(m.ID)
+			continue
+		}
 		up, err := s.providers.UpstreamFor(m, m.Plan != "")
 		if err != nil {
+			s.healthRelease(m.ID)
 			s.releaseReservation(streamCtx, res)
 			res = nil
 			lastErr = err
@@ -297,7 +317,9 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 		lastErr = err
 		s.markQuotaExhausted(streamCtx, m, err)
 		if r.Context().Err() == nil {
-			s.health.RecordFailure(m.ID, time.Now())
+			s.healthFailure(m.ID)
+		} else {
+			s.healthRelease(m.ID)
 		}
 		if r.Context().Err() != nil || !provider.IsRetryable(err) {
 			break
@@ -306,10 +328,14 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 
 	if ch == nil {
 		s.logFailure(r, req, decision, started, attempts, lastErr)
-		if isQuotaDenied(lastErr) {
+		switch {
+		case isQuotaDenied(lastErr):
 			writeErrorFor(w, req.Protocol, http.StatusTooManyRequests, "insufficient_quota",
 				quotaDeniedMessage(lastErr), router.CodeQuotaExhausted)
-		} else {
+		case isBreakerOpen(lastErr):
+			writeErrorFor(w, req.Protocol, http.StatusServiceUnavailable, "service_unavailable",
+				"候选模型均处于熔断状态，请稍后重试", router.CodeModelUnavailable)
+		default:
 			writeUpstreamError(w, lastErr, req.Protocol)
 		}
 		return nil, ""
@@ -360,6 +386,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 	for {
 		select {
 		case <-r.Context().Done():
+			s.healthRelease(used.ID)
 			s.settleIfUsed(streamCtx, res, usage)
 			s.logCancelled(r, req, decision, started, attempts, usage, ttft)
 			return nil, ""
@@ -369,7 +396,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 				if !firstByte {
 					select {
 					case <-timedOut:
-						s.health.RecordFailure(used.ID, time.Now())
+						s.healthTimeout(used.ID)
 						s.releaseReservation(streamCtx, res)
 						timeoutErr := fmt.Errorf("上游首包超时（%s）", cfg.Server.FirstByteTimeout.Std())
 						s.logFailure(r, req, decision, started, attempts, timeoutErr)
@@ -379,12 +406,13 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 					}
 				}
 				if err := enc.Close(); err != nil {
+					s.healthRelease(used.ID)
 					s.settleIfUsed(streamCtx, res, usage)
 					s.logCancelled(r, req, decision, started, attempts, usage, ttft)
 					return nil, ""
 				}
 				s.settleReservation(streamCtx, res, usage)
-				s.health.RecordSuccess(used.ID, time.Since(started))
+				s.healthSuccess(used.ID, time.Since(started))
 				s.logSuccess(r, req, decision, started, usage, attempts, ttft)
 				job.setPrimary(s.shadowSide(streamCtx, cfg, used, usage, collector.Output(), time.Since(started), true))
 				if info, ok := enc.(interface {
@@ -412,7 +440,9 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 			if ev.Kind == ir.EventError {
 				s.releaseReservation(streamCtx, res)
 				if r.Context().Err() == nil {
-					s.health.RecordFailure(used.ID, time.Now())
+					s.healthFailure(used.ID)
+				} else {
+					s.healthRelease(used.ID)
 				}
 				s.logFailure(r, req, decision, started, attempts, ev.Err)
 				writeStreamError(w, flusher, req.Protocol, "upstream_error", "上游流式响应中断")
@@ -424,6 +454,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 			if err := enc.Write(ev); err != nil {
 				// 客户端断开或写失败：立即停止上游。
 				cancel()
+				s.healthRelease(used.ID)
 				s.settleIfUsed(streamCtx, res, usage)
 				s.logCancelled(r, req, decision, started, attempts, usage, ttft)
 				return nil, ""

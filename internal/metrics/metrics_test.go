@@ -16,7 +16,7 @@ func TestMetricsExposition(t *testing.T) {
 	m.ObserveCost("claude-code", "model-a", "deepseek", 0.0012)
 	m.CacheHit("claude-code", "messages")
 	m.SetQuota("plan", 42)
-	m.SetBreaker("model-a", true)
+	m.SetBreaker("model-a", true, false)
 	m.ObserveShadow("claude-code", "ok", "model-a", "model-b", 0.002, "deepseek")
 	m.DeferredTask("queued")
 
@@ -39,6 +39,7 @@ func TestMetricsExposition(t *testing.T) {
 		"llmgw_cache_hits_total",
 		"llmgw_quota_remaining_percent",
 		"llmgw_circuit_open",
+		"llmgw_circuit_half_open",
 		"llmgw_shadow_cost_yuan_total",
 		`client="claude-code"`,
 		"llmgw_deferred_tasks_total",
@@ -56,5 +57,5 @@ func TestNilMetricsSafe(t *testing.T) {
 	m.ObserveCost("c", "m", "p", 1)
 	m.CacheHit("c", "chat")
 	m.SetQuota("p", 1)
-	m.SetBreaker("m", true)
+	m.SetBreaker("m", true, false)
 }

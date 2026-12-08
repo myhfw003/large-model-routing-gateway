@@ -616,7 +616,10 @@ type Decision struct {
 - 只重试**未产出输出 token** 的失败：连接失败、首包超时、429、5xx；401/400 参数错误不重试。
 - 429 要区分两类：**限流类**按退避重试；**额度耗尽类**（响应体或 `anthropic-ratelimit-*` 指示套餐额度用尽）不重试，把该窗口标记为冷却（§6.5），直接切按量模型。
 - 重试带指数退避 + jitter，`max_attempts` 默认 2；每次重试记录日志，防止重复计费口径混淆。
-- 首包超时（可配，默认 30s）触发被动健康检测，连续超阈值则熔断该渠道。
+- 首包超时（可配，默认 30s）触发被动健康检测，连续超阈值则熔断该渠道。已实现（2026-12-08）：
+  - 状态机：`closed → open`（连续失败 / 连续首包超时 / 窗口失败率）→ `cooldown` 到期 → `half-open` → 探测成功回 `closed`，探测失败立即重新 `open`。
+  - 半开只放行**一个**探测请求（`health.Admit`），其余请求由硬过滤排除、走兜底链；探测超时自动释放名额，防止泄漏。客户端取消、密钥缺失等非渠道故障只归还名额，不计入失败。
+  - 参数全部配置化（`health.*`）且热生效；失败率信号默认关闭（`failure_rate_threshold: 0`），避免新增信号在用户不知情时改变路由行为。
 - **固定模型默认不跨模型 failover**：`pin.on_quota_exhausted` / `pin.on_unhealthy` 为 `fail` 时直接返回明确错误；只有配成 `fallback` 才在同档位内按 §5.3 过滤出兜底链（§5.7）。
 
 ### 5.7 固定模型直连（pin）
@@ -882,6 +885,16 @@ isolation:                   # 多 Agent 并发共存，见 §4.14
     per_agent: { rpm: 120, tpm: 200000, concurrent: 16 }
     global:    { concurrent: 64 }
 
+health:                      # 熔断与健康判定（§5.3 / §5.6），全部热生效
+  failure_threshold: 5       # 连续失败达到该次数即熔断
+  cooldown: 30s              # 熔断持续时长，到期后进入半开（只放行一个探测）
+  probe_timeout: 30s         # 半开探测超过该时长未归还则自动释放名额
+  timeout_threshold: 3       # 连续首包超时达到该次数即熔断
+  failure_rate_threshold: 0  # 窗口失败率达到该值即熔断；0 = 关闭该信号（默认）
+  failure_rate_window: 50    # 失败率滑动窗口大小（请求数）
+  failure_rate_min_samples: 20
+  latency_window: 50         # 延迟滑动窗口样本数（用于效用打分的 P95）
+
 redis:
   addr_env: REDIS_ADDR
   password_env: REDIS_PASSWORD
@@ -1118,6 +1131,7 @@ telemetry:
 | `admin.addr` / `admin.token_env` / `server.addr` / `redis.*` / `protocols.*` / `telemetry.decision_log` / `telemetry.shadow_log` / `telemetry.metrics_addr` | 需重启；`config set` 返回 `restart_required: true`，写入覆盖但不立即应用 |
 | `telemetry.shadow_traffic_ratio` / `shadow_model` / `shadow_store_content` / `shadow_max_concurrent` / `shadow_timeout` | 热生效（影子日志文件在启动时打开，路径不变） |
 | `scheduling.*` | 热生效（队列后端在启动时确定：有 Redis 用 Redis，否则进程内存储） |
+| `health.*` | 热生效（已有熔断状态保留，按新阈值继续判定） |
 
 > 热更新只替换整个配置快照，禁止逐字段修改共享结构体（§4.14）。进行中的请求继续使用其解析时的配置与决策。
 

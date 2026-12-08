@@ -303,3 +303,33 @@ func TestValidateShadowTelemetry(t *testing.T) {
 		}
 	})
 }
+
+func TestValidateHealth(t *testing.T) {
+	cases := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{"失败率越界", "health:\n  failure_rate_threshold: 1.5\n", "failure_rate_threshold"},
+		{"最小样本超过窗口", "health:\n  failure_rate_window: 10\n  failure_rate_min_samples: 20\n", "failure_rate_min_samples"},
+		{"熔断时长为负", "health:\n  cooldown: -1s\n", "cooldown"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse([]byte(validConfig + tc.yaml))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("期望报 %s 相关错误，实际: %v", tc.want, err)
+			}
+		})
+	}
+
+	t.Run("默认值与合法配置", func(t *testing.T) {
+		cfg := mustParse(t, validConfig+"health:\n  failure_rate_threshold: 0.5\n")
+		if cfg.Health.FailureThreshold != 5 || cfg.Health.Cooldown.Std() != 30*time.Second {
+			t.Errorf("默认值 = %+v", cfg.Health)
+		}
+		if cfg.Health.FailureRateThreshold != 0.5 || cfg.Health.FailureRateMinSamples != 20 {
+			t.Errorf("失败率配置 = %+v", cfg.Health)
+		}
+	})
+}

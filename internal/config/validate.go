@@ -237,6 +237,32 @@ func (c *Config) Validate() error {
 		add("%s", err)
 	}
 
+	h := c.Health
+	if h.FailureThreshold < 1 {
+		add("health.failure_threshold 必须大于等于 1")
+	}
+	if h.Cooldown.Std() <= 0 {
+		add("health.cooldown 必须大于 0")
+	}
+	if h.ProbeTimeout.Std() <= 0 {
+		add("health.probe_timeout 必须大于 0")
+	}
+	if h.TimeoutThreshold < 1 {
+		add("health.timeout_threshold 必须大于等于 1")
+	}
+	if h.FailureRateWindow < 1 {
+		add("health.failure_rate_window 必须大于等于 1")
+	}
+	if h.FailureRateMinSamples < 1 || h.FailureRateMinSamples > h.FailureRateWindow {
+		add("health.failure_rate_min_samples 必须大于等于 1 且不超过 failure_rate_window")
+	}
+	if h.FailureRateThreshold < 0 || h.FailureRateThreshold > 1 {
+		add("health.failure_rate_threshold 必须在 0 到 1 之间（0 表示关闭该信号）")
+	}
+	if h.LatencyWindow < 1 {
+		add("health.latency_window 必须大于等于 1")
+	}
+
 	if c.Scheduling.Enabled {
 		if c.Scheduling.Workers < 1 {
 			add("scheduling.workers 必须大于等于 1")

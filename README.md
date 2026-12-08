@@ -19,8 +19,10 @@ MiniMax / DeepSeek 模型池中选择模型；管理面只有 CLI + loopback 管
   （`system` / `tools` / `history` / `trimmed`）写入决策日志与 `X-GW-Decision`，
   指标 `llmgw_prefix_breaks_total` 按原因计数
 - Prometheus 指标：请求数/耗时/TTFT、token、成本、缓存命中、额度余量、熔断状态、
-  影子流量（`llmgw_shadow_*`）、延迟任务（`llmgw_deferred_tasks_total`），均带 client（虚拟 Key）
-  与 agent 维度，独立监听 `telemetry.metrics_addr`（默认 `:9090`）；配套 Grafana 看板见下
+  影子流量（`llmgw_shadow_*`）、延迟任务（`llmgw_deferred_tasks_total`）、
+  前缀变化（`llmgw_prefix_breaks_total`）、熔断半开（`llmgw_circuit_half_open`），
+  请求类指标带 client（虚拟 Key）与 agent 维度，独立监听 `telemetry.metrics_addr`
+  （默认 `:9090`）；配套 Grafana 看板见下
 - 分时段调度：高峰期带 `X-GW-Deferrable: true` 的非流式请求入队并返回 202 + 任务 ID，
   空闲时段执行，`GET /v1/tasks/{id}` 轮询结果；队列 Redis 持久化，结果按 client 隔离
 - 影子流量：主路由落到非 strong 档且非固定模型时，按 `telemetry.shadow_traffic_ratio`
@@ -29,6 +31,9 @@ MiniMax / DeepSeek 模型池中选择模型；管理面只有 CLI + loopback 管
   时只记元数据与哈希
 - 订阅额度三层：官方 `remains` 快照同步、百分比闸门、在途预扣 + 结算/回滚、
   EWMA 在线校准、额度耗尽冷却；Redis Lua 原子预扣，未配置 Redis 时退回进程内存储
+- 熔断与健康：连续失败、连续首包超时、滑动窗口失败率（默认关闭，可配）三类信号；
+  熔断到期进入半开，只放行一个探测请求，其余请求走兜底链；探测失败立即重新熔断，
+  探测超时自动释放名额；参数见 `health.*`，全部热生效
 - 限流：按 `(clientID, agent)` 的 RPM / TPM 滑动窗口与并发上限（`isolation.limits`）
 - Responses 会话按 client 隔离保存：Redis 实现，未配置 Redis 时进程内存储
 - `POST /v1/chat/completions` 与并列别名 `POST /chat/completions`（裸 origin 客户端兜底）
@@ -253,7 +258,7 @@ internal/protocol/responses OpenAI Responses 解码 / 编码 / SSE / 会话存�
 internal/provider/     上游 Chat Completions 客户端与错误分类
 internal/router/       别名与 pin 解析、复杂度、硬过滤、效用打分
 internal/cost/         峰谷定价与成本计算
-internal/health/       连续失败熔断与延迟窗口
+internal/health/       熔断状态机（连续失败/超时/失败率）、半开探测与延迟窗口
 internal/quota/        额度快照同步、Redis/内存后端、预扣结算、校准、冷却
 internal/limit/        RPM / TPM / 并发限流
 internal/cache/        L1 精确缓存、稳定前缀哈希与前缀稳定性跟踪
@@ -302,3 +307,8 @@ internal/telemetry/    决策日志、影子对比日志、JSONL 写入
 - 延迟任务执行结果完整保存在队列后端（含响应体），大响应会占用 Redis 内存。
 - 指标带 client 维度后时间序列基数随虚拟 Key 数量增长；建议每个 Agent 一个虚拟 Key，
   不需要的 Key 不要配置。
+- 熔断器状态保存在进程内存，重启后清零；多进程部署时各进程独立判定。
+- 失败率熔断默认关闭（`health.failure_rate_threshold: 0`）：它会放大间歇性错误、
+  把流量提前切走，属于路由行为变化，需要观察明确后再开启。
+- 半开状态只放行一个探测请求，其余请求走兜底链；探测请求本身可能失败并让渠道重新熔断，
+  这是预期行为，不是故障放大。
