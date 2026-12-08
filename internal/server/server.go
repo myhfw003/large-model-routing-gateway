@@ -59,6 +59,7 @@ type Server struct {
 	agents    atomic.Pointer[agent.Registry]
 	limiter   *limit.Limiter
 	taskStore tasks.Store
+	prefix    *cache.Tracker
 
 	shadowStats    shadowCounters
 	shadowInflight atomic.Int64
@@ -85,6 +86,7 @@ func New(d Deps) (*Server, error) {
 		engine:    router.NewEngine(),
 		limiter:   limit.New(),
 		taskStore: d.TaskStore,
+		prefix:    cache.NewTracker(),
 		now:       time.Now,
 	}
 	s.keys.Store(d.Keys)

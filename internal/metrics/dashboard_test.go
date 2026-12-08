@@ -59,41 +59,50 @@ func dashboardQueries(t *testing.T, d dashboard) map[string]string {
 	return out
 }
 
-// registryLabels 实例化全部指标后返回「指标族名 -> 标签名集合」。
-func registryLabels(t *testing.T, m *Metrics) map[string]map[string]bool {
-	t.Helper()
-	m.ObserveRequest("chat", "c", "a", "model-a", "strong", "ok", time.Second, time.Second)
-	m.ObserveUsage("c", "model-a", ir.Usage{InputTokens: 1})
-	m.ObserveCost("c", "model-a", "deepseek", 0.001)
-	m.CacheHit("c", "chat")
-	m.SetQuota("plan", 50)
-	m.SetBreaker("model-a", false)
-	m.ShadowSkipped("strong")
-	m.ObserveShadow("c", "ok", "model-a", "model-b", 0.001, "deepseek")
-	m.DeferredTask("queued")
-
-	families, err := m.reg.Gather()
-	if err != nil {
-		t.Fatalf("Gather: %v", err)
-	}
-	out := make(map[string]map[string]bool, len(families))
-	for _, f := range families {
-		labels := map[string]bool{}
-		for _, metric := range f.GetMetric() {
-			for _, lp := range metric.GetLabel() {
-				labels[lp.GetName()] = true
-			}
-		}
-		out[f.GetName()] = labels
-	}
-	return out
-}
-
 var (
+	descNameRe   = regexp.MustCompile(`fqName: "([^"]+)"`)
+	descLabelsRe = regexp.MustCompile(`variableLabels: \{([^}]*)\}`)
+
 	selectorRe = regexp.MustCompile(`(llmgw_[a-z_]+)(?:\{([^}]*)\})?`)
 	labelRe    = regexp.MustCompile(`([a-z_][a-z0-9_]*)\s*(?:=~|!~|!=|=)`)
 	byRe       = regexp.MustCompile(`(?:by|without)\s*\(([^)]*)\)`)
 )
+
+// describeAll 通过 Describe 枚举全部已注册指标，返回「指标族名 -> 标签名集合」。
+//
+// 不能用 Gather()：没有子序列的 Vec 不会出现在 Gather 结果里，
+// 那样从未被观测过的指标会被漏检，新指标漏改看板时测试不会报错。
+func describeAll(t *testing.T, m *Metrics) map[string]map[string]bool {
+	t.Helper()
+	out := make(map[string]map[string]bool)
+	for _, c := range m.collectors() {
+		ch := make(chan *prometheus.Desc, 16)
+		go func(c prometheus.Collector) {
+			c.Describe(ch)
+			close(ch)
+		}(c)
+		for d := range ch {
+			text := d.String()
+			nameMatch := descNameRe.FindStringSubmatch(text)
+			if nameMatch == nil {
+				t.Fatalf("无法从 %q 解析指标名", text)
+			}
+			labels := map[string]bool{}
+			if lm := descLabelsRe.FindStringSubmatch(text); lm != nil {
+				for _, label := range strings.Split(lm[1], ",") {
+					if label = strings.TrimSpace(label); label != "" {
+						labels[label] = true
+					}
+				}
+			}
+			out[nameMatch[1]] = labels
+		}
+	}
+	if len(out) == 0 {
+		t.Fatal("没有枚举到任何指标")
+	}
+	return out
+}
 
 func TestDashboardMatchesRegisteredMetrics(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(dashboardPath))
@@ -105,7 +114,7 @@ func TestDashboardMatchesRegisteredMetrics(t *testing.T) {
 		t.Fatalf("看板不是合法 JSON: %v", err)
 	}
 
-	families := registryLabels(t, New())
+	families := describeAll(t, New())
 	for name := range families {
 		if !strings.HasPrefix(name, "llmgw_") {
 			t.Errorf("注册了非 llmgw_ 前缀的指标 %q", name)
@@ -128,7 +137,7 @@ func TestDashboardMatchesRegisteredMetrics(t *testing.T) {
 			}
 			referenced[name] = true
 			if strings.HasSuffix(raw, "_bucket") {
-				// 直方图的 le 标签由暴露层逐桶添加，Gather() 返回的指标里没有它。
+				// 直方图的 le 标签由暴露层逐桶添加，Desc 里没有它。
 				labels = withLabel(labels, "le")
 			}
 			for _, lm := range labelRe.FindAllStringSubmatch(body, -1) {
@@ -218,13 +227,43 @@ func TestDashboardPanelsUnique(t *testing.T) {
 	}
 }
 
-// 确认实例化后 Gather 能列出全部指标族（防止 Gather 行为变化导致上面的测试静默失效）。
-func TestRegistryGatherListsFamilies(t *testing.T) {
-	families := registryLabels(t, New())
-	if len(families) < 10 {
-		t.Fatalf("指标族数量 = %d，少于预期: %v", len(families), sortedFamilyNames(families))
+// TestDescribeMatchesGather 确认 Describe 枚举到的每个指标族在观测一次后都会出现在
+// Gather 结果里，且标签与 Describe 报告的一致——保证 describeAll 的解析没有偏差。
+func TestDescribeMatchesGather(t *testing.T) {
+	m := New()
+	m.ObserveRequest("chat", "c", "a", "model-a", "strong", "ok", time.Second, time.Second)
+	m.ObserveUsage("c", "model-a", ir.Usage{InputTokens: 1})
+	m.ObserveCost("c", "model-a", "deepseek", 0.001)
+	m.CacheHit("c", "chat")
+	m.SetQuota("plan", 50)
+	m.SetBreaker("model-a", false)
+	m.ShadowSkipped("strong")
+	m.ObserveShadow("c", "ok", "model-a", "model-b", 0.001, "deepseek")
+	m.DeferredTask("queued")
+	m.PrefixBreak("c", "a", "system")
+
+	described := describeAll(t, m)
+	gathered, err := m.reg.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
 	}
-	var _ prometheus.Gatherer = New().reg
+	if len(gathered) != len(described) {
+		t.Fatalf("Gather 指标族数 = %d，Describe = %d: %v", len(gathered), len(described), sortedFamilyNames(described))
+	}
+	for _, f := range gathered {
+		want, ok := described[f.GetName()]
+		if !ok {
+			t.Errorf("Gather 出现了 Describe 没有的指标 %q", f.GetName())
+			continue
+		}
+		for _, metric := range f.GetMetric() {
+			for _, lp := range metric.GetLabel() {
+				if !want[lp.GetName()] {
+					t.Errorf("指标 %s 出现了未声明的标签 %q", f.GetName(), lp.GetName())
+				}
+			}
+		}
+	}
 }
 
 // withLabel 返回补上一个标签名的新集合，不修改入参。

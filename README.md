@@ -14,6 +14,10 @@ MiniMax / DeepSeek 模型池中选择模型；管理面只有 CLI + loopback 管
 - 上下文裁剪：请求超过上下文上限时从最旧 user 轮次裁剪并清理孤立 tool 消息，
   裁剪动作写入决策日志 `absorbed`
 - 决策日志记录 `prefix_hash` 与 `absorbed`，可对照上游 `cache_read_tokens` 验证稳定前缀
+- 稳定前缀校验：按会话记住上一轮的 system、工具定义与历史消息指纹，逐轮比对；
+  结论 `prefix_state`（`first` / `stable` / `changed`）与变化原因 `prefix_break`
+  （`system` / `tools` / `history` / `trimmed`）写入决策日志与 `X-GW-Decision`，
+  指标 `llmgw_prefix_breaks_total` 按原因计数
 - Prometheus 指标：请求数/耗时/TTFT、token、成本、缓存命中、额度余量、熔断状态、
   影子流量（`llmgw_shadow_*`）、延迟任务（`llmgw_deferred_tasks_total`），均带 client（虚拟 Key）
   与 agent 维度，独立监听 `telemetry.metrics_addr`（默认 `:9090`）；配套 Grafana 看板见下
@@ -179,9 +183,9 @@ curl -sS http://127.0.0.1:8080/v1/tasks/task_xxx \
 1. 先让 Prometheus 抓取网关的 `telemetry.metrics_addr`（默认 `:9090`）的 `/metrics`。
 2. Grafana → Dashboards → New → Import → 上传该 JSON，选择 Prometheus 数据源。
 
-看板含 6 组共 30 个面板：概览、流量分布、延迟、Token 与成本、额度与健康、影子流量与
-分时段调度；顶部可按虚拟 Key / Agent / 模型过滤。`internal/metrics` 的测试会校验看板
-引用的每个指标名与标签都在代码中注册，且每个已注册指标都出现在看板里，新增指标漏改
+看板含 6 组共 31 个面板：概览、流量分布、延迟、Token 与成本、额度与健康（含前缀变化）、
+影子流量与分时段调度；顶部可按虚拟 Key / Agent / 模型过滤。`internal/metrics` 的测试会校验
+看板引用的每个指标名与标签都在代码中注册，且每个已注册指标都出现在看板里，新增指标漏改
 看板时 `go test` 会失败。
 
 ## 质量回归脚本
@@ -252,7 +256,7 @@ internal/cost/         峰谷定价与成本计算
 internal/health/       连续失败熔断与延迟窗口
 internal/quota/        额度快照同步、Redis/内存后端、预扣结算、校准、冷却
 internal/limit/        RPM / TPM / 并发限流
-internal/cache/        L1 精确缓存与稳定前缀哈希
+internal/cache/        L1 精确缓存、稳定前缀哈希与前缀稳定性跟踪
 internal/tasks/        分时段调度的延迟任务队列（memory / redis）
 internal/metrics/      Prometheus 指标
 internal/agent/        Agent Profile 识别
@@ -270,7 +274,10 @@ internal/telemetry/    决策日志、影子对比日志、JSONL 写入
 - 上游额度耗尽类 429 的识别按关键词保守判断，需用真实响应继续校准。
 - 额度内订阅模型 `EffectiveCost=0`；实际扣减以官方百分比快照为准，本地只做在途估算与校准。
 - `quota.mode` 会出现在 `llmgw status` 与 `/admin/status`：`redis` / `memory` / `unavailable`。
-- 冻结前缀依赖上游自动前缀缓存，决策日志已记录 `cache_read_tokens`，尚未做稳定性断言。
+- 冻结前缀依赖上游自动前缀缓存；网关只能保证自己不改写前缀（golden 用例断言），
+  客户端自己改写 system 或工具定义时网关只能记录 `prefix_break`，无法阻止。
+- 前缀校验用「虚拟 Key + Agent + 首条 user 消息」区分会话：首条消息相同的两个对话会被
+  当成同一个，偶发一次误报；首轮请求记为 `first`，没有结论。
 - Anthropic `tool_choice` 与 server-side tool 在网关侧吸收并记入 `Absorbed`，不转发上游。
 - thinking 块回写时不带真实签名（非 Anthropic 上游无法生成），仅在流式事件中转发文本。
 - Responses 的 reasoning 事件只转发 summary 文本；custom tool 的流式输入在网关侧缓冲后在完成时一次输出。

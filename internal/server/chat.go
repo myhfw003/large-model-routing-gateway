@@ -107,7 +107,7 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 	req.Pin = res.Pin
 
 	// 上下文超限时裁剪历史，而不是把长会话误判为不可服务（§4.13）。
-	s.trimForContext(req, cfg)
+	trimmed := s.trimForContext(req, cfg)
 
 	// L1 精确缓存：命中直接返回，不参与路由、不消耗推理与额度（§7.2）。
 	cacheKey := ""
@@ -126,6 +126,14 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 		return
 	}
 	decision.PinConflict = res.PinConflict
+
+	// 稳定前缀校验：与该会话上一轮比对，结论写入决策日志（§7）。
+	prefix := s.prefix.Check(clientName(r), req.AgentProfile, req, trimmed > 0)
+	decision.PrefixState = prefix.State
+	decision.PrefixBreak = prefix.Reason
+	if prefix.State == cache.PrefixChanged {
+		s.metrics.PrefixBreak(clientName(r), req.AgentProfile, prefix.Reason)
+	}
 
 	// 影子流量：命中抽样时在后台把同一请求另发强模型，只记录不返回（§8）。
 	job := s.startShadow(r, req, decision, cfg)

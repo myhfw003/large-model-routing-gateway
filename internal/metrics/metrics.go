@@ -26,6 +26,7 @@ type Metrics struct {
 	shadowSkips *prometheus.CounterVec
 	shadowCost  *prometheus.CounterVec
 	deferred    *prometheus.CounterVec
+	prefixBreak *prometheus.CounterVec
 }
 
 // New 创建并注册指标。
@@ -70,10 +71,22 @@ func New() *Metrics {
 		deferred: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "llmgw_deferred_tasks_total", Help: "分时段调度任务数（按状态）",
 		}, []string{"status"}),
+		prefixBreak: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "llmgw_prefix_breaks_total", Help: "稳定前缀校验发现的前缀变化数（按原因）",
+		}, []string{"client", "agent", "reason"}),
 	}
 	m.reg.MustRegister(m.requests, m.duration, m.ttft, m.tokens, m.cost, m.cacheHits, m.quota, m.breaker,
-		m.shadowRuns, m.shadowSkips, m.shadowCost, m.deferred)
+		m.shadowRuns, m.shadowSkips, m.shadowCost, m.deferred, m.prefixBreak)
 	return m
+}
+
+// collectors 返回全部注册的采集器。新增指标时必须加到这里，
+// 看板一致性测试靠它枚举指标名与标签（不依赖指标是否已被观测过）。
+func (m *Metrics) collectors() []prometheus.Collector {
+	return []prometheus.Collector{
+		m.requests, m.duration, m.ttft, m.tokens, m.cost, m.cacheHits, m.quota, m.breaker,
+		m.shadowRuns, m.shadowSkips, m.shadowCost, m.deferred, m.prefixBreak,
+	}
 }
 
 // Handler 返回 /metrics handler。
@@ -145,6 +158,14 @@ func (m *Metrics) ShadowSkipped(reason string) {
 		return
 	}
 	m.shadowSkips.WithLabelValues(reason).Inc()
+}
+
+// PrefixBreak 记录一次前缀变化（system / tools / history / trimmed）。
+func (m *Metrics) PrefixBreak(client, agent, reason string) {
+	if m == nil {
+		return
+	}
+	m.prefixBreak.WithLabelValues(client, agent, reason).Inc()
 }
 
 // DeferredTask 记录一次延迟任务状态变化（queued / executed / error / rejected）。

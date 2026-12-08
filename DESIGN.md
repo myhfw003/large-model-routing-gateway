@@ -820,6 +820,11 @@ func EffectiveCost(m ModelSpec, u Usage, now time.Time, hitRatio float64) float6
 > - 队列后端与额度一致：配置 Redis 用 Redis（重启保留），否则进程内存储（重启丢失排队任务）。
 > - 结果与任务按 client 隔离，其他虚拟 Key 轮询同一任务返回 404。
 
+> **稳定前缀校验（已实现，2026-12-08）**：
+> - **golden 断言**：`internal/server/prefix_test.go` 对三套协议断言上游收到的 messages 与工具定义和客户端发出的顺序、内容逐字一致（无重排、无注入、system 数组不合并、工具参数逐字透传），且下一轮的上游请求必须以上一轮为前缀。
+> - **运行时校验**：`cache.Tracker` 按会话（虚拟 Key + Agent + 首条 user 消息）记住上一轮的 system、工具定义与每条历史消息的哈希，逐轮比对；结论 `prefix_state`（`first` / `stable` / `changed`）与原因 `prefix_break`（`system` / `tools` / `history` / `trimmed`）写入决策日志与 `X-GW-Decision`，指标 `llmgw_prefix_breaks_total` 按原因计数。不转发上游的字段（thinking、`cache_control`、工具参数的 key 顺序）不参与比对。
+> - **局限**：chat / messages 没有会话 ID，首条消息相同的两个对话会被当成同一个，偶发一次误报；网关自己裁剪上下文时记为 `trimmed`。
+
 > **稳定前缀规范**（上游是自动前缀缓存，前缀逐字稳定是唯一可控变量）：网关不得重排 messages、不得在 system 前注入时间戳或随机 ID、不得把 system 数组合并为单个字符串（Claude Code 归因块要求独立数组项）；工具定义的顺序与 JSON 序列化必须确定（Go map 统一按 key 排序）；历史消息里的 `reasoning_content` 等扩展字段不得回写到上游（是否触发 400 在 M1 实测）。缓存键按「规范化后的完整 prompt」计算；`X-GW-Cache: off` 可显式关闭。前缀命中率必须用 `cache_read_tokens` 实测验证，不能只看厂商文档。
 
 > RouteLLM 的省成本前提是**只调用一次模型**；本设计不做「多模型生成再择优」，也不默认开启级联。
@@ -838,7 +843,7 @@ func EffectiveCost(m ModelSpec, u Usage, now time.Time, hitRatio float64) float6
 - **回归集**：保留 200~500 条真实 prompt，定期跑「全强模型基线」与「路由结果」对比。P0 阶段只观测，不设硬承诺。参考口径：RouteLLM 在 MT-Bench 上是质量保持 95%、成本削减 85%，但 MMLU 只有 45%、GSM8K 只有 35%，2026 年独立复现约 31.7%；编程 Agent 流量的任务分布不同，不可照搬。打开复杂度路由的门槛由实测数据决定。`scripts/regression.py` 对回归集逐条跑 `auto` 与 `auto:strong`，盲评后出同口径报表；路由与基线选中同一模型的用例会在报表中单列提示。
 - **质量下限硬约束**（§5.3 第 1 条）是保质量的主要机制；`X-GW-Quality: high` 可强制走 strong 档。
 - **决策日志字段**：`request_id`、时间戳、协议、决策与理由、provider/model、复杂度分、候选中各模型得分与落选原因、`input/output/cache tokens`、TTFT、总耗时、`EffectiveCost`（元）、额度扣减、fallback 次数、缓存命中、usage 是否估算。
-- **Prometheus 指标**：请求数（按协议/虚拟 Key/Agent/模型/档位/状态）、TTFT / 总延迟直方图（按协议/虚拟 Key/Agent）、token 与成本计数器（按虚拟 Key/模型）、缓存命中率、额度余量 gauge、熔断状态、路由决策分布、影子流量与延迟任务计数。配套看板 `deploy/grafana/llmgw-dashboard.json`（6 组 30 面板，顶部按虚拟 Key / Agent / 模型过滤）；`internal/metrics` 的测试校验看板引用的指标名与标签均已注册、且已注册指标都出现在看板中。
+- **Prometheus 指标**：请求数（按协议/虚拟 Key/Agent/模型/档位/状态）、TTFT / 总延迟直方图（按协议/虚拟 Key/Agent）、token 与成本计数器（按虚拟 Key/模型）、缓存命中率、额度余量 gauge、熔断状态、路由决策分布、影子流量与延迟任务计数。配套看板 `deploy/grafana/llmgw-dashboard.json`（6 组 31 面板，顶部按虚拟 Key / Agent / 模型过滤）；`internal/metrics` 的测试通过 `Describe` 枚举全部采集器，校验看板引用的指标名与标签均已注册、且已注册指标都出现在看板中（不能用 `Gather()`：未被观测过的 Vec 不会出现在 Gather 结果里）。
 - **热加载**：`α`、权重、定价、模型池、fallback 链、pin 通过 `SIGHUP`、fsnotify 或 `llmgw config set` 生效，改配置不改代码、不重启丢连接（§10.4）。
 
 ---
