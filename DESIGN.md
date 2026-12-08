@@ -784,6 +784,7 @@ return 1
 - 5 小时窗口会重置，用不完就作废：`pct_remaining` 高时尽量用订阅（边际成本 0）。
 - `pct_remaining` 低且重置还远时，订阅额度应留给高价值请求：`auto:cheap` 走 light 档（M3.1 Flash，消耗速率约为 M4 的十分之一）；复杂度路由解锁后 C0/C1 也走 light 档。
 - `/admin/quota` 提供手动校准（把 `pct_remaining` 设为控制台读数）与冷却清除，写回 Redis 并记审计日志。
+- **同模型按量 Key 切换（已实现，2026-12-08）**：`routing.on_subscription_exhausted: payg` 时，额度闸门拒绝的订阅模型不会被硬过滤，而是带 `payg` 标记保留在候选集（不享受订阅加权、效用按按量成本计算）；执行层跳过订阅预扣，改用该厂商 `payg_key_env` 的 Key，成本按 `pricing` 下的按量价格计入决策日志与成本指标。默认值 `route` 保持原行为（改选其他模型）。启用 payg 时启动校验要求每个订阅模型的厂商都配置 `payg_key_env`、且模型有按量价格；固定模型仍按 `pin.on_quota_exhausted` 处理，不参与 payg。
 
 ---
 
@@ -1035,6 +1036,7 @@ routing:
   weights: { quality: 0.45, cost: 0.25, subscription: 0.20, latency: 0.07, risk: 0.03 }
   fallback: ["MiniMax-M4", "deepseek-v4-pro"]   # 经 §5.3 硬过滤后裁剪；light 档只进 C0/C1 的兜底链
   max_attempts: 2
+  on_subscription_exhausted: route            # route（改选其他模型，默认）| payg（同模型改用按量 Key，§6.5）
 
 cache:
   l1_exact: { enabled: true, ttl: 24h }

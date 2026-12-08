@@ -3,6 +3,7 @@ package router
 import (
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/yourorg/large-model-routing-gateway/internal/config"
@@ -32,6 +33,8 @@ type ModelScore struct {
 	Quality      float64 `json:"quality"`
 	LatencyMS    int64   `json:"latency_ms"`
 	RejectReason string  `json:"reject_reason,omitempty"`
+	// Payg 表示该候选因订阅额度不可用而改用按量 Key。
+	Payg bool `json:"payg,omitempty"`
 }
 
 // constraints 是硬过滤与打分的输入。
@@ -41,6 +44,8 @@ type constraints struct {
 	EstTokens      int
 	ExpectedOutput int
 	MaxCost        float64
+	// PaygFallback 允许订阅额度耗尽的模型改用按量 Key 继续参与（§6.5）。
+	PaygFallback bool
 }
 
 // evaluate 对模型池做硬过滤与效用打分（§5.3 / §5.4）。
@@ -51,22 +56,43 @@ func evaluate(req *ir.Request, cfg *config.Config, c constraints, h Health, q Qu
 
 	w := cfg.Routing.Weights
 	for _, m := range cfg.Models {
-		if reason := hardFilter(m, req, cfg, c, h, q, schedule, now); reason != "" {
-			rejected = append(rejected, ModelScore{
-				Model: m.ID, Provider: m.Provider, Tier: m.Tier, RejectReason: reason,
-			})
-			continue
+		payg := false
+		reason := hardFilter(m, req, cfg, c, h, q, schedule, now)
+		if reason != "" {
+			// 订阅额度不可用但允许同模型按量：保留候选并标记 payg（§6.5）。
+			if c.PaygFallback && isQuotaReason(reason) && paygEligible(m, cfg) {
+				payg = true
+			} else {
+				rejected = append(rejected, ModelScore{
+					Model: m.ID, Provider: m.Provider, Tier: m.Tier, RejectReason: reason,
+				})
+				continue
+			}
 		}
 
 		usage := ir.Usage{InputTokens: c.EstTokens, OutputTokens: c.ExpectedOutput}
-		est, _ := cost.EffectiveCost(m, cfg.Pricing, schedule, now, usage)
+		est, ok := cost.EffectiveCostFor(m, cfg.Pricing, schedule, now, usage, payg)
+		if payg && !ok {
+			rejected = append(rejected, ModelScore{
+				Model: m.ID, Provider: m.Provider, Tier: m.Tier, RejectReason: "按量兜底缺少定价",
+			})
+			continue
+		}
+		if c.MaxCost > 0 && est > c.MaxCost {
+			rejected = append(rejected, ModelScore{
+				Model: m.ID, Provider: m.Provider, Tier: m.Tier,
+				RejectReason: fmt.Sprintf("预估成本 %.4f 超过预算 %.4f", est, c.MaxCost),
+			})
+			continue
+		}
 		latency := time.Duration(0)
 		if h != nil {
 			latency = h.LatencyP95(m.ID)
 		}
 
+		// 按量兜底不再享受订阅加权：它真实产生费用。
 		sub := 0.0
-		if m.Plan != "" {
+		if m.Plan != "" && !payg {
 			sub = 1
 		}
 		utility := w.Quality*m.Quality -
@@ -77,7 +103,7 @@ func evaluate(req *ir.Request, cfg *config.Config, c constraints, h Health, q Qu
 		accepted = append(accepted, ModelScore{
 			Model: m.ID, Provider: m.Provider, Tier: m.Tier,
 			Utility: utility, Cost: est, Quality: m.Quality,
-			LatencyMS: latency.Milliseconds(),
+			LatencyMS: latency.Milliseconds(), Payg: payg,
 		})
 	}
 
@@ -88,6 +114,24 @@ func evaluate(req *ir.Request, cfg *config.Config, c constraints, h Health, q Qu
 		return accepted[i].Utility > accepted[j].Utility
 	})
 	return accepted, rejected
+}
+
+// isQuotaReason 判断硬过滤原因是否来自订阅额度闸门。
+func isQuotaReason(reason string) bool {
+	return strings.HasPrefix(reason, "额度闸门未通过")
+}
+
+// paygEligible 判断订阅模型能否改用按量 Key 继续服务（§6.5）。
+func paygEligible(m config.ModelConfig, cfg *config.Config) bool {
+	if m.Plan == "" || !m.IsEnabled() {
+		return false
+	}
+	p, ok := cfg.Providers[m.Provider]
+	if !ok || p.PaygKeyEnv == "" {
+		return false
+	}
+	_, priced := cfg.Pricing.Models[m.ID]
+	return priced
 }
 
 // hardFilter 按 §5.3 的顺序返回第一个剔除原因；空字符串表示通过。

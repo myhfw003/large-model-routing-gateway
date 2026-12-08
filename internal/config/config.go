@@ -272,6 +272,9 @@ type RoutingConfig struct {
 	Weights     ScoreWeights     `yaml:"weights"`
 	Fallback    []string         `yaml:"fallback"`
 	MaxAttempts int              `yaml:"max_attempts"`
+	// OnSubscriptionExhausted 是订阅额度不可用时的策略（§6.5）：
+	// route（默认，硬过滤掉订阅模型、改选其他模型）| payg（同模型改用按量 Key）。
+	OnSubscriptionExhausted string `yaml:"on_subscription_exhausted"`
 }
 
 // PinConfig 是全局固定模型（§5.7）。

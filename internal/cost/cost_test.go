@@ -168,3 +168,26 @@ func TestNextOffPeakAlwaysPeak(t *testing.T) {
 		t.Errorf("找不到空闲时段时应返回 ok=false，实际 %v", got)
 	}
 }
+
+func TestEffectiveCostForPayg(t *testing.T) {
+	sched := mustSchedule(t, "")
+	pricing := config.PricingConfig{Models: map[string]config.ModelPricing{
+		"MiniMax-M4": {Peak: config.Price{In: 10, Out: 30, CacheHit: 0.5}, Off: config.Price{In: 5, Out: 15, CacheHit: 0.25}},
+	}}
+	sub := config.ModelConfig{ID: "MiniMax-M4", Provider: "minimax", Plan: "plan"}
+	u := ir.Usage{InputTokens: 1_000_000, OutputTokens: 1_000_000}
+
+	// 订阅内边际成本为 0。
+	if v, ok := EffectiveCost(sub, pricing, sched, time.Now(), u); !ok || v != 0 {
+		t.Errorf("订阅模型成本 = %v/%v，期望 0", v, ok)
+	}
+	// 按量兜底按 off 价计费：5 + 15 = 20 元。
+	v, ok := EffectiveCostFor(sub, pricing, sched, time.Now(), u, true)
+	if !ok || v != 20 {
+		t.Errorf("按量成本 = %v/%v，期望 20", v, ok)
+	}
+	// 缺少价格时返回 ok=false。
+	if _, ok := EffectiveCostFor(config.ModelConfig{ID: "nope", Plan: "plan"}, pricing, sched, time.Now(), u, true); ok {
+		t.Error("缺少价格应返回 ok=false")
+	}
+}

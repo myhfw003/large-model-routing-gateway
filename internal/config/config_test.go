@@ -333,3 +333,73 @@ func TestValidateHealth(t *testing.T) {
 		}
 	})
 }
+
+const paygBaseConfig = `
+server:
+  addr: "127.0.0.1:8080"
+  api_keys:
+    - { name: generic, env: GATEWAY_API_KEY }
+providers:
+  minimax:
+    base_url: "https://api.minimax.cn/v1"
+    subscription_key_env: MINIMAX_SUB_KEY
+  deepseek:
+    base_url: "https://api.deepseek.com"
+    api_key_env: DEEPSEEK_API_KEY
+plans:
+  plan:
+    sync: { enabled: true, url: "https://api.minimax.cn/remains", key_env: MINIMAX_SUB_KEY }
+    window: { safety_pct: 3 }
+pricing:
+  peak_hours: "Mon-Fri 09:00-12:00 Asia/Shanghai"
+  models:
+    deepseek-flash: { peak: { in: 1, out: 2, cache_hit: 0.1 }, off: { in: 1, out: 2, cache_hit: 0.1 } }
+models:
+  - { id: M4, provider: minimax, tier: strong, plan: plan, quality: 0.9, context_limit: 1000 }
+  - { id: deepseek-flash, provider: deepseek, tier: light, quality: 0.8, context_limit: 1000 }
+routing:
+  mode: strong_only
+  complexity: { thresholds: { c0: 0.35, c1: 0.7 } }
+  fallback: [deepseek-flash]
+  on_subscription_exhausted: payg
+telemetry:
+  decision_log: "logs/decision.jsonl"
+`
+
+func TestValidateSubscriptionExhaustedPayg(t *testing.T) {
+	// 缺 payg_key_env 与按量价格时，payg 策略必须被拒绝。
+	_, err := Parse([]byte(paygBaseConfig))
+	if err == nil {
+		t.Fatal("缺按量 Key 与价格时应校验失败")
+	}
+	for _, want := range []string{"payg_key_env", "按量价格"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("错误信息缺少 %q: %v", want, err)
+		}
+	}
+
+	// 补齐 payg_key_env 与 M4 的按量价格后应通过。
+	fixed := strings.Replace(paygBaseConfig,
+		`    subscription_key_env: MINIMAX_SUB_KEY`,
+		"    subscription_key_env: MINIMAX_SUB_KEY\n    payg_key_env: MINIMAX_PAYG_KEY", 1)
+	fixed = strings.Replace(fixed,
+		`    deepseek-flash: { peak: { in: 1, out: 2, cache_hit: 0.1 }, off: { in: 1, out: 2, cache_hit: 0.1 } }`,
+		"    deepseek-flash: { peak: { in: 1, out: 2, cache_hit: 0.1 }, off: { in: 1, out: 2, cache_hit: 0.1 } }\n"+
+			"    M4: { peak: { in: 10, out: 30, cache_hit: 0.5 }, off: { in: 5, out: 15, cache_hit: 0.25 } }", 1)
+	cfg := mustParse(t, fixed)
+	if cfg.Routing.OnSubscriptionExhausted != SubscriptionExhaustedPayg {
+		t.Errorf("策略 = %q", cfg.Routing.OnSubscriptionExhausted)
+	}
+
+	// 省略时默认 route。
+	cfg = mustParse(t, strings.Replace(fixed, "  on_subscription_exhausted: payg\n", "", 1))
+	if cfg.Routing.OnSubscriptionExhausted != SubscriptionExhaustedRoute {
+		t.Errorf("默认策略 = %q，期望 route", cfg.Routing.OnSubscriptionExhausted)
+	}
+
+	// 非法取值。
+	_, err = Parse([]byte(strings.Replace(fixed, "on_subscription_exhausted: payg", "on_subscription_exhausted: nope", 1)))
+	if err == nil || !strings.Contains(err.Error(), "on_subscription_exhausted") {
+		t.Errorf("非法取值应报错: %v", err)
+	}
+}

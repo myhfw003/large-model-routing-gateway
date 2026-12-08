@@ -174,19 +174,25 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Reques
 	var used config.ModelConfig
 	var lastErr error
 
-	for _, m := range attemptModels(cfg, decision) {
+	for _, at := range attemptModels(cfg, decision) {
+		m := at.model
 		attempts++
-		res, err := s.reserve(ctx, m, decision.EstimatedTokens, time.Now())
-		if err != nil {
-			lastErr = err
-			continue
+		var res *reservation
+		var err error
+		if !at.payg {
+			// 按量兜底不使用订阅额度，跳过预扣（§6.5）。
+			res, err = s.reserve(ctx, m, decision.EstimatedTokens, time.Now())
+			if err != nil {
+				lastErr = err
+				continue
+			}
 		}
 		if !s.admit(m.ID) {
 			s.releaseReservation(ctx, res)
 			lastErr = breakerOpenError(m.ID)
 			continue
 		}
-		up, err := s.providers.UpstreamFor(m, m.Plan != "")
+		up, err := s.providers.UpstreamFor(m, m.Plan != "" && !at.payg)
 		if err != nil {
 			s.healthRelease(m.ID)
 			s.releaseReservation(ctx, res)
@@ -286,12 +292,18 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 	var lastErr error
 	var res *reservation
 
-	for _, m := range attemptModels(cfg, decision) {
+	for _, at := range attemptModels(cfg, decision) {
+		m := at.model
 		attempts++
-		res, lastErr = s.reserve(streamCtx, m, decision.EstimatedTokens, time.Now())
-		if lastErr != nil {
+		if at.payg {
+			// 按量兜底不使用订阅额度，跳过预扣（§6.5）。
 			res = nil
-			continue
+		} else {
+			res, lastErr = s.reserve(streamCtx, m, decision.EstimatedTokens, time.Now())
+			if lastErr != nil {
+				res = nil
+				continue
+			}
 		}
 		if !s.admit(m.ID) {
 			s.releaseReservation(streamCtx, res)
@@ -299,7 +311,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 			lastErr = breakerOpenError(m.ID)
 			continue
 		}
-		up, err := s.providers.UpstreamFor(m, m.Plan != "")
+		up, err := s.providers.UpstreamFor(m, m.Plan != "" && !at.payg)
 		if err != nil {
 			s.healthRelease(m.ID)
 			s.releaseReservation(streamCtx, res)
@@ -498,16 +510,23 @@ type streamEncoder interface {
 	Close() error
 }
 
+// attempt 是一次上游尝试的目标：模型 + 是否改用按量 Key（§6.5）。
+type attempt struct {
+	model config.ModelConfig
+	payg  bool
+}
+
 // attemptModels 生成「首选 + 兜底链」，并按 max_attempts 截断。
-func attemptModels(cfg *config.Config, decision *router.Decision) []config.ModelConfig {
+// 只有首选可能带 payg 标记；兜底链一律按正常计费方式调用。
+func attemptModels(cfg *config.Config, decision *router.Decision) []attempt {
 	refs := append([]string{decision.Provider + "/" + decision.Model}, decision.Fallback...)
 	max := cfg.Routing.MaxAttempts
 	if max < 1 {
 		max = 1
 	}
-	out := make([]config.ModelConfig, 0, len(refs))
+	out := make([]attempt, 0, len(refs))
 	seen := make(map[string]bool, len(refs))
-	for _, ref := range refs {
+	for i, ref := range refs {
 		p, id, ok := config.ParseRef(ref)
 		if !ok {
 			continue
@@ -517,7 +536,7 @@ func attemptModels(cfg *config.Config, decision *router.Decision) []config.Model
 			continue
 		}
 		seen[m.Ref()] = true
-		out = append(out, m)
+		out = append(out, attempt{model: m, payg: i == 0 && decision.Payg})
 		if len(out) >= max {
 			break
 		}
@@ -533,6 +552,8 @@ func applyActualModel(decision *router.Decision, used config.ModelConfig) {
 	decision.Model = used.ID
 	decision.Provider = used.Provider
 	decision.Tier = used.Tier
+	// 兜底模型不走按量 Key，清除首选的 payg 标记。
+	decision.Payg = false
 	decision.Reason = fmt.Sprintf("%s；首选 %s 失败，已兜底到 %s", decision.Reason, original, used.ID)
 }
 
@@ -607,7 +628,8 @@ func (s *Server) logOutcome(r *http.Request, req *ir.Request, decision *router.D
 	costYuan := 0.0
 	if status == "ok" {
 		if m, ok := cfg.ModelByRef(decision.Provider, decision.Model); ok {
-			if v, ok := cost.EffectiveCost(m, cfg.Pricing, s.engine.Schedule(cfg), now, usage); ok {
+			// payg 请求按按量价格计费，而不是订阅模型的 0（§6.5）。
+			if v, ok := cost.EffectiveCostFor(m, cfg.Pricing, s.engine.Schedule(cfg), now, usage, decision.Payg); ok {
 				costYuan = v
 			}
 		}

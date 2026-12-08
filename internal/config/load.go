@@ -71,6 +71,9 @@ func (c *Config) applyDefaults() {
 	if c.Routing.MaxAttempts == 0 {
 		c.Routing.MaxAttempts = 2
 	}
+	if c.Routing.OnSubscriptionExhausted == "" {
+		c.Routing.OnSubscriptionExhausted = SubscriptionExhaustedRoute
+	}
 
 	a := &c.Admin
 	if a.Addr == "" {

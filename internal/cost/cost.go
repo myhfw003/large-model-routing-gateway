@@ -215,7 +215,15 @@ func PriceFor(p config.ModelPricing, peak bool) config.Price {
 // 按量模型按输入未命中 / 缓存命中 / 输出三段计价，价格单位是元/百万 token。
 // 返回 ok=false 表示模型缺少定价配置。
 func EffectiveCost(m config.ModelConfig, pricing config.PricingConfig, schedule *Schedule, now time.Time, u ir.Usage) (float64, bool) {
-	if m.Plan != "" {
+	return EffectiveCostFor(m, pricing, schedule, now, u, false)
+}
+
+// EffectiveCostFor 按是否走按量 Key 计算成本。
+//
+// 订阅模型额度耗尽后改用按量 Key（§6.5）时 payg=true，此时按 pricing 下的
+// 按量价格计费，而不是记 0。按量模型忽略 payg。
+func EffectiveCostFor(m config.ModelConfig, pricing config.PricingConfig, schedule *Schedule, now time.Time, u ir.Usage, payg bool) (float64, bool) {
+	if m.Plan != "" && !payg {
 		return 0, true
 	}
 	p, ok := pricing.Models[m.ID]

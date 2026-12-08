@@ -34,6 +34,8 @@ type Decision struct {
 	// 稳定前缀校验结论（§7）：first | stable | changed；PrefixBreak 是变化原因。
 	PrefixState string `json:"prefix_state,omitempty"`
 	PrefixBreak string `json:"prefix_break,omitempty"`
+	// Payg 表示订阅额度不可用，本次改用同模型的按量 Key（§6.5）。
+	Payg bool `json:"payg,omitempty"`
 }
 
 // Engine 是无状态路由引擎的实现；唯一缓存是解析后的峰谷时段表。
@@ -142,7 +144,10 @@ func (e *Engine) decideAuto(req *ir.Request, cfg *config.Config, h Health, q Quo
 	schedule *cost.Schedule, now time.Time, est, exp int) (*Decision, error) {
 
 	cx := ScoreComplexity(req, cfg, est)
-	c := constraints{EstTokens: est, ExpectedOutput: exp, MaxCost: req.Hints.MaxCost}
+	c := constraints{
+		EstTokens: est, ExpectedOutput: exp, MaxCost: req.Hints.MaxCost,
+		PaygFallback: cfg.Routing.OnSubscriptionExhausted == config.SubscriptionExhaustedPayg,
+	}
 
 	mode := cfg.Routing.Mode
 	switch req.Model {
@@ -192,7 +197,9 @@ func (e *Engine) decideAuto(req *ir.Request, cfg *config.Config, h Health, q Quo
 
 	reason := fmt.Sprintf("%s（%s）utility=%.3f，质量 %.2f，预估成本 %.4f 元",
 		chosen.Model, chosen.Tier, chosen.Utility, chosen.Quality, chosen.Cost)
-	if m.Plan != "" {
+	if chosen.Payg {
+		reason += fmt.Sprintf("；订阅额度不可用，改用同模型按量 Key，预估成本 %.6f 元", chosen.Cost)
+	} else if m.Plan != "" {
 		reason += "，订阅额度内边际成本 0"
 	}
 	if mode == config.ModeComplexity {
@@ -210,6 +217,7 @@ func (e *Engine) decideAuto(req *ir.Request, cfg *config.Config, h Health, q Quo
 		Fallback:        fallbackRefs(cfg, accepted, chosen.Model),
 		EstimatedCost:   chosen.Cost,
 		EstimatedTokens: est,
+		Payg:            chosen.Payg,
 	}, nil
 }
 

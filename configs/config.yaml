@@ -178,6 +178,8 @@ routing:
   weights: { quality: 0.45, cost: 0.25, subscription: 0.20, latency: 0.07, risk: 0.03 }
   fallback: ["MiniMax-M4", "deepseek-v4-pro"]   # 经 §5.3 硬过滤后裁剪；light 档只进 C0/C1 的兜底链
   max_attempts: 2
+  on_subscription_exhausted: route   # route（默认，改选其他模型）| payg（同模型改用按量 Key）
+                                     # payg 要求厂商配置 payg_key_env，且订阅模型在 pricing 下有按量价格
 
 cache:
   l1_exact: { enabled: true, ttl: 24h }

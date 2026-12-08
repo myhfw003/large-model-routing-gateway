@@ -31,6 +31,8 @@ MiniMax / DeepSeek 模型池中选择模型；管理面只有 CLI + loopback 管
   时只记元数据与哈希
 - 订阅额度三层：官方 `remains` 快照同步、百分比闸门、在途预扣 + 结算/回滚、
   EWMA 在线校准、额度耗尽冷却；Redis Lua 原子预扣，未配置 Redis 时退回进程内存储
+- 额度耗尽策略：`routing.on_subscription_exhausted: payg` 时保持模型不变、改用该厂商的
+  按量 Key（跳过订阅预扣，按 `pricing` 下的按量价格计费）；默认 `route` 改选其他模型
 - 熔断与健康：连续失败、连续首包超时、滑动窗口失败率（默认关闭，可配）三类信号；
   熔断到期进入半开，只放行一个探测请求，其余请求走兜底链；探测失败立即重新熔断，
   探测超时自动释放名额；参数见 `health.*`，全部热生效
@@ -70,10 +72,9 @@ MiniMax / DeepSeek 模型池中选择模型；管理面只有 CLI + loopback 管
   - 基线 `config.yaml` ⊕ `data/overrides.yaml` 分层，原子写入，校验失败回滚，审计日志
 - SIGHUP 与 CLI 共用的热加载（需重启项不被热采纳）
 
-**尚未实现**（按 DESIGN 路线图）：
+**尚未实现**（按 DESIGN 路线图，均为 P2）：
 
-- P2 L2 语义缓存、分类器路由、级联升级（见下）
-- 额度耗尽后的同模型按量 Key 切换（当前按 DESIGN §5.3/§6.5 由路由改选按量模型）
+- L2 语义缓存、分类器路由、级联升级
 
 ## 构建与运行
 
@@ -155,6 +156,27 @@ wire_api = "responses"
 ```
 
 `llmgw agent snippet codex` 会按当前监听地址生成同样片段。
+
+## 额度耗尽策略
+
+订阅额度不可用时默认由路由改选其他模型。希望保持模型不变时改为按量 Key：
+
+```yaml
+routing:
+  on_subscription_exhausted: payg
+providers:
+  minimax:
+    subscription_key_env: MINIMAX_SUB_KEY
+    payg_key_env: MINIMAX_PAYG_KEY
+pricing:
+  models:
+    MiniMax-M4: { peak: { in: 10, out: 30, cache_hit: 0.5 }, off: { in: 5, out: 15, cache_hit: 0.25 } }
+```
+
+启动校验会要求：每个订阅模型所属厂商都配置 `payg_key_env`，且该模型在 `pricing` 下有
+按量价格；缺任何一项都拒绝启动，避免额度耗尽时静默按 0 成本计账。启用后，额度闸门
+拒绝的订阅模型会带 `payg` 标记保留在候选集里，执行时跳过订阅预扣、改用按量 Key，
+决策头 `X-GW-Decision` 与决策日志记录 `payg: true`，成本按按量价格计算。
 
 ## 分时段调度
 
@@ -340,6 +362,10 @@ internal/usage/        SQLite 用量明细（异步批量写入与保留期清�
 - SQLite 使用 WAL，运行时同目录会出现 `usage.db-wal` / `usage.db-shm` 文件，属正常现象。
 - `request_id` 为主键：同一请求先记成功再记失败时会覆盖，只保留最后一条。
 - 缓存命中的记录 `prefix_state` 为空：命中不经过上游，不复用原始请求的前缀结论。
+- `payg` 兜底只作用于自动路由的首选模型；固定模型仍按 `pin.on_quota_exhausted`
+  的 `fail` / `fallback` 处理，兜底模型也不走按量 Key。
+- `payg` 模式下按量调用不占用订阅在途额度，也不计入 `llmgw_quota_remaining_percent`；
+  费用体现在成本指标与决策日志。
 - 指标带 client 维度后时间序列基数随虚拟 Key 数量增长；建议每个 Agent 一个虚拟 Key，
   不需要的 Key 不要配置。
 - 熔断器状态保存在进程内存，重启后清零；多进程部署时各进程独立判定。

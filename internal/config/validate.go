@@ -22,6 +22,14 @@ const (
 	TierLight  = "light"
 )
 
+// 订阅额度不可用时的策略。
+const (
+	// SubscriptionExhaustedRoute 硬过滤掉订阅模型，由路由改选其他模型（默认）。
+	SubscriptionExhaustedRoute = "route"
+	// SubscriptionExhaustedPayg 同模型改用按量 Key，保持模型不变。
+	SubscriptionExhaustedPayg = "payg"
+)
+
 // 未知模型名的处理方式。
 const (
 	UnknownRoute       = "route"
@@ -173,6 +181,26 @@ func (c *Config) Validate() error {
 	for _, id := range c.Routing.Fallback {
 		if _, ok := c.ModelByID(id); !ok {
 			add("routing.fallback 中的 %q 不在模型池里", id)
+		}
+	}
+	switch c.Routing.OnSubscriptionExhausted {
+	case "", SubscriptionExhaustedRoute, SubscriptionExhaustedPayg:
+	default:
+		add("routing.on_subscription_exhausted 必须是 %q 或 %q",
+			SubscriptionExhaustedRoute, SubscriptionExhaustedPayg)
+	}
+	if c.Routing.OnSubscriptionExhausted == SubscriptionExhaustedPayg {
+		for _, m := range c.Models {
+			if m.Plan == "" {
+				continue
+			}
+			p := c.Providers[m.Provider]
+			if p.PaygKeyEnv == "" {
+				add("routing.on_subscription_exhausted=payg 时，订阅模型 %q 的厂商缺 payg_key_env", m.Ref())
+			}
+			if _, ok := c.Pricing.Models[m.ID]; !ok {
+				add("routing.on_subscription_exhausted=payg 时，订阅模型 %q 必须在 pricing 下配置按量价格", m.Ref())
+			}
 		}
 	}
 

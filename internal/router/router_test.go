@@ -1,6 +1,7 @@
 package router
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -404,5 +405,90 @@ func TestEngineBudgetFilter(t *testing.T) {
 	d, err := NewEngine().Decide(req, cfg, nil, nil, time.Now())
 	if err == nil || !strings.Contains(err.Error(), CodeNoCandidate) {
 		t.Fatalf("预算过小时应无候选，实际 decision=%+v err=%v", d, err)
+	}
+}
+
+// denySubscriptionQuota 模拟订阅额度闸门拒绝：所有带 Plan 的模型都不可用。
+type denySubscriptionQuota struct{}
+
+func (denySubscriptionQuota) Allowed(m config.ModelConfig, _ int, _ time.Time) (bool, string) {
+	if m.Plan != "" {
+		return false, "尚无官方余量快照"
+	}
+	return true, ""
+}
+
+// paygTestConfig 只保留一个订阅模型，并配置按量 Key 与按量价格。
+func paygTestConfig() *config.Config {
+	cfg := testConfig()
+	cfg.Models = []config.ModelConfig{{
+		ID: "MiniMax-M4", Provider: "minimax", Tier: config.TierStrong,
+		Plan: "minimax_tokenplan_max", Quality: 0.92,
+		Capabilities: []string{"reasoning", "code", "tools", "json"},
+		ContextLimit: 1_000_000, MaxOutput: 262_144,
+	}}
+	cfg.Providers["minimax"] = config.ProviderConfig{
+		BaseURL:            "https://api.minimax.cn/v1",
+		SubscriptionKeyEnv: "MINIMAX_SUB_KEY",
+		PaygKeyEnv:         "MINIMAX_PAYG_KEY",
+	}
+	cfg.Pricing.Models["MiniMax-M4"] = config.ModelPricing{
+		Peak: config.Price{In: 10, Out: 30, CacheHit: 0.5},
+		Off:  config.Price{In: 5, Out: 15, CacheHit: 0.25},
+	}
+	cfg.Routing.Fallback = nil
+	return cfg
+}
+
+func TestSubscriptionExhaustedPayg(t *testing.T) {
+	cfg := paygTestConfig()
+	cfg.Routing.OnSubscriptionExhausted = config.SubscriptionExhaustedPayg
+
+	req := simpleRequest(ir.AliasAutoStrong)
+	d, err := NewEngine().Decide(req, cfg, nil, denySubscriptionQuota{}, time.Now())
+	if err != nil {
+		t.Fatalf("Decide: %v", err)
+	}
+	if d.Model != "MiniMax-M4" || d.Provider != "minimax" {
+		t.Errorf("应保持模型不变，实际 %s/%s", d.Provider, d.Model)
+	}
+	if !d.Payg {
+		t.Error("应标记 Payg")
+	}
+	if d.EstimatedCost <= 0 {
+		t.Errorf("按量兜底应产生成本，实际 %v", d.EstimatedCost)
+	}
+	if !strings.Contains(d.Reason, "按量 Key") {
+		t.Errorf("决策原因应说明按量切换: %s", d.Reason)
+	}
+	for _, s := range d.Scores {
+		if s.Model == "MiniMax-M4" && !s.Payg {
+			t.Error("候选得分应标记 Payg")
+		}
+	}
+}
+
+func TestSubscriptionExhaustedRouteByDefault(t *testing.T) {
+	cfg := paygTestConfig()
+	cfg.Routing.OnSubscriptionExhausted = config.SubscriptionExhaustedRoute
+
+	_, err := NewEngine().Decide(simpleRequest(ir.AliasAutoStrong), cfg, nil, denySubscriptionQuota{}, time.Now())
+	if err == nil {
+		t.Fatal("默认策略下订阅额度耗尽应没有候选")
+	}
+	var re *Error
+	if !errors.As(err, &re) || re.Code != CodeNoCandidate {
+		t.Fatalf("错误 = %v，期望 %s", err, CodeNoCandidate)
+	}
+}
+
+func TestSubscriptionExhaustedPaygNeedsPricing(t *testing.T) {
+	cfg := paygTestConfig()
+	cfg.Routing.OnSubscriptionExhausted = config.SubscriptionExhaustedPayg
+	delete(cfg.Pricing.Models, "MiniMax-M4") // 缺按量价格时不得兜底
+
+	_, err := NewEngine().Decide(simpleRequest(ir.AliasAutoStrong), cfg, nil, denySubscriptionQuota{}, time.Now())
+	if err == nil {
+		t.Fatal("缺少按量价格时不应接受 payg 候选")
 	}
 }
