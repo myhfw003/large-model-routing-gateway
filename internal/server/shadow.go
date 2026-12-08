@@ -298,7 +298,7 @@ func (s *Server) runShadow(job *shadowJob) {
 	default:
 		s.shadowStats.primaryErrors.Add(1)
 	}
-	s.metrics.ObserveShadow(rec.Status, rec.PrimaryModel, rec.ShadowModel, rec.Shadow.Cost, rec.ShadowProvider)
+	s.metrics.ObserveShadow(rec.Client, rec.Status, rec.PrimaryModel, rec.ShadowModel, rec.Shadow.Cost, rec.ShadowProvider)
 }
 
 // callShadow 调用影子基线模型。额度预扣与结算和主链路一致，失败时全额回滚。

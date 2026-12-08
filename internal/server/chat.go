@@ -601,11 +601,12 @@ func (s *Server) logOutcome(r *http.Request, req *ir.Request, decision *router.D
 		log.Printf("写决策日志失败: %v", err)
 	}
 	if s.metrics != nil {
-		s.metrics.ObserveRequest(req.Protocol, req.AgentProfile, decision.Model, decision.Tier,
+		client := clientName(r)
+		s.metrics.ObserveRequest(req.Protocol, client, req.AgentProfile, decision.Model, decision.Tier,
 			status, time.Since(started), ttft)
 		if status == "ok" {
-			s.metrics.ObserveUsage(decision.Model, usage)
-			s.metrics.ObserveCost(decision.Model, decision.Provider, costYuan)
+			s.metrics.ObserveUsage(client, decision.Model, usage)
+			s.metrics.ObserveCost(client, decision.Model, decision.Provider, costYuan)
 		}
 	}
 }

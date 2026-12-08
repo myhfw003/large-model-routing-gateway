@@ -34,24 +34,24 @@ func New() *Metrics {
 		reg: prometheus.NewRegistry(),
 		requests: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "llmgw_requests_total", Help: "请求数（按协议/Agent/模型/状态）",
-		}, []string{"protocol", "agent", "model", "tier", "status"}),
+		}, []string{"protocol", "client", "agent", "model", "tier", "status"}),
 		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name: "llmgw_request_duration_seconds", Help: "请求总耗时",
 			Buckets: prometheus.DefBuckets,
-		}, []string{"protocol", "agent"}),
+		}, []string{"protocol", "client", "agent"}),
 		ttft: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name: "llmgw_ttft_seconds", Help: "流式首包耗时",
 			Buckets: []float64{0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30},
 		}, []string{"model"}),
 		tokens: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "llmgw_tokens_total", Help: "token 用量",
-		}, []string{"model", "type"}),
+		}, []string{"client", "model", "type"}),
 		cost: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "llmgw_cost_yuan_total", Help: "成本（元）",
-		}, []string{"model", "provider"}),
+		}, []string{"client", "model", "provider"}),
 		cacheHits: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "llmgw_cache_hits_total", Help: "L1 缓存命中数",
-		}, []string{"protocol"}),
+		}, []string{"client", "protocol"}),
 		quota: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "llmgw_quota_remaining_percent", Help: "订阅窗口剩余百分比",
 		}, []string{"plan"}),
@@ -66,7 +66,7 @@ func New() *Metrics {
 		}, []string{"reason"}),
 		shadowCost: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "llmgw_shadow_cost_yuan_total", Help: "影子调用额外成本（元）",
-		}, []string{"model", "provider"}),
+		}, []string{"client", "model", "provider"}),
 		deferred: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "llmgw_deferred_tasks_total", Help: "分时段调度任务数（按状态）",
 		}, []string{"status"}),
@@ -81,42 +81,42 @@ func (m *Metrics) Handler() http.Handler {
 	return promhttp.HandlerFor(m.reg, promhttp.HandlerOpts{})
 }
 
-// ObserveRequest 记录一次请求结果。
-func (m *Metrics) ObserveRequest(protocol, agent, model, tier, status string, dur, ttftDur time.Duration) {
+// ObserveRequest 记录一次请求结果。client 是虚拟 Key 名称，用于按 Agent 与租户归因（§8）。
+func (m *Metrics) ObserveRequest(protocol, client, agent, model, tier, status string, dur, ttftDur time.Duration) {
 	if m == nil {
 		return
 	}
-	m.requests.WithLabelValues(protocol, agent, model, tier, status).Inc()
-	m.duration.WithLabelValues(protocol, agent).Observe(dur.Seconds())
+	m.requests.WithLabelValues(protocol, client, agent, model, tier, status).Inc()
+	m.duration.WithLabelValues(protocol, client, agent).Observe(dur.Seconds())
 	if ttftDur > 0 {
 		m.ttft.WithLabelValues(model).Observe(ttftDur.Seconds())
 	}
 }
 
 // ObserveUsage 记录 token 用量。
-func (m *Metrics) ObserveUsage(model string, u ir.Usage) {
+func (m *Metrics) ObserveUsage(client, model string, u ir.Usage) {
 	if m == nil {
 		return
 	}
-	m.tokens.WithLabelValues(model, "input").Add(float64(u.InputTokens))
-	m.tokens.WithLabelValues(model, "output").Add(float64(u.OutputTokens))
-	m.tokens.WithLabelValues(model, "cache_read").Add(float64(u.CacheReadTokens))
+	m.tokens.WithLabelValues(client, model, "input").Add(float64(u.InputTokens))
+	m.tokens.WithLabelValues(client, model, "output").Add(float64(u.OutputTokens))
+	m.tokens.WithLabelValues(client, model, "cache_read").Add(float64(u.CacheReadTokens))
 }
 
 // ObserveCost 记录成本。
-func (m *Metrics) ObserveCost(model, provider string, yuan float64) {
+func (m *Metrics) ObserveCost(client, model, provider string, yuan float64) {
 	if m == nil || yuan <= 0 {
 		return
 	}
-	m.cost.WithLabelValues(model, provider).Add(yuan)
+	m.cost.WithLabelValues(client, model, provider).Add(yuan)
 }
 
 // CacheHit 记录缓存命中。
-func (m *Metrics) CacheHit(protocol string) {
+func (m *Metrics) CacheHit(client, protocol string) {
 	if m == nil {
 		return
 	}
-	m.cacheHits.WithLabelValues(protocol).Inc()
+	m.cacheHits.WithLabelValues(client, protocol).Inc()
 }
 
 // SetQuota 设置额度 gauge。
@@ -156,12 +156,12 @@ func (m *Metrics) DeferredTask(status string) {
 }
 
 // ObserveShadow 记录一次影子对比的结果与额外成本。
-func (m *Metrics) ObserveShadow(status, primaryModel, shadowModel string, yuan float64, provider string) {
+func (m *Metrics) ObserveShadow(client, status, primaryModel, shadowModel string, yuan float64, provider string) {
 	if m == nil {
 		return
 	}
 	m.shadowRuns.WithLabelValues(status, primaryModel, shadowModel).Inc()
 	if yuan > 0 {
-		m.shadowCost.WithLabelValues(shadowModel, provider).Add(yuan)
+		m.shadowCost.WithLabelValues(client, shadowModel, provider).Add(yuan)
 	}
 }

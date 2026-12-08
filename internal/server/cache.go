@@ -42,8 +42,9 @@ func (s *Server) logCacheHit(r *http.Request, req *ir.Request, decision router.D
 		log.Printf("写决策日志失败: %v", err)
 	}
 	if s.metrics != nil {
-		s.metrics.CacheHit(req.Protocol)
-		s.metrics.ObserveRequest(req.Protocol, req.AgentProfile, decision.Model, decision.Tier,
+		client := clientName(r)
+		s.metrics.CacheHit(client, req.Protocol)
+		s.metrics.ObserveRequest(req.Protocol, client, req.AgentProfile, decision.Model, decision.Tier,
 			"ok", time.Since(started), 0)
 	}
 }

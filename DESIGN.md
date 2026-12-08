@@ -838,7 +838,7 @@ func EffectiveCost(m ModelSpec, u Usage, now time.Time, hitRatio float64) float6
 - **回归集**：保留 200~500 条真实 prompt，定期跑「全强模型基线」与「路由结果」对比。P0 阶段只观测，不设硬承诺。参考口径：RouteLLM 在 MT-Bench 上是质量保持 95%、成本削减 85%，但 MMLU 只有 45%、GSM8K 只有 35%，2026 年独立复现约 31.7%；编程 Agent 流量的任务分布不同，不可照搬。打开复杂度路由的门槛由实测数据决定。`scripts/regression.py` 对回归集逐条跑 `auto` 与 `auto:strong`，盲评后出同口径报表；路由与基线选中同一模型的用例会在报表中单列提示。
 - **质量下限硬约束**（§5.3 第 1 条）是保质量的主要机制；`X-GW-Quality: high` 可强制走 strong 档。
 - **决策日志字段**：`request_id`、时间戳、协议、决策与理由、provider/model、复杂度分、候选中各模型得分与落选原因、`input/output/cache tokens`、TTFT、总耗时、`EffectiveCost`（元）、额度扣减、fallback 次数、缓存命中、usage 是否估算。
-- **Prometheus 指标**：请求数（按协议/模型/档位）、TTFT / 总延迟直方图、token 与成本计数器、缓存命中率、额度余量 gauge、熔断状态、路由决策分布。
+- **Prometheus 指标**：请求数（按协议/虚拟 Key/Agent/模型/档位/状态）、TTFT / 总延迟直方图（按协议/虚拟 Key/Agent）、token 与成本计数器（按虚拟 Key/模型）、缓存命中率、额度余量 gauge、熔断状态、路由决策分布、影子流量与延迟任务计数。配套看板 `deploy/grafana/llmgw-dashboard.json`（6 组 30 面板，顶部按虚拟 Key / Agent / 模型过滤）；`internal/metrics` 的测试校验看板引用的指标名与标签均已注册、且已注册指标都出现在看板中。
 - **热加载**：`α`、权重、定价、模型池、fallback 链、pin 通过 `SIGHUP`、fsnotify 或 `llmgw config set` 生效，改配置不改代码、不重启丢连接（§10.4）。
 
 ---

@@ -15,8 +15,8 @@ MiniMax / DeepSeek 模型池中选择模型；管理面只有 CLI + loopback 管
   裁剪动作写入决策日志 `absorbed`
 - 决策日志记录 `prefix_hash` 与 `absorbed`，可对照上游 `cache_read_tokens` 验证稳定前缀
 - Prometheus 指标：请求数/耗时/TTFT、token、成本、缓存命中、额度余量、熔断状态、
-  影子流量（`llmgw_shadow_*`）、延迟任务（`llmgw_deferred_tasks_total`），
-  独立监听 `telemetry.metrics_addr`（默认 `:9090`）
+  影子流量（`llmgw_shadow_*`）、延迟任务（`llmgw_deferred_tasks_total`），均带 client（虚拟 Key）
+  与 agent 维度，独立监听 `telemetry.metrics_addr`（默认 `:9090`）；配套 Grafana 看板见下
 - 分时段调度：高峰期带 `X-GW-Deferrable: true` 的非流式请求入队并返回 202 + 任务 ID，
   空闲时段执行，`GET /v1/tasks/{id}` 轮询结果；队列 Redis 持久化，结果按 client 隔离
 - 影子流量：主路由落到非 strong 档且非固定模型时，按 `telemetry.shadow_traffic_ratio`
@@ -61,7 +61,7 @@ MiniMax / DeepSeek 模型池中选择模型；管理面只有 CLI + loopback 管
 
 **尚未实现**（按 DESIGN 路线图）：
 
-- P1 SQLite 用量明细、Prometheus 看板（含 client 维度）
+- P1 SQLite 用量明细（DESIGN §16 第 5 条仍未定：是否需要长期落库）
 - P2 L2 语义缓存、分类器路由、级联升级
 - 额度耗尽后的同模型按量 Key 切换（当前按 DESIGN §5.3/§6.5 由路由改选按量模型）
 
@@ -172,6 +172,18 @@ curl -sS http://127.0.0.1:8080/v1/tasks/task_xxx \
 - 排队阶段不调用上游、不预扣额度；执行时走完整的路由、额度与日志链路。
 - 任务按虚拟 Key 隔离，其他 Key 轮询返回 404；结果保留 `scheduling.task_ttl`。
 
+## Prometheus 看板
+
+`deploy/grafana/llmgw-dashboard.json` 是随仓库交付的 Grafana 看板（需要 Grafana 10+）：
+
+1. 先让 Prometheus 抓取网关的 `telemetry.metrics_addr`（默认 `:9090`）的 `/metrics`。
+2. Grafana → Dashboards → New → Import → 上传该 JSON，选择 Prometheus 数据源。
+
+看板含 6 组共 30 个面板：概览、流量分布、延迟、Token 与成本、额度与健康、影子流量与
+分时段调度；顶部可按虚拟 Key / Agent / 模型过滤。`internal/metrics` 的测试会校验看板
+引用的每个指标名与标签都在代码中注册，且每个已注册指标都出现在看板里，新增指标漏改
+看板时 `go test` 会失败。
+
 ## 质量回归脚本
 
 `scripts/` 下三个 Python 脚本只依赖标准库，通过网关自身的 `/v1/chat/completions` 调用，
@@ -227,6 +239,7 @@ llmgw quota cooldown clear               # 清除额度耗尽冷却
 ```
 cmd/llmgw/             serve / version / doctor / 管理 CLI
 scripts/                质量回归脚本（shadow_report / regression / gwjudge）
+deploy/grafana/         Grafana 看板 JSON
 internal/config/       配置加载、校验、分层 overrides、原子快照
 internal/identity/     虚拟 Key 与认证头归一化
 internal/protocol/ir/  统一内部表示
@@ -280,3 +293,5 @@ internal/telemetry/    决策日志、影子对比日志、JSONL 写入
 - Responses 协议的延迟任务在空闲时段重新解码，`previous_response_id` 按执行时刻的
   会话状态展开；会话已过期时该任务返回 400 并作为结果保存。
 - 延迟任务执行结果完整保存在队列后端（含响应体），大响应会占用 Redis 内存。
+- 指标带 client 维度后时间序列基数随虚拟 Key 数量增长；建议每个 Agent 一个虚拟 Key，
+  不需要的 Key 不要配置。
