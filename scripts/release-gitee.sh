@@ -90,9 +90,23 @@ if [[ -z "${BODY// /}" ]]; then
   BODY="llmgw $TAG 发布。各平台二进制见下方附件，校验和见 *_checksums.txt。"
 fi
 
+# 从 Release JSON 中精确取顶层 id。
+# 注意：不能用 sed 正则抓 "id"，响应里 author.id（账号 id）也匹配，
+# 且 author 排在 id 之前，贪婪匹配会抓错导致上传附件 404。
+json_id() {
+  python3 -I -c 'import json,sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+v = d.get("id") if isinstance(d, dict) else None
+if isinstance(v, int):
+    print(v)' 2>/dev/null || true
+}
+
 # 若同名发行版已存在则复用，避免重复创建失败。
 release_id="$(curl -fsS -H "Authorization: token $GITEE_TOKEN" \
-  "$API/repos/$OWNER/$REPO/releases/tags/$TAG" 2>/dev/null | sed -n 's/.*"id":\([0-9]\{1,\}\).*/\1/p' | head -1 || true)"
+  "$API/repos/$OWNER/$REPO/releases/tags/$TAG" 2>/dev/null | json_id || true)"
 
 if [[ -z "$release_id" ]]; then
   echo "创建发行版 ..."
@@ -101,7 +115,7 @@ if [[ -z "$release_id" ]]; then
     -d "$(printf '{"tag_name":"%s","name":"%s","body":"%s","target_commitish":"master","prerelease":false}' \
       "$TAG" "$TAG" "$(printf '%s' "$BODY" | sed 's/\\/\\\\/g; s/"/\\"/g' | awk '{printf "%s\\n", $0}' | sed 's/\\n$//')")" \
     "$API/repos/$OWNER/$REPO/releases")"
-  release_id="$(printf '%s' "$resp" | sed -n 's/.*"id":\([0-9]\{1,\}\).*/\1/p' | head -1)"
+  release_id="$(printf '%s' "$resp" | json_id)"
   if [[ -z "$release_id" ]]; then
     echo "错误: 创建发行版失败，响应: $resp" >&2
     exit 1
