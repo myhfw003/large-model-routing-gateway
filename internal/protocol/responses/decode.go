@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"strings"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
+	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
 )
 
 // Decoded 是 Responses 请求的解码结果，附带会话语义所需的元数据。

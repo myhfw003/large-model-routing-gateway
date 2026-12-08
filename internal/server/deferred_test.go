@@ -9,12 +9,12 @@ import (
 	"testing"
 	"time"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/health"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/identity"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/responses"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/provider"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/tasks"
+	"github.com/myhfw003/large-model-routing-gateway/internal/config"
+	"github.com/myhfw003/large-model-routing-gateway/internal/health"
+	"github.com/myhfw003/large-model-routing-gateway/internal/identity"
+	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/responses"
+	"github.com/myhfw003/large-model-routing-gateway/internal/provider"
+	"github.com/myhfw003/large-model-routing-gateway/internal/tasks"
 )
 
 // deferredConfig 是分时段调度的测试配置：高峰时段覆盖整天，便于用 srv.now 控制峰谷。

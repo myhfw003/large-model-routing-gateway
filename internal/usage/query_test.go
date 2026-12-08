@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/telemetry"
+	"github.com/myhfw003/large-model-routing-gateway/internal/telemetry"
 )
 
 func TestSummaryByModel(t *testing.T) {

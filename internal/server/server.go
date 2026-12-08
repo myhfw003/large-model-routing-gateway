@@ -12,19 +12,19 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/agent"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/cache"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/health"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/identity"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/limit"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/metrics"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/responses"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/provider"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/quota"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/router"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/tasks"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/telemetry"
+	"github.com/myhfw003/large-model-routing-gateway/internal/agent"
+	"github.com/myhfw003/large-model-routing-gateway/internal/cache"
+	"github.com/myhfw003/large-model-routing-gateway/internal/config"
+	"github.com/myhfw003/large-model-routing-gateway/internal/health"
+	"github.com/myhfw003/large-model-routing-gateway/internal/identity"
+	"github.com/myhfw003/large-model-routing-gateway/internal/limit"
+	"github.com/myhfw003/large-model-routing-gateway/internal/metrics"
+	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/responses"
+	"github.com/myhfw003/large-model-routing-gateway/internal/provider"
+	"github.com/myhfw003/large-model-routing-gateway/internal/quota"
+	"github.com/myhfw003/large-model-routing-gateway/internal/router"
+	"github.com/myhfw003/large-model-routing-gateway/internal/tasks"
+	"github.com/myhfw003/large-model-routing-gateway/internal/telemetry"
 )
 
 // UsageRecorder 是用量明细落库的最小接口；nil 表示不落库（§3.3）。

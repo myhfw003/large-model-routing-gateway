@@ -6,7 +6,7 @@ package agent
 import (
 	"strings"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
+	"github.com/myhfw003/large-model-routing-gateway/internal/config"
 )
 
 // Registry 持有配置中的所有 Agent Profile。

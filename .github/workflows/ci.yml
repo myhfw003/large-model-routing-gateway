@@ -2,24 +2,58 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    branches: [main]
   pull_request:
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    # Redis 服务让 internal/quota、internal/tasks 的 Redis 集成测试真正跑起来
+    # （未设置 REDIS_TEST_ADDR 时它们会 t.Skip，额度预扣 / 会话状态 / 延迟任务
+    # 这三条路径就从未被自动化验证过）。
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-go@v5
         with:
-          go-version: stable
+          # 钉住 go.mod 要求的版本（go 1.27.4），不用 stable 以免上游回退时流水线失败。
+          go-version: '1.27.4'
+          cache: true
 
       - name: 拉取依赖
         run: go mod download
+
+      - name: 格式检查
+        run: |
+          unformatted="$(gofmt -l . | grep -v '^vendor/' || true)"
+          if [ -n "$unformatted" ]; then
+            echo "以下文件未格式化："
+            echo "$unformatted"
+            exit 1
+          fi
 
       - name: 静态检查
         run: go vet ./...
 
       - name: 单元测试
         run: go test ./...
+
+      - name: 竞态检测
+        # DESIGN §12 要求 `go test -race ./...` 必跑。
+        run: go test -race ./...
+
+      - name: Redis 集成测试
+        env:
+          REDIS_TEST_ADDR: 127.0.0.1:6379
+        run: go test -race -count=1 -v ./internal/quota ./internal/tasks

@@ -10,8 +10,8 @@ import (
 	"encoding/json"
 	"time"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/router"
+	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
+	"github.com/myhfw003/large-model-routing-gateway/internal/router"
 )
 
 // Entry 是缓存的完整响应，决策也一并保存以便回放。

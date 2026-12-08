@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
+	"github.com/myhfw003/large-model-routing-gateway/internal/config"
+	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
 )
 
 // Schedule 是高峰时段定义，例如

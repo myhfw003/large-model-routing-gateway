@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/quota"
+	"github.com/myhfw003/large-model-routing-gateway/internal/config"
+	"github.com/myhfw003/large-model-routing-gateway/internal/quota"
 )
 
 func quotaConfig(upstreamURL string) *config.Config {

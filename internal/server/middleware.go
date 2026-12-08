@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/identity"
+	"github.com/myhfw003/large-model-routing-gateway/internal/identity"
 )
 
 type ctxKey int

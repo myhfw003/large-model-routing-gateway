@@ -1,8 +1,8 @@
 package router
 
 import (
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
+	"github.com/myhfw003/large-model-routing-gateway/internal/config"
+	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
 )
 
 // 固定模型来源（§5.7），同时用于决策日志与可解释性。

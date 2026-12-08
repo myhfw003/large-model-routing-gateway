@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
+	"github.com/myhfw003/large-model-routing-gateway/internal/config"
 )
 
 // Snapshot 是官方余量接口的一次快照。

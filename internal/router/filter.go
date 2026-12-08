@@ -6,9 +6,9 @@ import (
 	"strings"
 	"time"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/cost"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
+	"github.com/myhfw003/large-model-routing-gateway/internal/config"
+	"github.com/myhfw003/large-model-routing-gateway/internal/cost"
+	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
 )
 
 // Health 是路由过滤所需的健康状态视图。

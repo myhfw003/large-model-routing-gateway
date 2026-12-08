@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
+	"github.com/myhfw003/large-model-routing-gateway/internal/config"
 )
 
 // Upstream 是一次上游调用的目标。

@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
+	"github.com/myhfw003/large-model-routing-gateway/internal/config"
 )
 
 // defaultAdminConfigPath 是 CLI 侧自动发现管理连接参数的默认配置文件路径，

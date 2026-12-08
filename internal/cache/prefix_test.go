@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
+	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
 )
 
 func textMsg(role ir.Role, text string) ir.Message {

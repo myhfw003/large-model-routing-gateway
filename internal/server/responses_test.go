@@ -10,7 +10,7 @@ import (
 	"sync"
 	"testing"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
+	"github.com/myhfw003/large-model-routing-gateway/internal/config"
 )
 
 func responsesConfig(upstreamURL string) *config.Config {

@@ -7,8 +7,8 @@ import (
 	"strconv"
 	"time"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/provider"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/router"
+	"github.com/myhfw003/large-model-routing-gateway/internal/provider"
+	"github.com/myhfw003/large-model-routing-gateway/internal/router"
 )
 
 type errorResponse struct {

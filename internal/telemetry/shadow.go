@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
+	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
 )
 
 // 影子对比日志的字段长度上限（按字符计）。

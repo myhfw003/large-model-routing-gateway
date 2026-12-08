@@ -27,7 +27,8 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: stable
+          # 与 go.mod 要求的版本一致，不用 stable 以免上游回退时构建失败。
+          go-version: '1.27.4'
 
       - name: 交叉编译并打包
         uses: goreleaser/goreleaser-action@v6

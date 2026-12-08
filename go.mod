@@ -1,4 +1,4 @@
-module gitee.com/myhfw003/large-model-routing-gateway
+module github.com/myhfw003/large-model-routing-gateway
 
 go 1.27.4
 

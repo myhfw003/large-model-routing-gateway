@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
+	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
 )
 
 // 前缀稳定性校验（DESIGN §7 稳定前缀规范）。

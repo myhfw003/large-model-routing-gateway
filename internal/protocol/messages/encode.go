@@ -8,7 +8,7 @@ import (
 	"io"
 	"time"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
+	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
 )
 
 type usageOut struct {

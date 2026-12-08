@@ -9,7 +9,7 @@ import (
 	"sort"
 	"strings"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
+	"github.com/myhfw003/large-model-routing-gateway/internal/config"
 )
 
 // Client 是通过认证的客户端身份。

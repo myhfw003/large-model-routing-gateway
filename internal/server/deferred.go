@@ -14,10 +14,10 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/identity"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/tasks"
+	"github.com/myhfw003/large-model-routing-gateway/internal/config"
+	"github.com/myhfw003/large-model-routing-gateway/internal/identity"
+	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
+	"github.com/myhfw003/large-model-routing-gateway/internal/tasks"
 )
 
 // 分时段调度（DESIGN §7.2）：高峰期收到的 X-GW-Deferrable 请求入队并返回 202，

@@ -4,7 +4,7 @@ package telemetry
 import (
 	"time"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/router"
+	"github.com/myhfw003/large-model-routing-gateway/internal/router"
 )
 
 // DecisionRecord 是一行决策日志。字段与 §8 的「决策日志字段」对应。

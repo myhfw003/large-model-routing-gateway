@@ -17,9 +17,9 @@ Go 单进程网关：对内提供 OpenAI Chat Completions、Anthropic Messages�
 
 ### 方式一：下载预编译二进制（推荐）
 
-发行版发布在 Gitee：
+发行版发布在 GitHub：
 
-<https://gitee.com/myhfw003/large-model-routing-gateway/releases>
+<https://github.com/myhfw003/large-model-routing-gateway/releases>
 
 每个版本提供以下产物（`<版本>` 形如 `0.6.1`，不带 `v`）：
 
@@ -33,7 +33,7 @@ Go 单进程网关：对内提供 OpenAI Chat Completions、Anthropic Messages�
 | 校验和 | `llmgw_<版本>_checksums.txt` |
 
 压缩包内包含可执行文件、`README.md`、`LICENSE` 与参考配置 `config.example.yaml`。
-如使用 GitHub Releases 镜像，文件命名与校验方式完全相同。
+如使用码云 Gitee 镜像，文件命名与校验方式完全相同。
 
 #### Linux / macOS
 
@@ -44,7 +44,7 @@ Apple Silicon 同时把 `ARCH` 改成 `arm64`：
 VERSION=0.6.1          # 替换为最新版本
 OS=linux               # linux 或 darwin
 ARCH=amd64             # amd64 或 arm64
-BASE=https://gitee.com/myhfw003/large-model-routing-gateway/releases/download/v${VERSION}
+BASE=https://github.com/myhfw003/large-model-routing-gateway/releases/download/v${VERSION}
 
 curl -LO "${BASE}/llmgw_${VERSION}_${OS}_${ARCH}.tar.gz"
 curl -LO "${BASE}/llmgw_${VERSION}_checksums.txt"
@@ -86,7 +86,7 @@ Expand-Archive .\llmgw_0.6.1_windows_amd64.zip -DestinationPath .
 需要 Go 1.27.4 或更高版本（`go.mod` 要求）。纯 Go，无需 CGO：
 
 ```bash
-git clone https://gitee.com/myhfw003/large-model-routing-gateway.git
+git clone https://github.com/myhfw003/large-model-routing-gateway.git
 cd large-model-routing-gateway
 go build -trimpath -o llmgw ./cmd/llmgw
 ```
@@ -578,26 +578,25 @@ llmgw quota cooldown clear               # 清除额度耗尽冷却
 
 ## 发布版本
 
-发布由 **tag 触发**（不是每次 push master 都发），这样版本号才有意义。
-两个平台都发布、且都挂各平台二进制附件。
+发布由 **tag 触发**（不是每次 push 都发），这样版本号才有意义。
+主仓库是 GitHub，发行版由托管流水线自动发布；码云 Gitee 作为镜像可同步发布。
 
 产物平台：`linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64`、
 `windows/amd64`（纯 Go，`modernc.org/sqlite` 无 CGO，可静态交叉编译）。
 
-### GitHub（全自动）
+### GitHub（主仓库，全自动）
 
 推送 `v*` tag 后，`.github/workflows/release.yml` 自动交叉编译并创建
 GitHub Release、挂载二进制附件与校验和，无需人工干预：
 
 ```bash
 git tag -a v0.7.0 -m "发布 v0.7.0"
-git push github v0.7.0        # 触发 Actions → 自动发布
+git push origin v0.7.0        # 触发 Actions → 自动发布
 ```
 
-前提：仓库已加 GitHub 远程（`git remote add github git@github.com:<你的账号>/large-model-routing-gateway.git`），
-且已推送到 GitHub。Actions 默认的 `GITHUB_TOKEN` 即可创建 Release，无需额外密钥。
+Actions 默认的 `GITHUB_TOKEN` 即可创建 Release，无需额外密钥。
 
-### 码云 Gitee（本地脚本，一行命令）
+### 码云 Gitee（镜像，本地脚本，一行命令）
 
 Gitee 没有等价的托管流水线，需要本地构建后调 Gitee API 上传附件：
 
@@ -617,8 +616,8 @@ GITEE_TOKEN=<私人令牌> scripts/release-gitee.sh v0.7.0   # 创建发行版 +
 ```bash
 VERSION=v0.7.0
 git tag -a $VERSION -m "发布 $VERSION"
-git push origin $VERSION && git push github $VERSION   # Gitee 推 tag + 触发 GitHub 自动发布
-scripts/build-dist.sh $VERSION                          # 本地构建给 Gitee 用
+git push origin $VERSION                      # 推 tag → 触发 GitHub 自动发布
+scripts/build-dist.sh $VERSION                # 本地构建给 Gitee 用
 GITEE_TOKEN=<令牌> scripts/release-gitee.sh $VERSION    # 补 Gitee 发行版
 ```
 

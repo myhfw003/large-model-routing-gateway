@@ -171,12 +171,20 @@ func TestRedisStoreRoundTrip(t *testing.T) {
 		t.Error("其他 client 不应读到任务")
 	}
 
-	// 过期任务出队时被丢弃。
+	// 过期任务既不应入队，也不应出队，且不应留下永久键。
 	if ok, _ := s.Enqueue(ctx, newTestTask("c1", "t3", time.Now().Add(-time.Minute)), 10); !ok {
 		t.Fatal("入队应成功")
 	}
-	// Redis 的 PX 为负时不允许，Enqueue 会失败；改为写入后手动删键模拟过期。
 	if batch, _ := s.Dequeue(ctx, 5); len(batch) != 0 {
 		t.Errorf("已过期或已删除的任务不应出队: %+v", batch)
+	}
+	// 过期任务不应留下永不过期的键（负 TTL 曾被当成「无过期」处理）。
+	if _, ok, _ := s.Get(ctx, "c1", "t3"); ok {
+		t.Error("过期任务不应可读")
+	}
+	if exists, err := s.client.Exists(ctx, s.taskKey("c1", "t3")).Result(); err != nil {
+		t.Fatalf("Exists: %v", err)
+	} else if exists != 0 {
+		t.Error("过期任务不应留下残留键")
 	}
 }

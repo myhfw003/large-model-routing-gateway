@@ -3,9 +3,9 @@ package server
 import (
 	"fmt"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/token"
+	"github.com/myhfw003/large-model-routing-gateway/internal/config"
+	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
+	"github.com/myhfw003/large-model-routing-gateway/internal/token"
 )
 
 // trimForContext 在请求超过候选模型上下文上限时裁剪历史，而不是直接 400（§4.13）。

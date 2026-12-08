@@ -10,12 +10,12 @@ import (
 	"testing"
 	"time"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/health"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/quota"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/router"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/telemetry"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/usage"
+	"github.com/myhfw003/large-model-routing-gateway/internal/config"
+	"github.com/myhfw003/large-model-routing-gateway/internal/health"
+	"github.com/myhfw003/large-model-routing-gateway/internal/quota"
+	"github.com/myhfw003/large-model-routing-gateway/internal/router"
+	"github.com/myhfw003/large-model-routing-gateway/internal/telemetry"
+	"github.com/myhfw003/large-model-routing-gateway/internal/usage"
 )
 
 const baseYAML = `

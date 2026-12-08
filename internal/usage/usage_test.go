@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/router"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/telemetry"
+	"github.com/myhfw003/large-model-routing-gateway/internal/router"
+	"github.com/myhfw003/large-model-routing-gateway/internal/telemetry"
 )
 
 func testRecord(id string, ts time.Time) telemetry.DecisionRecord {

@@ -19,7 +19,7 @@ import (
 
 	_ "modernc.org/sqlite" // 纯 Go SQLite 驱动，注册为 "sqlite"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/telemetry"
+	"github.com/myhfw003/large-model-routing-gateway/internal/telemetry"
 )
 
 const (

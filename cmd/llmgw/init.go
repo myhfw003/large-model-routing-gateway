@@ -15,7 +15,7 @@ import (
 	"text/template"
 	"time"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
+	"github.com/myhfw003/large-model-routing-gateway/internal/config"
 )
 
 //go:embed init_template.yaml

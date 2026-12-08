@@ -6,9 +6,9 @@ import (
 	"io"
 	"net/http"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/messages"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/token"
+	"github.com/myhfw003/large-model-routing-gateway/internal/config"
+	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/messages"
+	"github.com/myhfw003/large-model-routing-gateway/internal/token"
 )
 
 // handleMessages 服务 Anthropic Messages（Claude Code / MiniMax Code）。

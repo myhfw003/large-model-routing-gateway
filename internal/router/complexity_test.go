@@ -4,9 +4,9 @@ import (
 	"strings"
 	"testing"
 
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
-	"gitee.com/myhfw003/large-model-routing-gateway/internal/token"
+	"github.com/myhfw003/large-model-routing-gateway/internal/config"
+	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
+	"github.com/myhfw003/large-model-routing-gateway/internal/token"
 )
 
 func complexityConfig() *config.Config {
