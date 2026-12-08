@@ -15,11 +15,13 @@ type UsageQuerier interface {
 	Available() bool
 	Summary(ctx context.Context, since time.Time, groupBy string) (usage.SummaryResult, error)
 	Series(ctx context.Context, since time.Time, bucket time.Duration, groupBy string) (usage.SeriesResult, error)
+	Period(ctx context.Context, since time.Time, period, groupBy string) (usage.PeriodResult, error)
 }
 
 const (
 	defaultUsageSince = 24 * time.Hour
 	maxUsageSince     = 365 * 24 * time.Hour
+	maxPeriodSince    = 5 * 365 * 24 * time.Hour
 	maxSeriesPoints   = 1000
 )
 
@@ -59,6 +61,72 @@ func (s *Server) handleUsageSummary(w http.ResponseWriter, r *http.Request) {
 		"available": true,
 		"since":     res.Since,
 		"until":     res.Until,
+		"group_by":  res.GroupBy,
+		"rows":      res.Rows,
+		"total":     res.Total,
+	})
+}
+
+// handleUsagePeriod 返回按天/周/月汇总的用量，每个周期每个分组一行。
+//
+// by：day / week / month（默认 day）；since 省略时按默认周期数回看，
+// 也可传绝对日期（2026-11-01）或时长（30d、12w）。
+func (s *Server) handleUsagePeriod(w http.ResponseWriter, r *http.Request) {
+	if !s.usageReady(w) {
+		return
+	}
+	period := r.URL.Query().Get("by")
+	if period == "" {
+		period = usage.PeriodDay
+	}
+	if !usage.ValidPeriod(period) {
+		writeAdminError(w, http.StatusBadRequest, "by 必须是 day / week / month")
+		return
+	}
+	groupBy := r.URL.Query().Get("group_by")
+	if groupBy == "" {
+		groupBy = usage.GroupByModel
+	}
+	if !usage.ValidGroupBy(groupBy) {
+		writeAdminError(w, http.StatusBadRequest,
+			"group_by 必须是 model / provider / client / agent")
+		return
+	}
+
+	now := time.Now()
+	since := usage.DefaultSince(period, now)
+	if raw := r.URL.Query().Get("since"); raw != "" {
+		t, err := usage.ParseSince(raw, now)
+		if err != nil {
+			writeAdminError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if age := now.Sub(t); age < time.Minute || age > maxPeriodSince {
+			writeAdminError(w, http.StatusBadRequest,
+				fmt.Sprintf("since 必须在 1m 到 %s 之间", maxPeriodSince))
+			return
+		}
+		since = t
+	}
+	// 对齐到周期起点，保证首尾都是完整周期（当前周期除外）。
+	since = usage.PeriodStart(period, since)
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	res, err := s.deps.Usage.Period(ctx, since, period, groupBy)
+	if errors.Is(err, usage.ErrUnavailable) {
+		writeUsageUnavailable(w)
+		return
+	}
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeAdminJSON(w, http.StatusOK, map[string]any{
+		"available": true,
+		"since":     res.Since,
+		"until":     res.Until,
+		"period":    res.Period,
 		"group_by":  res.GroupBy,
 		"rows":      res.Rows,
 		"total":     res.Total,

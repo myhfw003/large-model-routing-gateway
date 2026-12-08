@@ -686,6 +686,12 @@ func cmdDecision(args []string) error {
 	return nil
 }
 
+// usagePeriodRow 是周期汇总的一行：周期 + 与汇总视图相同的指标列。
+type usagePeriodRow struct {
+	Period string `json:"period"`
+	usageRow
+}
+
 type usageRow struct {
 	Key             string  `json:"key"`
 	Calls           int64   `json:"calls"`
@@ -708,14 +714,23 @@ func cmdUsage(args []string) error {
 		return err
 	}
 	since := flagValue(args, "--since")
-	if since == "" {
-		since = "24h"
-	}
 	groupBy := flagValue(args, "--group-by")
 	if groupBy == "" {
 		groupBy = "model"
 	}
-	path := "/admin/usage/summary?since=" + url.QueryEscape(since) + "&group_by=" + url.QueryEscape(groupBy)
+	var path string
+	if by := flagValue(args, "--by"); by != "" {
+		// 周期汇总：不传 since 时由服务端按周期给默认回看范围。
+		path = "/admin/usage/period?by=" + url.QueryEscape(by) + "&group_by=" + url.QueryEscape(groupBy)
+		if since != "" {
+			path += "&since=" + url.QueryEscape(since)
+		}
+	} else {
+		if since == "" {
+			since = "24h"
+		}
+		path = "/admin/usage/summary?since=" + url.QueryEscape(since) + "&group_by=" + url.QueryEscape(groupBy)
+	}
 	data, err := c.do(http.MethodGet, path, nil)
 	if err != nil {
 		return err
@@ -725,13 +740,14 @@ func cmdUsage(args []string) error {
 	}
 
 	var resp struct {
-		Available bool       `json:"available"`
-		Detail    string     `json:"detail"`
-		Since     time.Time  `json:"since"`
-		Until     time.Time  `json:"until"`
-		GroupBy   string     `json:"group_by"`
-		Rows      []usageRow `json:"rows"`
-		Total     usageRow   `json:"total"`
+		Available bool             `json:"available"`
+		Detail    string           `json:"detail"`
+		Since     time.Time        `json:"since"`
+		Until     time.Time        `json:"until"`
+		Period    string           `json:"period"`
+		GroupBy   string           `json:"group_by"`
+		Rows      []usagePeriodRow `json:"rows"`
+		Total     usageRow         `json:"total"`
 	}
 	if err := json.Unmarshal(data, &resp); err != nil {
 		return &exitError{Code: 1, Msg: err.Error()}
@@ -739,26 +755,48 @@ func cmdUsage(args []string) error {
 	if !resp.Available {
 		return &exitError{Code: 1, Msg: "用量库不可用: " + resp.Detail}
 	}
-	fmt.Printf("时间窗: %s ~ %s（按 %s 分组）\n",
+	window := fmt.Sprintf("%s ~ %s",
 		resp.Since.Local().Format("2006-01-02 15:04"),
-		resp.Until.Local().Format("2006-01-02 15:04"), resp.GroupBy)
+		resp.Until.Local().Format("2006-01-02 15:04"))
+	if resp.Period != "" {
+		note := ""
+		if resp.Period == "week" {
+			note = "，周一为起点"
+		}
+		fmt.Printf("时间窗: %s（按 %s 汇总%s，按 %s 分组）\n", window, resp.Period, note, resp.GroupBy)
+	} else {
+		fmt.Printf("时间窗: %s（按 %s 分组）\n", window, resp.GroupBy)
+	}
 	if len(resp.Rows) == 0 {
 		fmt.Println("该时间窗内没有记录")
 		return nil
 	}
 
 	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	if resp.Period != "" {
+		fmt.Fprintln(tw, "PERIOD\tKEY\tCALLS\tOK\tERR\tCANCEL\tHITS\tIN\tOUT\tCACHE\tTOTAL\tCOST\tAVG_TTFT\tAVG_MS")
+		for _, row := range resp.Rows {
+			fmt.Fprintf(tw, "%s\t%s\t", row.Period, orNone(row.Key))
+			writeUsageCells(tw, row.usageRow)
+		}
+		fmt.Fprint(tw, "合计\t\t")
+		writeUsageCells(tw, resp.Total)
+		return tw.Flush()
+	}
 	fmt.Fprintln(tw, "KEY\tCALLS\tOK\tERR\tCANCEL\tHITS\tIN\tOUT\tCACHE\tTOTAL\tCOST\tAVG_TTFT\tAVG_MS")
 	for _, row := range resp.Rows {
-		writeUsageRow(tw, orNone(row.Key), row)
+		fmt.Fprintf(tw, "%s\t", orNone(row.Key))
+		writeUsageCells(tw, row.usageRow)
 	}
-	writeUsageRow(tw, "TOTAL", resp.Total)
+	fmt.Fprint(tw, "TOTAL\t")
+	writeUsageCells(tw, resp.Total)
 	return tw.Flush()
 }
 
-func writeUsageRow(tw *tabwriter.Writer, key string, row usageRow) {
-	fmt.Fprintf(tw, "%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%.6f\t%.0f\t%.0f\n",
-		key, row.Calls, row.OK, row.Errors, row.Cancelled, row.CacheHits,
+// writeUsageCells 输出指标列（不含首列 KEY），以换行结尾。
+func writeUsageCells(tw *tabwriter.Writer, row usageRow) {
+	fmt.Fprintf(tw, "%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%.6f\t%.0f\t%.0f\n",
+		row.Calls, row.OK, row.Errors, row.Cancelled, row.CacheHits,
 		row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.TotalTokens,
 		row.Cost, row.AvgTTFTMs, row.AvgDurationMs)
 }

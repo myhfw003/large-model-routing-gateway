@@ -86,6 +86,8 @@ func usage() {
   status · config get|set|unset|reload|diff · model list|show|enable|disable|pin|unpin|pins
   quota status|set|cooldown clear · agent list|snippet · decision tail · key list
   usage [--since 24h] [--group-by model] [--json]   按模型/厂商/客户端/Agent 汇总用量
+  usage --by day|week|month [--since 30d|2026-11-01] [--group-by model] [--json]
+                                                      按天/周/月汇总每个模型的用量
 `)
 }
 

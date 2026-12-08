@@ -47,6 +47,41 @@ type SummaryResult struct {
 	Total   SummaryRow   `json:"total"`
 }
 
+// 支持的汇总周期。周以周一为起点，全部按本地时区切分。
+const (
+	PeriodDay   = "day"
+	PeriodWeek  = "week"
+	PeriodMonth = "month"
+)
+
+// PeriodRow 是某个周期内某个分组维度的用量汇总。
+type PeriodRow struct {
+	Period          string  `json:"period"`
+	Key             string  `json:"key"`
+	Calls           int64   `json:"calls"`
+	OK              int64   `json:"ok"`
+	Errors          int64   `json:"errors"`
+	Cancelled       int64   `json:"cancelled"`
+	CacheHits       int64   `json:"cache_hits"`
+	InputTokens     int64   `json:"input_tokens"`
+	OutputTokens    int64   `json:"output_tokens"`
+	CacheReadTokens int64   `json:"cache_read_tokens"`
+	TotalTokens     int64   `json:"total_tokens"`
+	Cost            float64 `json:"cost"`
+	AvgTTFTMs       float64 `json:"avg_ttft_ms"`
+	AvgDurationMs   float64 `json:"avg_duration_ms"`
+}
+
+// PeriodResult 是按日历周期聚合后的结果，Rows 按周期倒序、周期内按调用数倒序。
+type PeriodResult struct {
+	Since   time.Time   `json:"since"`
+	Until   time.Time   `json:"until"`
+	Period  string      `json:"period"`
+	GroupBy string      `json:"group_by"`
+	Rows    []PeriodRow `json:"rows"`
+	Total   SummaryRow  `json:"total"`
+}
+
 // SeriesRow 是时间分桶后的一个数据点。
 type SeriesRow struct {
 	Bucket          int64   `json:"bucket"` // Unix 毫秒
@@ -91,6 +126,85 @@ func groupColumn(groupBy string) (string, error) {
 	default:
 		return "", fmt.Errorf("不支持的分组维度 %q（可选 model / provider / client / agent）", groupBy)
 	}
+}
+
+// ValidPeriod 判断汇总周期是否受支持。
+func ValidPeriod(period string) bool {
+	_, err := periodExpr(period)
+	return err == nil
+}
+
+// periodExpr 返回把 Unix 毫秒时间戳映射到周期起点的 SQL 表达式。
+func periodExpr(period string) (string, error) {
+	switch period {
+	case PeriodDay:
+		return `date(ts / 1000, 'unixepoch', 'localtime')`, nil
+	case PeriodWeek:
+		// weekday 0 推到本周日（周日当天不动），再退 6 天即本周一。
+		return `date(ts / 1000, 'unixepoch', 'localtime', 'weekday 0', '-6 days')`, nil
+	case PeriodMonth:
+		return `strftime('%Y-%m', ts / 1000, 'unixepoch', 'localtime')`, nil
+	}
+	return "", fmt.Errorf("不支持的周期 %q（可选 day / week / month）", period)
+}
+
+// PeriodStart 把 t 向下取整到所在周期的起点（本地时区）：当天零点、本周一零点、当月一号零点。
+// 未知周期按天处理，调用方应先用 ValidPeriod 校验。
+func PeriodStart(period string, t time.Time) time.Time {
+	t = t.Local()
+	year, month, day := t.Date()
+	switch period {
+	case PeriodWeek:
+		back := (int(t.Weekday()) + 6) % 7 // time.Weekday 里周日是 0，这里换成周一为 0
+		return time.Date(year, month, day-back, 0, 0, 0, 0, t.Location())
+	case PeriodMonth:
+		return time.Date(year, month, 1, 0, 0, 0, 0, t.Location())
+	default:
+		return time.Date(year, month, day, 0, 0, 0, 0, t.Location())
+	}
+}
+
+// DefaultPeriods 返回各周期默认回看的周期数（含当前周期）。
+func DefaultPeriods(period string) int {
+	switch period {
+	case PeriodWeek, PeriodMonth:
+		return 12
+	default:
+		return 30
+	}
+}
+
+// DefaultSince 返回周期查询的默认起点：往前数 DefaultPeriods 个周期的起点。
+func DefaultSince(period string, now time.Time) time.Time {
+	n := DefaultPeriods(period)
+	start := PeriodStart(period, now)
+	switch period {
+	case PeriodWeek:
+		return start.AddDate(0, 0, -7*(n-1))
+	case PeriodMonth:
+		return start.AddDate(0, -(n - 1), 0)
+	default:
+		return start.AddDate(0, 0, -(n - 1))
+	}
+}
+
+// ParseSince 解析周期查询的起点：绝对日期（2006-01-02 或 2006-01，本地时区零点）
+// 或时长（7d、12w、24h，相对 now 往回算）。
+func ParseSince(s string, now time.Time) (time.Time, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}, fmt.Errorf("时间不能为空")
+	}
+	for _, layout := range []string{"2006-01-02", "2006-01"} {
+		if d, err := time.ParseInLocation(layout, s, now.Location()); err == nil {
+			return d, nil
+		}
+	}
+	window, err := ParseWindow(s)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("非法时间 %q（示例：30d、12w、2026-11-01）", s)
+	}
+	return now.Add(-window), nil
 }
 
 // ParseWindow 解析时间窗，除 Go 原生时长外额外支持 d（天）与 w（周）。
@@ -176,18 +290,30 @@ func (s *Store) Summary(ctx context.Context, since time.Time, groupBy string) (S
 		return res, fmt.Errorf("查询用量汇总: %w", err)
 	}
 
-	totalQuery := fmt.Sprintf(`SELECT %s FROM usage_records WHERE ts >= ?`, summaryAggregates)
-	if err := s.roDB.QueryRowContext(ctx, totalQuery, since.UnixMilli()).Scan(
-		&res.Total.Calls, &res.Total.OK, &res.Total.Errors, &res.Total.Cancelled, &res.Total.CacheHits,
-		&res.Total.InputTokens, &res.Total.OutputTokens, &res.Total.CacheReadTokens, &res.Total.TotalTokens,
-		&res.Total.Cost, &res.Total.AvgTTFTMs, &res.Total.AvgDurationMs,
-	); err != nil && err != sql.ErrNoRows {
-		return res, fmt.Errorf("查询用量合计: %w", err)
+	total, err := s.totalSince(ctx, since)
+	if err != nil {
+		return res, err
 	}
+	res.Total = total
 	return res, nil
 }
 
-const summaryAggregates = `
+// totalSince 汇总 since 之后的全部用量，不分维度。
+func (s *Store) totalSince(ctx context.Context, since time.Time) (SummaryRow, error) {
+	var total SummaryRow
+	query := fmt.Sprintf(`SELECT %s FROM usage_records WHERE ts >= ?`, summaryAggregates)
+	if err := s.roDB.QueryRowContext(ctx, query, since.UnixMilli()).Scan(
+		&total.Calls, &total.OK, &total.Errors, &total.Cancelled, &total.CacheHits,
+		&total.InputTokens, &total.OutputTokens, &total.CacheReadTokens, &total.TotalTokens,
+		&total.Cost, &total.AvgTTFTMs, &total.AvgDurationMs,
+	); err != nil && err != sql.ErrNoRows {
+		return total, fmt.Errorf("查询用量合计: %w", err)
+	}
+	return total, nil
+}
+
+// periodAggregates 是汇总、周期与时间序列共用的计数与求和列。
+const periodAggregates = `
 	COUNT(*) AS calls,
 	COALESCE(SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END), 0) AS ok,
 	COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0) AS errors,
@@ -197,9 +323,62 @@ const summaryAggregates = `
 	COALESCE(SUM(output_tokens), 0) AS output_tokens,
 	COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
 	COALESCE(SUM(total_tokens), 0) AS total_tokens,
-	COALESCE(SUM(cost), 0) AS cost,
+	COALESCE(SUM(cost), 0) AS cost`
+
+// avgAggregates 是汇总与周期共用的平均值列；首包耗时只统计有值的请求。
+const avgAggregates = `,
 	COALESCE(AVG(CASE WHEN ttft_ms > 0 THEN ttft_ms END), 0) AS avg_ttft_ms,
 	COALESCE(AVG(duration_ms), 0) AS avg_duration_ms`
+
+// summaryAggregates 是汇总视图的全部聚合列。
+const summaryAggregates = periodAggregates + avgAggregates
+
+// Period 按日历周期（天/周/月）汇总用量，每个周期每个分组一行。
+func (s *Store) Period(ctx context.Context, since time.Time, period, groupBy string) (PeriodResult, error) {
+	res := PeriodResult{Since: since, Until: time.Now(), Period: period, GroupBy: groupBy, Rows: []PeriodRow{}}
+	if s == nil || s.roDB == nil {
+		return res, ErrUnavailable
+	}
+	expr, err := periodExpr(period)
+	if err != nil {
+		return res, err
+	}
+	col, err := groupColumn(groupBy)
+	if err != nil {
+		return res, err
+	}
+
+	query := fmt.Sprintf(`SELECT %s AS period, %s AS k, %s
+		FROM usage_records WHERE ts >= ?
+		GROUP BY period, k ORDER BY period DESC, calls DESC, k ASC`, expr, col, summaryAggregates)
+
+	rows, err := s.roDB.QueryContext(ctx, query, since.UnixMilli())
+	if err != nil {
+		return res, fmt.Errorf("查询周期用量: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var row PeriodRow
+		if err := rows.Scan(
+			&row.Period, &row.Key, &row.Calls, &row.OK, &row.Errors, &row.Cancelled, &row.CacheHits,
+			&row.InputTokens, &row.OutputTokens, &row.CacheReadTokens, &row.TotalTokens, &row.Cost,
+			&row.AvgTTFTMs, &row.AvgDurationMs,
+		); err != nil {
+			return res, fmt.Errorf("读取周期用量: %w", err)
+		}
+		res.Rows = append(res.Rows, row)
+	}
+	if err := rows.Err(); err != nil {
+		return res, fmt.Errorf("读取周期用量: %w", err)
+	}
+
+	total, err := s.totalSince(ctx, since)
+	if err != nil {
+		return res, err
+	}
+	res.Total = total
+	return res, nil
+}
 
 // Series 返回按 bucket 分桶的用量时间序列。
 func (s *Store) Series(ctx context.Context, since time.Time, bucket time.Duration, groupBy string) (SeriesResult, error) {
@@ -216,19 +395,9 @@ func (s *Store) Series(ctx context.Context, since time.Time, bucket time.Duratio
 	}
 	bucketMS := bucket.Milliseconds()
 
-	query := fmt.Sprintf(`SELECT (ts / ?) * ? AS bucket, %s AS k,
-		COUNT(*) AS calls,
-		COALESCE(SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END), 0) AS ok,
-		COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0) AS errors,
-		COALESCE(SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END), 0) AS cancelled,
-		COALESCE(SUM(CASE WHEN cache_hit = 1 THEN 1 ELSE 0 END), 0) AS cache_hits,
-		COALESCE(SUM(input_tokens), 0) AS input_tokens,
-		COALESCE(SUM(output_tokens), 0) AS output_tokens,
-		COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-		COALESCE(SUM(total_tokens), 0) AS total_tokens,
-		COALESCE(SUM(cost), 0) AS cost
+	query := fmt.Sprintf(`SELECT (ts / ?) * ? AS bucket, %s AS k, %s
 		FROM usage_records WHERE ts >= ?
-		GROUP BY bucket, k ORDER BY bucket ASC, k ASC`, col)
+		GROUP BY bucket, k ORDER BY bucket ASC, k ASC`, col, periodAggregates)
 
 	rows, err := s.roDB.QueryContext(ctx, query, bucketMS, bucketMS, since.UnixMilli())
 	if err != nil {

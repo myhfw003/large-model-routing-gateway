@@ -70,6 +70,7 @@ MiniMax / DeepSeek 模型池中选择模型；管理面只有 CLI + loopback 管
   - `config set --base` 用 yaml.Node 原地修改基线并保留注释；`config diff` 对比有效值与基线
   - `quota status`（如实返回 M4 未接入）、`agent list|snippet`、`decision tail`、`key list`
   - `usage` 按模型 / 厂商 / 客户端 / Agent 汇总调用数、token 与成本；数据来自 SQLite 用量库
+  - `usage --by day|week|month` 按天 / 周 / 月汇总每个模型的用量（周期按本地时区，周一起）
   - 基线 `config.yaml` ⊕ `data/overrides.yaml` 分层，原子写入，校验失败回滚，审计日志
 - SIGHUP 与 CLI 共用的热加载（需重启项不被热采纳）
 
@@ -236,6 +237,22 @@ llmgw usage --since 1h --group-by agent --json
 
 `--since` 支持 `90m`、`24h`、`7d`、`1w`；`--group-by` 可选 `model` / `provider` / `client` / `agent`。
 
+按天、周、月汇总每个模型的用量用 `--by`：
+
+```bash
+llmgw usage --by day                 # 最近 30 天，每天每个模型一行
+llmgw usage --by week                # 最近 12 周
+llmgw usage --by month               # 最近 12 个月
+llmgw usage --by day --since 7d      # 只看最近 7 天
+llmgw usage --by month --since 2026-06-01 --json
+```
+
+`--by` 可选 `day` / `week` / `month`，周期按本地时区切分，周以周一为起点。输出按周期倒序
+（最新在上），周期内按调用数倒序，末尾的「合计」行是整个时间窗的总和。`--since` 在
+`--by` 模式下除了时长还可以传绝对日期 `2026-11-01` 或 `2026-11`，起点会对齐到所在周期的
+起点；不传时按上面的默认周期数回看。`--group-by` 同样可用，例如 `--by week --group-by agent`
+看每个 Agent 每周的用量。
+
 表 `usage_records` 以 `request_id` 为主键（重复写入覆盖），字段与决策日志一一对应：
 `ts`（Unix 毫秒）、`client` / `agent` / `protocol`、`requested_model` / `model` / `provider` /
 `tier` / `mode` / `complexity`、`input_tokens` / `output_tokens` / `cache_read_tokens` /
@@ -300,6 +317,8 @@ llmgw agent snippet claude-code
 llmgw decision tail -n 20 --agent codex
 llmgw usage --since 24h --group-by model       # 按模型汇总调用数/token/成本
 llmgw usage --since 7d --group-by client --json
+llmgw usage --by day                           # 按天汇总每个模型（另有 --by week / month）
+llmgw usage --by month --since 2026-06-01
 llmgw quota status
 llmgw quota set 72                       # 按控制台读数手动校准剩余百分比
 llmgw quota cooldown clear               # 清除额度耗尽冷却

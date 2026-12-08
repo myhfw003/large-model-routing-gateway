@@ -82,6 +82,7 @@ func New(d Deps) (*Server, error) {
 	r.Get("/admin/keys", s.handleKeys)
 	r.Get("/admin/usage/summary", s.handleUsageSummary)
 	r.Get("/admin/usage/series", s.handleUsageSeries)
+	r.Get("/admin/usage/period", s.handleUsagePeriod)
 	s.mux = r
 	return s, nil
 }

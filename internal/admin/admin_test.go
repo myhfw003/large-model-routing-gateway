@@ -541,3 +541,127 @@ func TestAdminAuditOnSuccess(t *testing.T) {
 		t.Errorf("成功变更应写审计日志: err=%v data=%s", err, data)
 	}
 }
+
+func TestUsagePeriod(t *testing.T) {
+	h := newHarness(t)
+	now := time.Now()
+	records := []telemetry.DecisionRecord{
+		{
+			TS: now, RequestID: "period-today", Client: "claude-code", Agent: "claude-code",
+			Protocol: "messages", Status: "ok",
+			InputTokens: 100, OutputTokens: 20, CacheRead: 10, TotalTokens: 120,
+			Cost: 0.001, TTFTMs: 100, DurationMs: 800,
+			Decision: router.Decision{Model: "model-a", Provider: "deepseek", Tier: "strong"},
+		},
+		{
+			TS: now.AddDate(0, 0, -6), RequestID: "period-6d-ago", Client: "codex", Agent: "codex",
+			Protocol: "responses", Status: "error",
+			InputTokens: 50, OutputTokens: 0, TotalTokens: 50,
+			Cost: 0.0005, DurationMs: 300,
+			Decision: router.Decision{Model: "model-b", Provider: "deepseek", Tier: "strong"},
+		},
+	}
+	for _, rec := range records {
+		h.usage.Record(rec)
+	}
+	if !h.usage.WaitIdle(5 * time.Second) {
+		t.Fatalf("用量写入未完成，dropped=%d", h.usage.Dropped())
+	}
+
+	type periodResp struct {
+		Available bool              `json:"available"`
+		Since     time.Time         `json:"since"`
+		Period    string            `json:"period"`
+		GroupBy   string            `json:"group_by"`
+		Rows      []usage.PeriodRow `json:"rows"`
+		Total     usage.SummaryRow  `json:"total"`
+	}
+	get := func(path string) periodResp {
+		t.Helper()
+		rec := h.request(t, http.MethodGet, path, "admin-token", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s 状态码 = %d: %s", path, rec.Code, rec.Body.String())
+		}
+		var out periodResp
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// 按天：两条记录落在两个不同的日子，周期倒序。
+	day := get("/admin/usage/period?by=day&group_by=model")
+	if !day.Available || day.Period != "day" || day.GroupBy != "model" {
+		t.Fatalf("day = %+v", day)
+	}
+	if len(day.Rows) != 2 || day.Rows[0].Period != now.Format("2006-01-02") || day.Rows[1].Period != now.AddDate(0, 0, -6).Format("2006-01-02") {
+		t.Errorf("按天结果 = %+v", day.Rows)
+	}
+	if day.Total.Calls != 2 || day.Total.OK != 1 || day.Total.Errors != 1 || day.Total.TotalTokens != 170 {
+		t.Errorf("按天合计 = %+v", day.Total)
+	}
+	// 默认起点：含今天共 30 天，对齐到零点。
+	wantSince := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).AddDate(0, 0, -29)
+	if !day.Since.Equal(wantSince) {
+		t.Errorf("按天默认起点 = %s，期望 %s", day.Since, wantSince)
+	}
+
+	// 按周：周期起点必须是周一。
+	week := get("/admin/usage/period?by=week")
+	if week.Period != "week" || len(week.Rows) == 0 || len(week.Rows) > 2 {
+		t.Fatalf("week = %+v", week)
+	}
+	var weekCalls int64
+	for _, row := range week.Rows {
+		start, err := time.ParseInLocation("2006-01-02", row.Period, now.Location())
+		if err != nil {
+			t.Fatalf("周周期 %q 无法解析: %v", row.Period, err)
+		}
+		if start.Weekday() != time.Monday {
+			t.Errorf("周周期 %s 不是周一", row.Period)
+		}
+		weekCalls += row.Calls
+	}
+	if weekCalls != 2 {
+		t.Errorf("按周调用数 = %d", weekCalls)
+	}
+
+	// 按月：默认回看 12 个月，起点是 11 个月前的 1 号零点。
+	month := get("/admin/usage/period?by=month")
+	wantMonthSince := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location()).AddDate(0, -11, 0)
+	if month.Period != "month" || !month.Since.Equal(wantMonthSince) {
+		t.Errorf("按月 = period %s, since %s，期望起点 %s", month.Period, month.Since, wantMonthSince)
+	}
+	var monthCalls int64
+	for _, row := range month.Rows {
+		if _, err := time.ParseInLocation("2006-01", row.Period, now.Location()); err != nil {
+			t.Errorf("月周期 %q 无法解析: %v", row.Period, err)
+		}
+		monthCalls += row.Calls
+	}
+	if monthCalls != 2 {
+		t.Errorf("按月调用数 = %d", monthCalls)
+	}
+
+	// since 是绝对日期时对齐到所在周期的起点；起点之后的所有周期都会返回（没有 until 上界）。
+	fixed := get("/admin/usage/period?by=month&since=2026-06-15")
+	wantFixed := time.Date(2026, 6, 1, 0, 0, 0, 0, now.Location())
+	if !fixed.Since.Equal(wantFixed) {
+		t.Errorf("since=2026-06-15 的起点 = %s，期望 %s", fixed.Since, wantFixed)
+	}
+	if fixed.Total.Calls != 2 || len(fixed.Rows) != 2 || fixed.Rows[0].Period != now.Format("2006-01") {
+		t.Errorf("since=2026-06-15 的结果 = %+v", fixed.Rows)
+	}
+
+	for _, bad := range []string{
+		"/admin/usage/period?by=quarter",
+		"/admin/usage/period?by=day&group_by=status",
+		"/admin/usage/period?by=day&since=abc",
+		"/admin/usage/period?by=day&since=2099-01-01",
+		"/admin/usage/period?by=day&since=1990-01-01",
+	} {
+		if rec := h.request(t, http.MethodGet, bad, "admin-token", nil); rec.Code != http.StatusBadRequest {
+			t.Errorf("%s 状态码 = %d，期望 400", bad, rec.Code)
+		}
+	}
+}
