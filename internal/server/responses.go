@@ -44,5 +44,5 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 
 	decoded.Request.StoreResponse = decoded.Store
-	s.process(w, r, decoded.Request, cfg)
+	s.process(w, r, decoded.Request, body, cfg)
 }

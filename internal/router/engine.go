@@ -29,6 +29,8 @@ type Decision struct {
 	Fallback        []string     `json:"fallback,omitempty"`
 	EstimatedCost   float64      `json:"estimated_cost"`
 	EstimatedTokens int          `json:"estimated_tokens"`
+	// ShadowModel 非空表示本次请求被影子流量抽样，值是影子基线模型（§8）。
+	ShadowModel string `json:"shadow_model,omitempty"`
 }
 
 // Engine 是无状态路由引擎的实现；唯一缓存是解析后的峰谷时段表。

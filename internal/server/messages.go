@@ -35,7 +35,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		req.Absorbed = append(req.Absorbed, "anthropic-beta")
 	}
 	req.Beta = r.URL.Query().Get("beta") == "true"
-	s.process(w, r, req, cfg)
+	s.process(w, r, req, body, cfg)
 }
 
 // handleCountTokens 本地估算 input tokens；不调上游、不计费、不扣额度（§4.11）。

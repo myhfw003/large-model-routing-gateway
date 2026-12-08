@@ -218,6 +218,43 @@ func (c *Config) Validate() error {
 		add("telemetry.decision_log 不能为空")
 	}
 
+	tel := c.Telemetry
+	if tel.ShadowTrafficRatio < 0 || tel.ShadowTrafficRatio > 1 {
+		add("telemetry.shadow_traffic_ratio 必须在 0 到 1 之间")
+	}
+	if tel.ShadowTrafficRatio > 0 {
+		if strings.TrimSpace(tel.ShadowLog) == "" {
+			add("telemetry.shadow_traffic_ratio 大于 0 时必须配置 telemetry.shadow_log")
+		}
+		if tel.ShadowMaxConcurr < 1 {
+			add("telemetry.shadow_traffic_ratio 大于 0 时 telemetry.shadow_max_concurrent 必须大于等于 1")
+		}
+		if tel.ShadowTimeout.Std() <= 0 {
+			add("telemetry.shadow_traffic_ratio 大于 0 时 telemetry.shadow_timeout 必须大于 0")
+		}
+	}
+	if err := c.validateShadowModel(tel.ShadowModel); err != nil {
+		add("%s", err)
+	}
+
+	if c.Scheduling.Enabled {
+		if c.Scheduling.Workers < 1 {
+			add("scheduling.workers 必须大于等于 1")
+		}
+		if c.Scheduling.MaxQueue < 1 {
+			add("scheduling.max_queue 必须大于等于 1")
+		}
+		if c.Scheduling.TaskTTL.Std() <= 0 {
+			add("scheduling.task_ttl 必须大于 0")
+		}
+		if c.Scheduling.PollInterval.Std() <= 0 {
+			add("scheduling.poll_interval 必须大于 0")
+		}
+		if c.Scheduling.MaxTaskBytes <= 0 {
+			add("scheduling.max_task_bytes 必须大于 0")
+		}
+	}
+
 	return errors.Join(errs...)
 }
 
@@ -227,6 +264,25 @@ func isLoopbackHost(host string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+// validateShadowModel 校验影子基线模型：必须是模型池里的 strong 档模型（§8）。
+func (c *Config) validateShadowModel(value string) error {
+	if value == "" {
+		return nil
+	}
+	provider, id, ok := ParseRef(value)
+	if !ok {
+		return fmt.Errorf("telemetry.shadow_model 必须是 provider/model 形式，当前为 %q", value)
+	}
+	m, ok := c.ModelByRef(provider, id)
+	if !ok {
+		return fmt.Errorf("telemetry.shadow_model 引用的模型 %q 不在模型池里", value)
+	}
+	if m.Tier != TierStrong {
+		return fmt.Errorf("telemetry.shadow_model 引用的模型 %q 是 %s 档，影子基线必须是 strong 档", value, m.Tier)
+	}
+	return nil
 }
 
 // validatePinRef 校验 "provider/model" 形式的固定模型引用。

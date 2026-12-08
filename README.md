@@ -14,8 +14,15 @@ MiniMax / DeepSeek 模型池中选择模型；管理面只有 CLI + loopback 管
 - 上下文裁剪：请求超过上下文上限时从最旧 user 轮次裁剪并清理孤立 tool 消息，
   裁剪动作写入决策日志 `absorbed`
 - 决策日志记录 `prefix_hash` 与 `absorbed`，可对照上游 `cache_read_tokens` 验证稳定前缀
-- Prometheus 指标：请求数/耗时/TTFT、token、成本、缓存命中、额度余量、熔断状态，
+- Prometheus 指标：请求数/耗时/TTFT、token、成本、缓存命中、额度余量、熔断状态、
+  影子流量（`llmgw_shadow_*`）、延迟任务（`llmgw_deferred_tasks_total`），
   独立监听 `telemetry.metrics_addr`（默认 `:9090`）
+- 分时段调度：高峰期带 `X-GW-Deferrable: true` 的非流式请求入队并返回 202 + 任务 ID，
+  空闲时段执行，`GET /v1/tasks/{id}` 轮询结果；队列 Redis 持久化，结果按 client 隔离
+- 影子流量：主路由落到非 strong 档且非固定模型时，按 `telemetry.shadow_traffic_ratio`
+  抽样把同一请求另发强模型，只记录不返回；结果写入独立的 `telemetry.shadow_log`
+  （含 prompt 与两份输出），`X-GW-Shadow: off` 单次关闭，`shadow_store_content: false`
+  时只记元数据与哈希
 - 订阅额度三层：官方 `remains` 快照同步、百分比闸门、在途预扣 + 结算/回滚、
   EWMA 在线校准、额度耗尽冷却；Redis Lua 原子预扣，未配置 Redis 时退回进程内存储
 - 限流：按 `(clientID, agent)` 的 RPM / TPM 滑动窗口与并发上限（`isolation.limits`）
@@ -54,7 +61,7 @@ MiniMax / DeepSeek 模型池中选择模型；管理面只有 CLI + loopback 管
 
 **尚未实现**（按 DESIGN 路线图）：
 
-- P1 SQLite 用量明细、影子流量与质量回归脚本、分时段调度
+- P1 SQLite 用量明细、Prometheus 看板（含 client 维度）
 - P2 L2 语义缓存、分类器路由、级联升级
 - 额度耗尽后的同模型按量 Key 切换（当前按 DESIGN §5.3/§6.5 由路由改选按量模型）
 
@@ -139,6 +146,61 @@ wire_api = "responses"
 
 `llmgw agent snippet codex` 会按当前监听地址生成同样片段。
 
+## 分时段调度
+
+打开 `scheduling.enabled` 后，高峰期（按 `pricing.peak_hours` 判定）带
+`X-GW-Deferrable: true` 的**非流式**请求不会立即执行：网关把它入队并返回 202，
+客户端用任务 ID 轮询，空闲时段由后台 worker 执行。
+
+```bash
+# 高峰期提交：返回 202 与任务 ID
+curl -sS -D - http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" -H "X-GW-Deferrable: true" \
+  -H 'content-type: application/json' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"整理这份日志"}]}'
+
+# 轮询：排队中返回 202，完成后回放原协议响应
+curl -sS http://127.0.0.1:8080/v1/tasks/task_xxx \
+  -H "Authorization: Bearer $GATEWAY_API_KEY"
+```
+
+行为约定：
+
+- 流式请求立即执行，响应头 `X-GW-Deferred: stream` 说明未延迟。
+- 请求体超过 `scheduling.max_task_bytes` 时直接执行（`X-GW-Deferred: body_too_large`）。
+- 队列满返回 503 `deferral_queue_full`，不会按高峰价静默执行。
+- 排队阶段不调用上游、不预扣额度；执行时走完整的路由、额度与日志链路。
+- 任务按虚拟 Key 隔离，其他 Key 轮询返回 404；结果保留 `scheduling.task_ttl`。
+
+## 质量回归脚本
+
+`scripts/` 下三个 Python 脚本只依赖标准库，通过网关自身的 `/v1/chat/completions` 调用，
+因此只需要一个网关虚拟 Key，不需要任何上游密钥。
+
+```bash
+export GATEWAY_API_KEY=<网关虚拟 Key>
+
+# 1. 影子流量报表：读 logs/shadow.jsonl，盲评后输出质量保持率与成本削减率
+python3 scripts/shadow_report.py --log logs/shadow.jsonl --output results.jsonl
+python3 scripts/shadow_report.py --log logs/shadow.jsonl --no-judge        # 只看成本与用量
+python3 scripts/shadow_report.py --log logs/shadow.jsonl --min-quality-keep 0.95
+
+# 2. 回归集：逐条跑 auto 与 auto:strong，盲评后出同口径报表
+python3 scripts/regression.py --cases regression/cases.jsonl --decision-log logs/decision.jsonl
+```
+
+回归集是 JSON Lines，每行一条：
+
+```json
+{"id": "case-001", "prompt": "用 Python 写一个二分查找"}
+{"id": "case-002", "messages": [{"role": "user", "content": "..."}], "tools": [], "max_tokens": 1024}
+```
+
+口径：质量保持率 =（主路由胜 + 0.5 × 平局）/ 已评审数，附带自助法 95% 置信区间；
+A/B 位置按用例 ID 决定是否交换，消除位置偏置且可复现。评审调用本身走网关并可命中
+L1 缓存，重复跑同一批日志不会重复计费。订阅额度内模型的按量成本记 0，所以报表同时
+给出「窗口消耗削减率」。退出码：0 正常，1 未达门槛，2 输入或配置错误。
+
 ## CLI 管理
 
 ```bash
@@ -164,6 +226,7 @@ llmgw quota cooldown clear               # 清除额度耗尽冷却
 
 ```
 cmd/llmgw/             serve / version / doctor / 管理 CLI
+scripts/                质量回归脚本（shadow_report / regression / gwjudge）
 internal/config/       配置加载、校验、分层 overrides、原子快照
 internal/identity/     虚拟 Key 与认证头归一化
 internal/protocol/ir/  统一内部表示
@@ -177,11 +240,12 @@ internal/health/       连续失败熔断与延迟窗口
 internal/quota/        额度快照同步、Redis/内存后端、预扣结算、校准、冷却
 internal/limit/        RPM / TPM / 并发限流
 internal/cache/        L1 精确缓存与稳定前缀哈希
+internal/tasks/        分时段调度的延迟任务队列（memory / redis）
 internal/metrics/      Prometheus 指标
 internal/agent/        Agent Profile 识别
 internal/server/       业务 HTTP 面与请求生命周期
 internal/admin/        loopback 管理 API 与审计
-internal/telemetry/    决策日志
+internal/telemetry/    决策日志、影子对比日志、JSONL 写入
 ```
 
 ## 已知限制
@@ -200,3 +264,19 @@ internal/telemetry/    决策日志
 - Responses 会话状态按 client 隔离；内存实现重启即丢，`previous_response_id` 会明确报错而不是静默重开。
 - L1 缓存只缓存非流式成功响应；流式请求不写缓存。缓存命中仍受 RPM/TPM 限流约束。
 - 缓存不区分 `temperature > 0`，同一规范化请求会复用上一次响应；需要多样性时用 `X-GW-Cache: off`。
+- 影子日志含完整 prompt 与两份输出，是「不记录完整 prompt」的唯一例外；需自行设保留期，
+  敏感场景用 `X-GW-Shadow: off` 或 `shadow_store_content: false`。
+- 影子调用不写健康状态、不占限流名额，但真实消耗额度与费用；`shadow_max_concurrent`
+  只限制并发数，不限制累计花费。
+- 影子日志按字段上限截断（prompt 20 万字符、单侧输出 10 万字符），超长 Agent 上下文
+  的评审结论会基于截断后的内容。
+- 回归脚本的成本取自决策日志（按 `request_id` 关联）；未传 `--decision-log` 时成本列为 0。
+- `routing.mode: complexity` 下 `auto` 是否真的落到 light 档取决于模型池：按量 light 档在
+  默认权重下常被质量分压过，订阅 light 档因订阅加权更容易胜出。回归报表会提示
+  「路由与基线同模型」的用例数。
+- 未配置 Redis 时延迟任务队列走进程内存储，重启丢失排队任务；已执行的结果同理会丢。
+- 延迟任务不保存认证头，只保存虚拟 Key 名称；回放不经过认证与限流中间件。
+  提交时的 RPM 与并发限制已生效，回放不再做 TPM 预检。
+- Responses 协议的延迟任务在空闲时段重新解码，`previous_response_id` 按执行时刻的
+  会话状态展开；会话已过期时该任务返回 400 并作为结果保存。
+- 延迟任务执行结果完整保存在队列后端（含响应体），大响应会占用 Redis 内存。

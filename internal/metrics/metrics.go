@@ -13,15 +13,19 @@ import (
 
 // Metrics 持有网关的全部指标，使用独立 Registry 便于测试。
 type Metrics struct {
-	reg       *prometheus.Registry
-	requests  *prometheus.CounterVec
-	duration  *prometheus.HistogramVec
-	ttft      *prometheus.HistogramVec
-	tokens    *prometheus.CounterVec
-	cost      *prometheus.CounterVec
-	cacheHits *prometheus.CounterVec
-	quota     *prometheus.GaugeVec
-	breaker   *prometheus.GaugeVec
+	reg         *prometheus.Registry
+	requests    *prometheus.CounterVec
+	duration    *prometheus.HistogramVec
+	ttft        *prometheus.HistogramVec
+	tokens      *prometheus.CounterVec
+	cost        *prometheus.CounterVec
+	cacheHits   *prometheus.CounterVec
+	quota       *prometheus.GaugeVec
+	breaker     *prometheus.GaugeVec
+	shadowRuns  *prometheus.CounterVec
+	shadowSkips *prometheus.CounterVec
+	shadowCost  *prometheus.CounterVec
+	deferred    *prometheus.CounterVec
 }
 
 // New 创建并注册指标。
@@ -54,8 +58,21 @@ func New() *Metrics {
 		breaker: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "llmgw_circuit_open", Help: "熔断状态（1=打开）",
 		}, []string{"model"}),
+		shadowRuns: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "llmgw_shadow_requests_total", Help: "影子流量对比数（按状态/主模型/影子模型）",
+		}, []string{"status", "primary_model", "shadow_model"}),
+		shadowSkips: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "llmgw_shadow_skipped_total", Help: "影子流量未抽样数（按原因）",
+		}, []string{"reason"}),
+		shadowCost: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "llmgw_shadow_cost_yuan_total", Help: "影子调用额外成本（元）",
+		}, []string{"model", "provider"}),
+		deferred: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "llmgw_deferred_tasks_total", Help: "分时段调度任务数（按状态）",
+		}, []string{"status"}),
 	}
-	m.reg.MustRegister(m.requests, m.duration, m.ttft, m.tokens, m.cost, m.cacheHits, m.quota, m.breaker)
+	m.reg.MustRegister(m.requests, m.duration, m.ttft, m.tokens, m.cost, m.cacheHits, m.quota, m.breaker,
+		m.shadowRuns, m.shadowSkips, m.shadowCost, m.deferred)
 	return m
 }
 
@@ -120,4 +137,31 @@ func (m *Metrics) SetBreaker(model string, open bool) {
 		v = 1
 	}
 	m.breaker.WithLabelValues(model).Set(v)
+}
+
+// ShadowSkipped 记录一次未抽样。
+func (m *Metrics) ShadowSkipped(reason string) {
+	if m == nil {
+		return
+	}
+	m.shadowSkips.WithLabelValues(reason).Inc()
+}
+
+// DeferredTask 记录一次延迟任务状态变化（queued / executed / error / rejected）。
+func (m *Metrics) DeferredTask(status string) {
+	if m == nil {
+		return
+	}
+	m.deferred.WithLabelValues(status).Inc()
+}
+
+// ObserveShadow 记录一次影子对比的结果与额外成本。
+func (m *Metrics) ObserveShadow(status, primaryModel, shadowModel string, yuan float64, provider string) {
+	if m == nil {
+		return
+	}
+	m.shadowRuns.WithLabelValues(status, primaryModel, shadowModel).Inc()
+	if yuan > 0 {
+		m.shadowCost.WithLabelValues(shadowModel, provider).Add(yuan)
+	}
 }

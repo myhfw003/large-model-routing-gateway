@@ -137,6 +137,23 @@ func (m *Manager) Allowed(model config.ModelConfig, estTokens int, now time.Time
 	return true, ""
 }
 
+// WindowPct 把一次实际用量折算成订阅窗口百分比，供影子对比等报表使用。
+// 按量模型、缺少校准值或额度后端不可用时返回 0。
+func (m *Manager) WindowPct(ctx context.Context, model config.ModelConfig, totalTokens int) float64 {
+	if model.Plan == "" || totalTokens <= 0 {
+		return 0
+	}
+	plan, ok := m.planConfig(model.Plan)
+	if !ok {
+		return 0
+	}
+	consumption, err := m.consumption(ctx, model.Plan, model.ID, plan)
+	if err != nil || consumption <= 0 {
+		return 0
+	}
+	return float64(totalTokens) / consumption * 100
+}
+
 // Reserve 原子检查并预扣在途额度。失败返回原因，调用方应顺延兜底链（§3.2 第 5 步）。
 func (m *Manager) Reserve(ctx context.Context, model config.ModelConfig, estTokens int, now time.Time) (token, reason string, ok bool) {
 	if model.Plan == "" {

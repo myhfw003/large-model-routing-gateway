@@ -149,6 +149,7 @@ flowchart TB
 | `/v1/messages/count_tokens` | POST | Anthropic Messages | 同协议 | **Agent 专有（官方标注为可选端点）**：本地估算 token，不调上游、不计费、不扣额度；缺失时 Claude Code 会退化为按字符估算 |
 | `/v1/responses` | POST | OpenAI Responses API | 同协议 | Codex CLI；需处理 `previous_response_id` 状态 |
 | `/v1/models` | GET | OpenAI 风格 | 同协议 | 列出 `auto`、模型池**及全部别名**（Codex / Claude Code 会做模型发现）。Claude Code 以 `?limit=1000` 请求、3 秒超时、任何重定向都视为失败；条目需含 `id`，可选 `display_name` / `description` |
+| `/v1/tasks/{id}` | GET | 网关自有 | JSON | 分时段调度的结果轮询（§7.2）：排队中返回 202，完成后回放原协议的响应体与 `X-GW-*` 头；任务按 client 隔离 |
 | `/admin/status` | GET | 管理 API | JSON | 版本、路由模式、各作用域 pin、额度、熔断、在途（§10.5） |
 | `/admin/config` | GET/PUT/POST | 管理 API | JSON | 读有效配置 / 写运行时覆盖 / 重新加载（§10.5） |
 | `/admin/models` | GET/POST | 管理 API | JSON | 模型池、启停、能力与定价元数据 |
@@ -811,6 +812,14 @@ func EffectiveCost(m ModelSpec, u Usage, now time.Time, hitRatio float64) float6
 | P1 | L2 语义缓存（embedding + 余弦 ≥0.90；`temperature>0` / 工具调用时跳过） | 相似问法复用，需防误命中 | P2 |
 | P2 | 级联升级（小模型先答、置信度低升强模型） | 只在延迟容忍场景开，防成本翻倍 | P2 |
 
+> **分时段调度（已实现，2026-12-08）**：请求带 `X-GW-Deferrable: true` 且当前处于高峰时段时，网关把原始请求体入队并立即返回 `202` 与任务 ID（`Location: /v1/tasks/{id}`，带 `Retry-After`）；空闲时段由后台 worker 取出，按原协议重新解码并走与在线请求相同的生命周期，结果保存后用同一端点轮询回放。
+>
+> - 只延迟非流式请求；流式请求立即执行并在响应头 `X-GW-Deferred: stream` 说明原因。请求体超过 `scheduling.max_task_bytes` 时直接执行（`X-GW-Deferred: body_too_large`），避免把巨大的 Agent 上下文塞进队列。
+> - 队列满时返回 `503 deferral_queue_full`，**不**静默按高峰价执行；全天都是高峰时同样直接执行。
+> - 认证头（`Authorization` / `x-api-key` / `Cookie`）不入队，只保存 client 名称与白名单请求头；回放时注入身份，不经过认证与 RPM/并发中间件，也不再消耗 TPM 预检额度。
+> - 队列后端与额度一致：配置 Redis 用 Redis（重启保留），否则进程内存储（重启丢失排队任务）。
+> - 结果与任务按 client 隔离，其他虚拟 Key 轮询同一任务返回 404。
+
 > **稳定前缀规范**（上游是自动前缀缓存，前缀逐字稳定是唯一可控变量）：网关不得重排 messages、不得在 system 前注入时间戳或随机 ID、不得把 system 数组合并为单个字符串（Claude Code 归因块要求独立数组项）；工具定义的顺序与 JSON 序列化必须确定（Go map 统一按 key 排序）；历史消息里的 `reasoning_content` 等扩展字段不得回写到上游（是否触发 400 在 M1 实测）。缓存键按「规范化后的完整 prompt」计算；`X-GW-Cache: off` 可显式关闭。前缀命中率必须用 `cache_read_tokens` 实测验证，不能只看厂商文档。
 
 > RouteLLM 的省成本前提是**只调用一次模型**；本设计不做「多模型生成再择优」，也不默认开启级联。
@@ -819,8 +828,14 @@ func EffectiveCost(m ModelSpec, u Usage, now time.Time, hitRatio float64) float6
 
 ## 8. 质量保障与可观测
 
-- **影子流量**：按比例把同一请求额外发给强模型，只记录不返回，对照计算「质量保持率」。P0 阶段 `auto` 默认走 strong，不需要影子，默认比例 **0**；打开复杂度路由后设为 2%。
-- **回归集**：保留 200~500 条真实 prompt，定期跑「全强模型基线」与「路由结果」对比。P0 阶段只观测，不设硬承诺。参考口径：RouteLLM 在 MT-Bench 上是质量保持 95%、成本削减 85%，但 MMLU 只有 45%、GSM8K 只有 35%，2026 年独立复现约 31.7%；编程 Agent 流量的任务分布不同，不可照搬。打开复杂度路由的门槛由实测数据决定。
+- **影子流量**：按比例把同一请求额外发给强模型，只记录不返回，对照计算「质量保持率」。P0 阶段 `auto` 默认走 strong，不需要影子，默认比例 **0**；打开复杂度路由后设为 2%。已确认的实现口径（2026-12-07）：
+  - **抽样条件**：仅当主路由落到非 strong 档且不是固定模型（pin）时抽样；按 `request_id` 哈希做确定性抽样，同一请求可复现；`X-GW-Shadow: off` 单次关闭。
+  - **基线模型**：`telemetry.shadow_model` 显式指定，否则在满足能力与健康约束的 strong 档里取 `quality` 最高者，优先额度闸门放行的模型。
+  - **执行隔离**：影子调用走独立 context 与超时，不受客户端断开影响；不写健康状态、不占限流名额（另有 `shadow_max_concurrent` 上限）；但真实消耗额度与费用，因此同样走额度预扣与结算，并计入独立指标 `llmgw_shadow_*`。
+  - **留存原文**：影子日志（`telemetry.shadow_log`）单独文件，保存渲染后的 prompt、工具定义与两份输出，按字段上限截断；这是 §12「不记录完整 prompt」的唯一例外，需单独设保留期。`shadow_store_content: false` 时只记元数据与 `prompt_hash`。
+  - **质量判定**：LLM 盲评。`scripts/shadow_report.py` 用强模型对两份输出做 A/B 盲评（按 `request_id` 决定是否交换位置以消除位置偏置），质量保持率 =（主路由胜 + 0.5 × 平局）/ 已评审数，并给出自助法 95% 置信区间。
+  - **成本口径**：订阅额度内模型 `EffectiveCost=0`，按量口径的成本削减率会偏高，因此同时报告「窗口消耗削减率」（按 token 折算到 5 小时窗口的百分比）。
+- **回归集**：保留 200~500 条真实 prompt，定期跑「全强模型基线」与「路由结果」对比。P0 阶段只观测，不设硬承诺。参考口径：RouteLLM 在 MT-Bench 上是质量保持 95%、成本削减 85%，但 MMLU 只有 45%、GSM8K 只有 35%，2026 年独立复现约 31.7%；编程 Agent 流量的任务分布不同，不可照搬。打开复杂度路由的门槛由实测数据决定。`scripts/regression.py` 对回归集逐条跑 `auto` 与 `auto:strong`，盲评后出同口径报表；路由与基线选中同一模型的用例会在报表中单列提示。
 - **质量下限硬约束**（§5.3 第 1 条）是保质量的主要机制；`X-GW-Quality: high` 可强制走 strong 档。
 - **决策日志字段**：`request_id`、时间戳、协议、决策与理由、provider/model、复杂度分、候选中各模型得分与落选原因、`input/output/cache tokens`、TTFT、总耗时、`EffectiveCost`（元）、额度扣减、fallback 次数、缓存命中、usage 是否估算。
 - **Prometheus 指标**：请求数（按协议/模型/档位）、TTFT / 总延迟直方图、token 与成本计数器、缓存命中率、额度余量 gauge、熔断状态、路由决策分布。
@@ -1008,9 +1023,23 @@ cache:
   l2_semantic: { enabled: false, threshold: 0.90 }   # P2 开启
   stable_prefix: true                                 # 禁止重排 / 注入随机前缀
 
+scheduling:                    # 分时段调度：高峰期把可延迟任务排到空闲时段（§7.2）
+  enabled: false               # 打开后，带 X-GW-Deferrable 的请求在高峰期返回 202 + 任务 ID
+  workers: 2                   # 空闲时段的并发执行数
+  max_queue: 1000              # 队列上限；满时返回 503，不按高峰价静默执行
+  task_ttl: 168h               # 任务与结果的保留期
+  poll_interval: 30s           # 后台检查峰谷的间隔
+  max_task_bytes: 1048576      # 超过该大小的请求体不延迟，直接执行
+
 telemetry:
   decision_log: "logs/decision.jsonl"
+  # 影子流量：按比例把同一请求额外发给强模型，只记录不返回（§8）
   shadow_traffic_ratio: 0.00                          # P0 为 0；打开复杂度路由后设 0.02
+  shadow_log: "logs/shadow.jsonl"                     # 含完整 prompt 与两份输出，属敏感文件，需设保留期
+  shadow_model: ""                                    # 影子基线 provider/model；空 = 自动选 quality 最高的 strong 档
+  shadow_store_content: true                          # false 时只记元数据与 prompt_hash，不落原文
+  shadow_max_concurrent: 2                            # 并发影子调用上限，防止挤占上游配额
+  shadow_timeout: 120s                                # 单次影子调用与等待主请求结果的超时
   metrics_addr: ":9090"
   usage_db: "data/usage.db"                          # SQLite，可选
 ```
@@ -1081,7 +1110,9 @@ telemetry:
 | `models[].enabled` / `quality` / `capabilities` / `context_limit` / `max_output` | 热生效 |
 | `pricing.*` / `plans.*` / `cache.*` / `isolation.limits.*` | 热生效 |
 | `server.api_keys` | 热生效（下一次请求起使用新密钥集合） |
-| `admin.addr` / `admin.token_env` / `server.addr` / `redis.*` / `protocols.*` | 需重启；`config set` 返回 `restart_required: true`，写入覆盖但不立即应用 |
+| `admin.addr` / `admin.token_env` / `server.addr` / `redis.*` / `protocols.*` / `telemetry.decision_log` / `telemetry.shadow_log` / `telemetry.metrics_addr` | 需重启；`config set` 返回 `restart_required: true`，写入覆盖但不立即应用 |
+| `telemetry.shadow_traffic_ratio` / `shadow_model` / `shadow_store_content` / `shadow_max_concurrent` / `shadow_timeout` | 热生效（影子日志文件在启动时打开，路径不变） |
+| `scheduling.*` | 热生效（队列后端在启动时确定：有 Redis 用 Redis，否则进程内存储） |
 
 > 热更新只替换整个配置快照，禁止逐字段修改共享结构体（§4.14）。进行中的请求继续使用其解析时的配置与决策。
 
@@ -1159,10 +1190,12 @@ llm-gateway/
 │   ├── router/          features / complexity / filter / score / engine / decision / pin
 │   ├── quota/           window / redis_lua / reserve_settle / admin
 │   ├── cache/           exact / semantic / stable_prefix
+│   ├── tasks/           分时段调度的延迟任务队列（memory / redis）
 │   ├── cost/            pricing / estimator
 │   ├── health/          breaker / probe / latency_window
 │   ├── config/          load / validate / merge(overrides) / watch(SIGHUP, fsnotify)
-│   └── telemetry/       decision_log / metrics / shadow
+│   └── telemetry/       decision_log / shadow / jsonl
+├── scripts/             shadow_report.py / regression.py / gwjudge.py（质量回归脚本，Python 标准库）
 └── test/                集成用例、故障注入、协议 golden 用例、CLI/管理 API 用例
 ```
 
@@ -1328,6 +1361,9 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 15. ✅ **已确认（2026-12-07）**：固定到订阅模型且额度耗尽时默认 `fail`（明确报 429）；请求级切回 `model=auto` 或执行 `llmgw model unpin` 后，自动路由按额度闸门过滤掉已耗尽模型，改选仍有额度的模型。`fallback` 保留为可选配置。
 16. ✅ **已确认（2026-12-07）**：管理 API 默认 `127.0.0.1:1007`；不做 admin token 轮换命令，token 只从 `GW_ADMIN_TOKEN` 读取，更换时改环境变量并重启网关。
 17. **新增（v0.3）**：是否需要更多 pin 作用域（如按模型别名组、按时间段）；当前支持请求级 / Agent / 虚拟 Key / 全局四级（别名归属请求级）。
+18. ✅ **已确认（2026-12-07）**：影子流量的质量保持率用 **LLM 盲评**判定，并在独立日志中留存 prompt 与两份输出（§8）；这是「不记录完整 prompt」的例外，靠 `shadow_store_content` 开关与保留期控制。回归脚本见 `scripts/`。
+19. ✅ **已确认并实现（2026-12-07 确认，2026-12-08 实现）**：分时段调度采用 **排队 + 202 + 轮询**——高峰期收到 `X-GW-Deferrable` 请求先入持久队列，立即返回 202 与任务 ID，客户端轮询 `GET /v1/tasks/{id}`，空闲时段执行（§7.2）。
+20. **新增**：影子日志的保留期与轮转方式（日志文件按大小切分还是外部 logrotate），以及盲评用的评审模型是否固定为 `deepseek-v4-pro`。
 
 ---
 

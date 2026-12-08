@@ -16,6 +16,8 @@ type ctxKey int
 const (
 	ctxRequestID ctxKey = iota
 	ctxClient
+	// ctxDeferredReplay 标记由延迟队列回放的请求，避免再次入队。
+	ctxDeferredReplay
 )
 
 func withRequestID(next http.Handler) http.Handler {

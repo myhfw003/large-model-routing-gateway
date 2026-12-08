@@ -180,6 +180,27 @@ func (s *Schedule) IsPeak(now time.Time, holidays []string) bool {
 	return false
 }
 
+// NextOffPeak 返回 now 之后（含 now）第一个不在高峰时段的时刻。
+//
+// 用于分时段调度：高峰期入队的任务在这里返回的时刻之后执行。
+// 当前已是空闲时段时直接返回 now；7 天内找不到空闲时段（配置把全天都
+// 划成高峰）时返回 ok=false，调用方应放弃延迟或拒绝入队。
+func (s *Schedule) NextOffPeak(now time.Time, holidays []string) (time.Time, bool) {
+	if s == nil || !s.IsPeak(now, holidays) {
+		return now, true
+	}
+	// 峰值窗口边界都在整分钟上，按分钟递推即可。
+	t := now.Truncate(time.Minute).Add(time.Minute)
+	const maxLookahead = 7 * 24 * 60
+	for i := 0; i < maxLookahead; i++ {
+		if !s.IsPeak(t, holidays) {
+			return t, true
+		}
+		t = t.Add(time.Minute)
+	}
+	return time.Time{}, false
+}
+
 // PriceFor 按峰谷选择价格档。
 func PriceFor(p config.ModelPricing, peak bool) config.Price {
 	if peak {

@@ -240,3 +240,66 @@ func TestModelByID(t *testing.T) {
 		t.Fatal("ModelByID(nope) 不应命中")
 	}
 }
+func TestValidateShadowTelemetry(t *testing.T) {
+	strong := `  - id: deepseek-v4-pro
+    provider: deepseek
+    tier: strong
+    quality: 0.95
+    capabilities: [reasoning, code, tools, json]
+    context_limit: 1000000
+`
+	// 把 strong 模型插到 models 列表末尾（fallback 之后、telemetry 之前）。
+	base := strings.Replace(validConfig, "routing:\n", strong+"routing:\n", 1)
+	base = strings.Replace(base,
+		"    deepseek-flash: { peak: { in: 2.0, out: 8.0, cache_hit: 0.04 }, off: { in: 1.0, out: 4.0, cache_hit: 0.02 } }",
+		"    deepseek-flash: { peak: { in: 2.0, out: 8.0, cache_hit: 0.04 }, off: { in: 1.0, out: 4.0, cache_hit: 0.02 } }\n"+
+			"    deepseek-v4-pro: { peak: { in: 9.0, out: 27.0, cache_hit: 0.30 }, off: { in: 4.5, out: 13.5, cache_hit: 0.15 } }", 1)
+
+	t.Run("比例大于 0 时必须配置日志路径", func(t *testing.T) {
+		_, err := Parse([]byte(base + "  shadow_traffic_ratio: 0.02\n"))
+		if err == nil || !strings.Contains(err.Error(), "shadow_log") {
+			t.Fatalf("期望报缺少 shadow_log，实际: %v", err)
+		}
+	})
+
+	t.Run("完整配置通过并应用默认值", func(t *testing.T) {
+		cfg, err := Parse([]byte(base + "  shadow_traffic_ratio: 0.02\n  shadow_log: \"logs/shadow.jsonl\"\n"))
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		if cfg.Telemetry.ShadowMaxConcurr != 2 || cfg.Telemetry.ShadowTimeout.Std() != 120*time.Second {
+			t.Errorf("默认值 = %d / %v", cfg.Telemetry.ShadowMaxConcurr, cfg.Telemetry.ShadowTimeout.Std())
+		}
+	})
+
+	t.Run("比例越界", func(t *testing.T) {
+		_, err := Parse([]byte(base + "  shadow_traffic_ratio: 1.5\n  shadow_log: \"logs/shadow.jsonl\"\n"))
+		if err == nil || !strings.Contains(err.Error(), "shadow_traffic_ratio") {
+			t.Fatalf("期望报比例越界，实际: %v", err)
+		}
+	})
+
+	t.Run("基线模型必须是 strong 档", func(t *testing.T) {
+		_, err := Parse([]byte(base + "  shadow_model: \"deepseek/deepseek-flash\"\n"))
+		if err == nil || !strings.Contains(err.Error(), "strong") {
+			t.Fatalf("期望报基线档位错误，实际: %v", err)
+		}
+	})
+
+	t.Run("基线模型必须存在", func(t *testing.T) {
+		_, err := Parse([]byte(base + "  shadow_model: \"deepseek/nope\"\n"))
+		if err == nil || !strings.Contains(err.Error(), "不在模型池里") {
+			t.Fatalf("期望报模型不存在，实际: %v", err)
+		}
+	})
+
+	t.Run("合法基线通过", func(t *testing.T) {
+		cfg, err := Parse([]byte(base + "  shadow_model: \"deepseek/deepseek-v4-pro\"\n"))
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		if cfg.Telemetry.ShadowModel != "deepseek/deepseek-v4-pro" {
+			t.Errorf("shadow_model = %q", cfg.Telemetry.ShadowModel)
+		}
+	})
+}

@@ -47,6 +47,7 @@ type Config struct {
 	Models       []ModelConfig             `yaml:"models"`
 	Routing      RoutingConfig             `yaml:"routing"`
 	Cache        CacheConfig               `yaml:"cache"`
+	Scheduling   SchedulingConfig          `yaml:"scheduling"`
 	Telemetry    TelemetryConfig           `yaml:"telemetry"`
 }
 
@@ -315,12 +316,30 @@ type L2Config struct {
 	Threshold float64 `yaml:"threshold"`
 }
 
+// SchedulingConfig 是分时段调度参数（DESIGN §7.2）。
+//
+// 高峰期收到的 X-GW-Deferrable 请求先入队并返回 202，空闲时段再执行。
+// 队列后端在启动时确定：配置了 Redis 用 Redis，否则用进程内存储。
+type SchedulingConfig struct {
+	Enabled      bool     `yaml:"enabled"`
+	Workers      int      `yaml:"workers"`        // 空闲时段并发执行数
+	MaxQueue     int      `yaml:"max_queue"`      // 队列上限，满时返回 503
+	TaskTTL      Duration `yaml:"task_ttl"`       // 任务与结果的保留期
+	PollInterval Duration `yaml:"poll_interval"`  // worker 检查峰谷的间隔
+	MaxTaskBytes int64    `yaml:"max_task_bytes"` // 超过该大小的请求体不延迟，直接执行
+}
+
 // TelemetryConfig 是可观测性参数。
 type TelemetryConfig struct {
-	DecisionLog        string  `yaml:"decision_log"`
-	ShadowTrafficRatio float64 `yaml:"shadow_traffic_ratio"`
-	MetricsAddr        string  `yaml:"metrics_addr"`
-	UsageDB            string  `yaml:"usage_db"`
+	DecisionLog        string   `yaml:"decision_log"`
+	ShadowTrafficRatio float64  `yaml:"shadow_traffic_ratio"`
+	ShadowLog          string   `yaml:"shadow_log"`
+	ShadowModel        string   `yaml:"shadow_model"`
+	ShadowStoreContent bool     `yaml:"shadow_store_content"`
+	ShadowMaxConcurr   int      `yaml:"shadow_max_concurrent"`
+	ShadowTimeout      Duration `yaml:"shadow_timeout"`
+	MetricsAddr        string   `yaml:"metrics_addr"`
+	UsageDB            string   `yaml:"usage_db"`
 }
 
 // ModelByID 按模型 ID 查找模型配置。

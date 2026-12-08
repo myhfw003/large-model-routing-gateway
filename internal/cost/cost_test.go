@@ -115,3 +115,56 @@ func TestEffectiveCostMissingPricing(t *testing.T) {
 		t.Error("缺少定价的按量模型应返回 ok=false")
 	}
 }
+
+func TestNextOffPeak(t *testing.T) {
+	s := mustSchedule(t, "Mon-Fri 09:00-12:00,14:00-18:00 Asia/Shanghai")
+	holidays := []string{"2026-12-08"}
+
+	tests := []struct {
+		name   string
+		at     time.Time
+		want   time.Time
+		wantOK bool
+	}{
+		// 2026-12-07 是周一。
+		{"高峰中段", beijing(t, 2026, 12, 7, 9, 30), beijing(t, 2026, 12, 7, 12, 0), true},
+		{"下午高峰", beijing(t, 2026, 12, 7, 14, 0), beijing(t, 2026, 12, 7, 18, 0), true},
+		{"已经是空闲时段", beijing(t, 2026, 12, 7, 20, 0), beijing(t, 2026, 12, 7, 20, 0), true},
+		// 周五下午高峰的下一段空闲从 18:00 开始，跨周末。
+		{"周五傍晚", beijing(t, 2026, 12, 11, 17, 30), beijing(t, 2026, 12, 11, 18, 0), true},
+		// 节假日全天按空闲价。
+		{"节假日视为空闲", beijing(t, 2026, 12, 8, 10, 0), beijing(t, 2026, 12, 8, 10, 0), true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := s.NextOffPeak(tc.at, holidays)
+			if ok != tc.wantOK {
+				t.Fatalf("ok = %v，期望 %v", ok, tc.wantOK)
+			}
+			if !got.Equal(tc.want) {
+				t.Errorf("NextOffPeak = %v，期望 %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNextOffPeakAlwaysPeak(t *testing.T) {
+	// 配置语法表达不出「全天高峰」（时段左闭右开），这里直接构造，
+	// 验证防御分支：找不到空闲时段时返回 ok=false，调用方不应无限延迟。
+	days := make(map[time.Weekday]bool, 7)
+	for d := time.Sunday; d <= time.Saturday; d++ {
+		days[d] = true
+	}
+	s := &Schedule{
+		loc:   time.UTC,
+		days:  days,
+		spans: []span{{start: 0, end: 24 * 60}},
+	}
+	at := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC) // 周一
+	if !s.IsPeak(at, nil) {
+		t.Fatal("该时刻应处于高峰")
+	}
+	if got, ok := s.NextOffPeak(at, nil); ok {
+		t.Errorf("找不到空闲时段时应返回 ok=false，实际 %v", got)
+	}
+}

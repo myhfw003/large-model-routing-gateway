@@ -174,8 +174,23 @@ cache:
   l2_semantic: { enabled: false, threshold: 0.90 }   # P2 开启
   stable_prefix: true                                 # 禁止重排 / 注入随机前缀
 
+scheduling:                   # 分时段调度：高峰期把可延迟任务排到空闲时段（DeepSeek 半价）
+  enabled: false              # 打开后，带 X-GW-Deferrable 的请求在高峰期返回 202 + 任务 ID
+  workers: 2                  # 空闲时段的并发执行数
+  max_queue: 1000             # 队列上限；满时返回 503，不按高峰价静默执行
+  task_ttl: 168h              # 任务与结果的保留期
+  poll_interval: 30s          # 后台检查峰谷的间隔
+  max_task_bytes: 1048576     # 超过 1 MiB 的请求体不延迟，直接执行
+
 telemetry:
   decision_log: "logs/decision.jsonl"
+  # 影子流量：按比例把同一请求额外发给强模型，只记录不返回（DESIGN §8）。
+  # 只在主路由落到非 strong 档且非固定模型时抽样；X-GW-Shadow: off 可单次关闭。
   shadow_traffic_ratio: 0.00                          # P0 为 0；打开复杂度路由后设 0.02
+  shadow_log: "logs/shadow.jsonl"                     # 含完整 prompt 与两份输出，属敏感文件，需设保留期
+  shadow_model: ""                                    # 影子基线 provider/model；空 = 自动选 quality 最高的 strong 档
+  shadow_store_content: true                          # false 时只记元数据与 prompt_hash，不落原文
+  shadow_max_concurrent: 2                            # 并发影子调用上限，防止挤占上游配额
+  shadow_timeout: 120s                                # 单次影子调用与等待主请求结果的超时
   metrics_addr: ":9090"
   usage_db: "data/usage.db"                          # SQLite，可选

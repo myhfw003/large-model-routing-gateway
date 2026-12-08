@@ -28,6 +28,7 @@ import (
 	"github.com/yourorg/large-model-routing-gateway/internal/provider"
 	"github.com/yourorg/large-model-routing-gateway/internal/quota"
 	"github.com/yourorg/large-model-routing-gateway/internal/server"
+	"github.com/yourorg/large-model-routing-gateway/internal/tasks"
 	"github.com/yourorg/large-model-routing-gateway/internal/telemetry"
 )
 
@@ -126,6 +127,15 @@ func cmdServe(args []string) error {
 	}
 	defer decisions.Close()
 
+	var shadowLog *telemetry.ShadowLogger
+	if cfg.Telemetry.ShadowLog != "" {
+		shadowLog, err = telemetry.NewShadowLogger(cfg.Telemetry.ShadowLog)
+		if err != nil {
+			return fmt.Errorf("打开影子对比日志: %w", err)
+		}
+		defer shadowLog.Close()
+	}
+
 	store := config.NewStore(cfg)
 	breaker := health.New()
 	quotaManager, rdb := setupQuota(ctx, cfg, store, providers.HTTPClient())
@@ -133,9 +143,13 @@ func cmdServe(args []string) error {
 	startMetricsServer(ctx, cfg.Telemetry.MetricsAddr, prom, quotaManager, breaker)
 	var responseStore responses.Store = responses.NewMemoryStore()
 	var l1Cache cache.Cache = cache.NewMemory()
+	// 延迟任务队列与额度后端共用 Redis；未配置 Redis 时退回进程内存储，
+	// 重启会丢失排队任务（与额度在途预扣同样的限制，§12）。
+	var taskStore tasks.Store = tasks.NewMemoryStore()
 	if rdb != nil {
 		responseStore = responses.NewRedisStore(rdb)
 		l1Cache = cache.NewRedis(rdb)
+		taskStore = tasks.NewRedisStore(rdb)
 	}
 	srv, err := server.New(server.Deps{
 		Config:    store,
@@ -143,10 +157,12 @@ func cmdServe(args []string) error {
 		Providers: providers,
 		Health:    breaker,
 		Decisions: decisions,
+		Shadow:    shadowLog,
 		Responses: responseStore,
 		Quota:     quotaManager,
 		Cache:     l1Cache,
 		Metrics:   prom,
+		TaskStore: taskStore,
 	})
 	if err != nil {
 		return err
@@ -178,6 +194,7 @@ func cmdServe(args []string) error {
 	logStartup(cfg, keys, *cfgPath)
 
 	go watchSIGHUP(ctx, reload)
+	go srv.RunDeferred(ctx)
 
 	var adminSrv *admin.Server
 	token := os.Getenv(cfg.Admin.TokenEnv)
@@ -214,7 +231,10 @@ func cmdServe(args []string) error {
 		log.Printf("管理 API 未启动：环境变量 %s 未设置（fail-safe）", cfg.Admin.TokenEnv)
 	}
 
-	return srv.ListenAndServe(ctx)
+	err = srv.ListenAndServe(ctx)
+	// 关闭前给在途影子调用一点时间落盘；超时即放弃，不阻塞退出。
+	srv.WaitShadow(5 * time.Second)
+	return err
 }
 
 // setupQuota 选择额度后端：REDIS_ADDR 已设置则用 Redis，否则进程内存储。
@@ -318,6 +338,14 @@ func logStartup(cfg *config.Config, keys *identity.KeyRing, cfgPath string) {
 	log.Printf("llmgw %s 已加载配置 %s", version, cfgPath)
 	log.Printf("模型池: %d 个；虚拟 Key: %v", len(cfg.Models), keys.Names())
 	log.Printf("路由模式: %s；兜底链: %v", cfg.Routing.Mode, cfg.Routing.Fallback)
+	if cfg.Scheduling.Enabled {
+		log.Printf("分时段调度: 已启用（并发 %d，队列上限 %d，轮询间隔 %s）；高峰期的 X-GW-Deferrable 请求返回 202 并在空闲时段执行",
+			cfg.Scheduling.Workers, cfg.Scheduling.MaxQueue, cfg.Scheduling.PollInterval.Std())
+	}
+	if cfg.Telemetry.ShadowTrafficRatio > 0 {
+		log.Printf("影子流量: 抽样 %.2f%%，基线 %s，日志 %s（含完整 prompt 与输出，注意保留期）",
+			cfg.Telemetry.ShadowTrafficRatio*100, shadowBaseline(cfg), cfg.Telemetry.ShadowLog)
+	}
 	log.Printf("Agent 接入地址:")
 	log.Printf("  Anthropic 系（Claude Code 等，裸 origin）: ANTHROPIC_BASE_URL=http://%s", cfg.Server.Addr)
 	log.Printf("  OpenAI 系（Codex / WorkBuddy / Cline 等，带 /v1）: base_url=http://%s/v1", cfg.Server.Addr)
@@ -376,6 +404,18 @@ func cmdDoctor(args []string) error {
 			add("决策日志", true, cfg.Telemetry.DecisionLog)
 		}
 
+		if cfg.Telemetry.ShadowTrafficRatio > 0 {
+			shadow, err := telemetry.NewShadowLogger(cfg.Telemetry.ShadowLog)
+			if err != nil {
+				add("影子对比日志", false, err.Error())
+			} else {
+				_ = shadow.Close()
+				add("影子对比日志", true, fmt.Sprintf("%s（抽样比例 %.2f%%，基线 %s）",
+					cfg.Telemetry.ShadowLog, cfg.Telemetry.ShadowTrafficRatio*100,
+					shadowBaseline(cfg)))
+			}
+		}
+
 		if os.Getenv("GW_ADMIN_TOKEN") == "" {
 			add("管理 Token", false, "GW_ADMIN_TOKEN 未设置，管理 API 将不启动（fail-safe）")
 		} else {
@@ -398,6 +438,14 @@ func cmdDoctor(args []string) error {
 		return fmt.Errorf("自检未通过")
 	}
 	return nil
+}
+
+// shadowBaseline 描述影子基线模型：显式配置或「自动选质量最高的 strong 档」。
+func shadowBaseline(cfg *config.Config) string {
+	if cfg.Telemetry.ShadowModel != "" {
+		return cfg.Telemetry.ShadowModel
+	}
+	return "自动（quality 最高的 strong 档）"
 }
 
 func detailOrOK(warnings []string, okDetail string) string {

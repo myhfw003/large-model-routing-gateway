@@ -94,6 +94,7 @@ type Hints struct {
 	Deferrable bool
 	Trace      bool
 	PinOff     bool // X-GW-Pin: off，跳过 Agent / 虚拟 Key / 全局 pin
+	ShadowOff  bool // X-GW-Shadow: off，本次请求不参与影子流量
 }
 
 // Pin 表示固定模型（§5.7）。非 nil 时跳过复杂度评分与效用打分。
@@ -193,6 +194,61 @@ func (r *Request) HasImage() bool {
 		}
 	}
 	return false
+}
+
+// Clone 深拷贝一次请求，调用方可以独立修改副本。
+//
+// 切片与指针字段逐层复制；RawProtocol 与字节载荷（图像、JSON 原文）视为
+// 不可变数据，只复制引用。后台任务（如影子流量）必须使用副本，避免与
+// 主请求生命周期互相影响（§8）。
+func (r *Request) Clone() *Request {
+	if r == nil {
+		return nil
+	}
+	out := *r
+	if r.Pin != nil {
+		pin := *r.Pin
+		out.Pin = &pin
+	}
+	out.System = cloneParts(r.System)
+	out.Messages = make([]Message, len(r.Messages))
+	for i, m := range r.Messages {
+		out.Messages[i] = Message{Role: m.Role, Name: m.Name, Parts: cloneParts(m.Parts)}
+	}
+	out.Tools = make([]Tool, len(r.Tools))
+	for i, t := range r.Tools {
+		out.Tools[i] = t
+		if t.CacheControl != nil {
+			cc := *t.CacheControl
+			out.Tools[i].CacheControl = &cc
+		}
+	}
+	if r.Params.Temperature != nil {
+		v := *r.Params.Temperature
+		out.Params.Temperature = &v
+	}
+	if r.Params.TopP != nil {
+		v := *r.Params.TopP
+		out.Params.TopP = &v
+	}
+	out.Params.StopSequences = append([]string(nil), r.Params.StopSequences...)
+	out.Absorbed = append([]string(nil), r.Absorbed...)
+	return &out
+}
+
+func cloneParts(parts []Part) []Part {
+	if parts == nil {
+		return nil
+	}
+	out := make([]Part, len(parts))
+	for i, p := range parts {
+		out[i] = p
+		if p.CacheControl != nil {
+			cc := *p.CacheControl
+			out[i].CacheControl = &cc
+		}
+	}
+	return out
 }
 
 // TurnCount 返回用户轮数，用于复杂度特征。

@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/yourorg/large-model-routing-gateway/internal/provider"
 	"github.com/yourorg/large-model-routing-gateway/internal/quota"
 	"github.com/yourorg/large-model-routing-gateway/internal/router"
+	"github.com/yourorg/large-model-routing-gateway/internal/tasks"
 	"github.com/yourorg/large-model-routing-gateway/internal/telemetry"
 )
 
@@ -32,10 +34,13 @@ type Deps struct {
 	Providers *provider.Registry
 	Health    *health.Registry
 	Decisions *telemetry.DecisionLogger
+	Shadow    *telemetry.ShadowLogger
 	Responses responses.Store
 	Quota     *quota.Manager
 	Cache     cache.Cache
 	Metrics   *metrics.Metrics
+	// TaskStore 是分时段调度的延迟任务队列；nil 表示不支持延迟（关闭或未配置）。
+	TaskStore tasks.Store
 }
 
 // Server 持有进程内共享依赖，每个请求独立处理（§4.14）。
@@ -45,6 +50,7 @@ type Server struct {
 	providers *provider.Registry
 	health    *health.Registry
 	decisions *telemetry.DecisionLogger
+	shadow    *telemetry.ShadowLogger
 	responses responses.Store
 	quota     *quota.Manager
 	cache     cache.Cache
@@ -52,6 +58,14 @@ type Server struct {
 	engine    *router.Engine
 	agents    atomic.Pointer[agent.Registry]
 	limiter   *limit.Limiter
+	taskStore tasks.Store
+
+	shadowStats    shadowCounters
+	shadowInflight atomic.Int64
+	shadowWG       sync.WaitGroup
+
+	// now 是判断峰谷与计算 ETA 的时钟；测试可替换。
+	now func() time.Time
 
 	handler http.Handler
 }
@@ -63,12 +77,15 @@ func New(d Deps) (*Server, error) {
 		providers: d.Providers,
 		health:    d.Health,
 		decisions: d.Decisions,
+		shadow:    d.Shadow,
 		responses: d.Responses,
 		quota:     d.Quota,
 		cache:     d.Cache,
 		metrics:   d.Metrics,
 		engine:    router.NewEngine(),
 		limiter:   limit.New(),
+		taskStore: d.TaskStore,
+		now:       time.Now,
 	}
 	s.keys.Store(d.Keys)
 	s.agents.Store(agent.New(d.Config.Get()))
@@ -121,6 +138,7 @@ func (s *Server) routes() http.Handler {
 		r.Post("/v1/messages/count_tokens", s.handleCountTokens)
 		r.Post("/v1/responses", s.handleResponses)
 		r.Get("/v1/models", s.handleModels)
+		r.Get("/v1/tasks/{id}", s.handleTask)
 	})
 	return r
 }

@@ -1,11 +1,7 @@
-// Package telemetry 写决策日志与运行指标（§8）。
+// Package telemetry 写决策日志、影子对比日志与运行指标（§8）。
 package telemetry
 
 import (
-	"encoding/json"
-	"os"
-	"path/filepath"
-	"sync"
 	"time"
 
 	"github.com/yourorg/large-model-routing-gateway/internal/router"
@@ -39,23 +35,16 @@ type DecisionRecord struct {
 
 // DecisionLogger 串行写入 JSON Lines 文件。并发安全。
 type DecisionLogger struct {
-	mu   sync.Mutex
-	f    *os.File
-	path string
+	*JSONLWriter
 }
 
 // NewDecisionLogger 打开（必要时创建）决策日志文件。
 func NewDecisionLogger(path string) (*DecisionLogger, error) {
-	if dir := filepath.Dir(path); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, err
-		}
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	w, err := NewJSONLWriter(path)
 	if err != nil {
 		return nil, err
 	}
-	return &DecisionLogger{f: f, path: path}, nil
+	return &DecisionLogger{JSONLWriter: w}, nil
 }
 
 // Log 追加一条记录。nil logger 是合法的空操作，便于测试与未配置场景。
@@ -66,18 +55,7 @@ func (l *DecisionLogger) Log(rec DecisionRecord) error {
 	if rec.TS.IsZero() {
 		rec.TS = time.Now()
 	}
-	data, err := json.Marshal(rec)
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if _, err := l.f.Write(data); err != nil {
-		return err
-	}
-	return nil
+	return l.Write(rec)
 }
 
 // Close 关闭文件。
@@ -85,9 +63,7 @@ func (l *DecisionLogger) Close() error {
 	if l == nil {
 		return nil
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.f.Close()
+	return l.JSONLWriter.Close()
 }
 
 // Path 返回日志文件路径。
@@ -95,5 +71,5 @@ func (l *DecisionLogger) Path() string {
 	if l == nil {
 		return ""
 	}
-	return l.path
+	return l.JSONLWriter.Path()
 }

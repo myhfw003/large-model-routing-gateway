@@ -41,11 +41,12 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, http.StatusBadRequest, "invalid_request_error", err.Error(), "invalid_request")
 		return
 	}
-	s.process(w, r, req, cfg)
+	s.process(w, r, req, body, cfg)
 }
 
 // process 是三种协议共用的请求生命周期（§3.2）。
-func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request, cfg *config.Config) {
+// body 是原始请求体，延迟任务需要原样保存并在空闲时段重放。
+func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request, body []byte, cfg *config.Config) {
 	started := time.Now()
 	req.RequestID = requestID(r)
 	req.Hints = hintsFromHeaders(r)
@@ -67,6 +68,18 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 		}
 	}
 	clientPin := pinForClient(cfg, clientName(r))
+
+	// 分时段调度：高峰期把可延迟请求入队，立即返回 202（§7.2）。
+	if dec := s.decideDefer(r, req, body, cfg); dec.deferIt {
+		if s.enqueueDeferred(w, r, req, body, cfg, dec) {
+			s.metrics.DeferredTask("queued")
+		}
+		return
+	} else if req.Hints.Deferrable && dec.skip != "" &&
+		dec.skip != deferSkipDisabled && dec.skip != deferSkipReplay {
+		// 客户端要求延迟但本次没有延迟：告知原因，便于脚本判断。
+		w.Header().Set("X-GW-Deferred", dec.skip)
+	}
 
 	// TPM 按「请求模型」维度预扣估算 token；实际模型维度在结算日志中体现（§3.2）。
 	tpm := cfg.Isolation.Limits.PerAgent.TPM
@@ -114,12 +127,16 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 	}
 	decision.PinConflict = res.PinConflict
 
+	// 影子流量：命中抽样时在后台把同一请求另发强模型，只记录不返回（§8）。
+	job := s.startShadow(r, req, decision, cfg)
+	defer job.abandon()
+
 	var outMessages []ir.Message
 	var responseID string
 	if req.Stream {
-		outMessages, responseID = s.stream(w, r, req, decision, cfg, started)
+		outMessages, responseID = s.stream(w, r, req, decision, cfg, started, job)
 	} else {
-		outMessages, responseID = s.complete(w, r, req, decision, cfg, started, cacheKey)
+		outMessages, responseID = s.complete(w, r, req, decision, cfg, started, cacheKey, job)
 	}
 
 	if req.Protocol == "responses" && req.StoreResponse && responseID != "" {
@@ -141,7 +158,7 @@ func (s *Server) saveSession(r *http.Request, req *ir.Request, id string, output
 
 // complete 执行非流式调用，失败时按兜底链重试（§5.6）。
 func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Request,
-	decision *router.Decision, cfg *config.Config, started time.Time, cacheKey string) ([]ir.Message, string) {
+	decision *router.Decision, cfg *config.Config, started time.Time, cacheKey string, job *shadowJob) ([]ir.Message, string) {
 
 	ctx := r.Context()
 	attempts := 0
@@ -195,6 +212,8 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Reques
 	w.Header().Set("X-GW-Decision", decisionHeader(decision))
 	w.Header().Set("X-GW-Attempt", strconv.Itoa(attempts))
 
+	job.setPrimary(s.shadowSide(ctx, cfg, used, resp.Usage, telemetry.OutputFromResponse(resp), time.Since(started), true))
+
 	var data []byte
 	var err error
 	var outputMessages []ir.Message
@@ -232,10 +251,13 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Reques
 
 // stream 执行流式调用。上游在写出首字节前的失败可换候选；一旦开始转发不再 failover。
 func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
-	decision *router.Decision, cfg *config.Config, started time.Time) ([]ir.Message, string) {
+	decision *router.Decision, cfg *config.Config, started time.Time, job *shadowJob) ([]ir.Message, string) {
 
 	streamCtx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+
+	// 影子对比需要主侧输出：旁路收集事件，不影响逐 chunk 透传。
+	var collector telemetry.OutputCollector
 
 	attempts := 0
 	var ch <-chan ir.Event
@@ -356,6 +378,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 				s.settleReservation(streamCtx, res, usage)
 				s.health.RecordSuccess(used.ID, time.Since(started))
 				s.logSuccess(r, req, decision, started, usage, attempts, ttft)
+				job.setPrimary(s.shadowSide(streamCtx, cfg, used, usage, collector.Output(), time.Since(started), true))
 				if info, ok := enc.(interface {
 					ResponseID() string
 					StoredMessages() []ir.Message
@@ -363,6 +386,9 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 					return info.StoredMessages(), info.ResponseID()
 				}
 				return nil, ""
+			}
+			if job != nil {
+				collector.Write(ev)
 			}
 			if ev.Kind == ir.EventStart {
 				if err := enc.Write(ev); err != nil {
@@ -486,6 +512,7 @@ func hintsFromHeaders(r *http.Request) ir.Hints {
 		Deferrable: truthy(r.Header.Get("X-GW-Deferrable")),
 		Trace:      truthy(r.Header.Get("X-GW-Trace")),
 		PinOff:     r.Header.Get("X-GW-Pin") == "off",
+		ShadowOff:  r.Header.Get("X-GW-Shadow") == "off",
 	}
 	if v := r.Header.Get("X-GW-Max-Cost"); v != "" {
 		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 {

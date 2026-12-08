@@ -96,6 +96,31 @@ func (c *Config) applyDefaults() {
 	if len(c.Agents.AuthHeaders) == 0 {
 		c.Agents.AuthHeaders = []string{"x-api-key", "authorization"}
 	}
+
+	t := &c.Telemetry
+	if t.ShadowMaxConcurr == 0 {
+		t.ShadowMaxConcurr = 2
+	}
+	if t.ShadowTimeout == 0 {
+		t.ShadowTimeout = Duration(120 * time.Second)
+	}
+
+	sched := &c.Scheduling
+	if sched.Workers == 0 {
+		sched.Workers = 2
+	}
+	if sched.MaxQueue == 0 {
+		sched.MaxQueue = 1000
+	}
+	if sched.TaskTTL == 0 {
+		sched.TaskTTL = Duration(168 * time.Hour)
+	}
+	if sched.PollInterval == 0 {
+		sched.PollInterval = Duration(30 * time.Second)
+	}
+	if sched.MaxTaskBytes == 0 {
+		sched.MaxTaskBytes = 1 << 20 // 1 MiB
+	}
 }
 
 // Store 持有当前生效的配置快照。读路径无锁，热加载时整体替换。
