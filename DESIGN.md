@@ -157,6 +157,8 @@ flowchart TB
 | `/admin/quota` | GET/PUT/POST | 管理 API | JSON | 查看、手动校准、清除冷却 |
 | `/admin/agents` | GET | 管理 API | JSON | 各 Agent Profile 的识别统计与接入片段生成 |
 | `/admin/decisions` | GET | 管理 API | JSON | 决策日志尾部查询 |
+| `/admin/usage/summary` | GET | 管理 API | JSON | 按模型 / 厂商 / 客户端 / Agent 汇总时间窗用量 |
+| `/admin/usage/series` | GET | 管理 API | JSON | 按时间分桶的用量序列，供趋势图使用 |
 | `/healthz` | GET | 公开 | JSON | 存活与上游健康摘要 |
 | `/api/hello` | HEAD | 内部 | 空响应 | Claude Code 的连接预热探测（best-effort），直接返回 200，不参与认证与限流 |
 
@@ -1103,6 +1105,7 @@ telemetry:
 | `llmgw agent list` | Profile 列表与识别统计 |
 | `llmgw agent snippet <name>` | 输出该 Agent 的接入片段（env / config.toml / 表单字段，见 §4.12） |
 | `llmgw decision tail [-n 20] [--agent NAME] [--json]` | 查看决策日志尾部，含 pin、落选原因、成本 |
+| `llmgw usage [--since 24h] [--group-by model] [--json]` | 按模型 / 厂商 / 客户端 / Agent 汇总时间窗内的调用数、token 与成本 |
 | `llmgw key list` | 虚拟 Key 名称与来源环境变量（不打印密钥值） |
 
 > `config set` 的 `<path>` 用点号路径（如 `routing.alpha`、`routing.pin.model`、`cache.l1_exact.enabled`）；`<value>` 按 YAML 标量/flow 解析。数组与多行结构建议用 `--base` 编辑基线文件，避免命令行转义问题。模型启停与 pin 有专用子命令，不需要手写路径。
@@ -1159,6 +1162,8 @@ telemetry:
 | POST | `/admin/quota/cooldown/clear` | 清除冷却 |
 | GET | `/admin/agents` | Profile 与识别统计 |
 | GET | `/admin/decisions?tail=20&agent=codex` | 决策日志尾部查询 |
+| GET | `/admin/usage/summary?since=24h&group_by=model` | 用量汇总；`group_by` 可选 `model` / `provider` / `client` / `agent` |
+| GET | `/admin/usage/series?since=1h&bucket=1m&group_by=model` | 用量时间序列；`bucket` 默认按时间窗自动选择 |
 
 ```bash
 # 把 Codex 固定到 DeepSeek pro，并立即生效

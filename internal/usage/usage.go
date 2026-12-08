@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -68,6 +69,7 @@ CREATE INDEX IF NOT EXISTS idx_usage_model_ts ON usage_records(model, ts);
 // Store 是 SQLite 用量库。Record 非阻塞，后台批量写入。
 type Store struct {
 	db        *sql.DB
+	roDB      *sql.DB // 独立只读连接，避免汇总查询与后台写入争抢单写连接
 	ch        chan telemetry.DecisionRecord
 	done      chan struct{}
 	wg        sync.WaitGroup
@@ -106,8 +108,15 @@ func Open(path string, retention time.Duration) (*Store, error) {
 		return nil, fmt.Errorf("创建用量表: %w", err)
 	}
 
+	roDB, err := openReadOnly(path)
+	if err != nil {
+		// 只读连接失败只影响汇总查询；写入与请求链路不受影响。
+		log.Printf("用量库只读连接不可用，汇总查询将不可用: %v", err)
+	}
+
 	s := &Store{
 		db:        db,
+		roDB:      roDB,
 		ch:        make(chan telemetry.DecisionRecord, queueSize),
 		done:      make(chan struct{}),
 		retention: retention,
@@ -115,6 +124,30 @@ func Open(path string, retention time.Duration) (*Store, error) {
 	s.wg.Add(1)
 	go s.loop()
 	return s, nil
+}
+
+// openReadOnly 打开同一 SQLite 文件的只读连接。WAL 模式下读写可以并发，
+// 避免 TUI/CLI 的聚合查询阻塞后台批量写入。
+func openReadOnly(path string) (*sql.DB, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("解析用量库绝对路径: %w", err)
+	}
+	u := url.URL{Scheme: "file", Path: abs}
+	db, err := sql.Open("sqlite", u.String()+"?mode=ro")
+	if err != nil {
+		return nil, err
+	}
+	// 单连接保证 busy_timeout 对所有查询生效；汇总查询量很小，串行足够。
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := db.ExecContext(ctx, `PRAGMA busy_timeout=5000`); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return db, nil
 }
 
 // Record 把一条决策记录排入写队列。队列满时丢弃并计数，不阻塞请求。
@@ -285,6 +318,9 @@ func (s *Store) Close() error {
 		close(s.done)
 	}
 	s.wg.Wait()
+	if s.roDB != nil {
+		_ = s.roDB.Close()
+	}
 	return s.db.Close()
 }
 

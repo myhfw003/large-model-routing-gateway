@@ -31,6 +31,7 @@ type Deps struct {
 	Health           *health.Registry
 	Keys             *identity.KeyRing
 	Quota            *quota.Manager
+	Usage            UsageQuerier
 	DecisionsPath    string
 	AdminAddr        string
 	Token            string
@@ -79,6 +80,8 @@ func New(d Deps) (*Server, error) {
 	r.Get("/admin/agents", s.handleAgents)
 	r.Get("/admin/decisions", s.handleDecisions)
 	r.Get("/admin/keys", s.handleKeys)
+	r.Get("/admin/usage/summary", s.handleUsageSummary)
+	r.Get("/admin/usage/series", s.handleUsageSeries)
 	s.mux = r
 	return s, nil
 }

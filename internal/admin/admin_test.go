@@ -8,10 +8,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/yourorg/large-model-routing-gateway/internal/config"
 	"github.com/yourorg/large-model-routing-gateway/internal/health"
 	"github.com/yourorg/large-model-routing-gateway/internal/quota"
+	"github.com/yourorg/large-model-routing-gateway/internal/router"
+	"github.com/yourorg/large-model-routing-gateway/internal/telemetry"
+	"github.com/yourorg/large-model-routing-gateway/internal/usage"
 )
 
 const baseYAML = `
@@ -57,6 +61,7 @@ routing:
   max_attempts: 2
 telemetry:
   decision_log: "DECISION_LOG"
+  usage_db: "USAGE_DB"
 `
 
 type harness struct {
@@ -66,6 +71,7 @@ type harness struct {
 	overrides   string
 	auditPath   string
 	decisionLog string
+	usage       *usage.Store
 	srv         *Server
 }
 
@@ -76,8 +82,10 @@ func newHarness(t *testing.T) *harness {
 	overrides := filepath.Join(dir, "overrides.yaml")
 	auditPath := filepath.Join(dir, "admin-audit.jsonl")
 	decisionLog := filepath.Join(dir, "decision.jsonl")
+	usagePath := filepath.Join(dir, "usage.db")
 
 	yaml := strings.Replace(baseYAML, "DECISION_LOG", decisionLog, 1)
+	yaml = strings.Replace(yaml, "USAGE_DB", usagePath, 1)
 	if err := os.WriteFile(basePath, []byte(yaml), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -95,6 +103,10 @@ func newHarness(t *testing.T) *harness {
 		store.Set(next)
 		return nil
 	}
+	usageStore, err := usage.Open(usagePath, 0)
+	if err != nil {
+		t.Fatalf("打开用量库: %v", err)
+	}
 
 	srv, err := New(Deps{
 		Config:        store,
@@ -103,6 +115,7 @@ func newHarness(t *testing.T) *harness {
 		Version:       "test",
 		Health:        health.New(),
 		Quota:         quota.NewManager(store, quota.NewMemoryBackend(), "memory", func(string) string { return "k" }, nil),
+		Usage:         usageStore,
 		Token:         "admin-token",
 		AdminAddr:     "127.0.0.1:1007",
 		AuditPath:     auditPath,
@@ -112,10 +125,14 @@ func newHarness(t *testing.T) *harness {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	t.Cleanup(func() { _ = srv.Close() })
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = usageStore.Close()
+	})
 	return &harness{
 		handler: srv.Handler(), store: store, basePath: basePath,
-		overrides: overrides, auditPath: auditPath, decisionLog: decisionLog, srv: srv,
+		overrides: overrides, auditPath: auditPath, decisionLog: decisionLog,
+		usage: usageStore, srv: srv,
 	}
 }
 
@@ -164,6 +181,80 @@ func TestAdminAuth(t *testing.T) {
 
 	if data, err := os.ReadFile(h.auditPath); err != nil || len(data) == 0 {
 		t.Errorf("失败尝试应写入审计日志: err=%v", err)
+	}
+}
+
+func TestUsageSummaryAndSeries(t *testing.T) {
+	h := newHarness(t)
+	now := time.Now().Add(-30 * time.Minute)
+	records := []telemetry.DecisionRecord{
+		{
+			TS: now, RequestID: "usage-1", Client: "claude-code", Agent: "claude-code",
+			Protocol: "messages", Status: "ok",
+			InputTokens: 100, OutputTokens: 20, CacheRead: 10, TotalTokens: 120,
+			Cost: 0.001, TTFTMs: 100, DurationMs: 800,
+			Decision: router.Decision{Model: "model-a", Provider: "deepseek", Tier: "strong"},
+		},
+		{
+			TS: now.Add(time.Minute), RequestID: "usage-2", Client: "codex", Agent: "codex",
+			Protocol: "responses", Status: "error",
+			InputTokens: 50, OutputTokens: 0, TotalTokens: 50,
+			Cost: 0.0005, DurationMs: 300,
+			Decision: router.Decision{Model: "model-b", Provider: "deepseek", Tier: "strong"},
+		},
+	}
+	for _, rec := range records {
+		h.usage.Record(rec)
+	}
+	if !h.usage.WaitIdle(5 * time.Second) {
+		t.Fatalf("用量写入未完成，dropped=%d", h.usage.Dropped())
+	}
+
+	rec := h.request(t, http.MethodGet, "/admin/usage/summary?since=2h&group_by=model", "admin-token", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("summary 状态码 = %d: %s", rec.Code, rec.Body.String())
+	}
+	var summary struct {
+		Available bool               `json:"available"`
+		Rows      []usage.SummaryRow `json:"rows"`
+		Total     usage.SummaryRow   `json:"total"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &summary); err != nil {
+		t.Fatal(err)
+	}
+	if !summary.Available || len(summary.Rows) != 2 {
+		t.Fatalf("summary = %+v", summary)
+	}
+	if summary.Total.Calls != 2 || summary.Total.OK != 1 || summary.Total.Errors != 1 {
+		t.Errorf("summary 合计 = %+v", summary.Total)
+	}
+	if summary.Total.TotalTokens != 170 || summary.Total.InputTokens != 150 {
+		t.Errorf("summary token 合计 = %+v", summary.Total)
+	}
+
+	rec = h.request(t, http.MethodGet, "/admin/usage/series?since=2h&bucket=1m&group_by=model", "admin-token", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("series 状态码 = %d: %s", rec.Code, rec.Body.String())
+	}
+	var series struct {
+		Available bool              `json:"available"`
+		BucketMS  int64             `json:"bucket_ms"`
+		Rows      []usage.SeriesRow `json:"rows"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &series); err != nil {
+		t.Fatal(err)
+	}
+	if !series.Available || series.BucketMS != int64(time.Minute/time.Millisecond) || len(series.Rows) != 2 {
+		t.Errorf("series = %+v", series)
+	}
+
+	rec = h.request(t, http.MethodGet, "/admin/usage/summary?group_by=status", "admin-token", nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("非法 group_by 状态码 = %d，期望 400", rec.Code)
+	}
+	rec = h.request(t, http.MethodGet, "/admin/usage/series?since=30d&bucket=1s", "admin-token", nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("过细分桶状态码 = %d，期望 400", rec.Code)
 	}
 }
 

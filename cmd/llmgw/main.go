@@ -63,7 +63,7 @@ func run(args []string) error {
 		return nil
 	case "doctor":
 		return cmdDoctor(args[1:])
-	case "status", "config", "model", "quota", "agent", "decision", "key":
+	case "status", "config", "model", "quota", "agent", "decision", "usage", "key":
 		return cmdAdmin(args)
 	case "-h", "--help", "help":
 		usage()
@@ -82,9 +82,10 @@ func usage() {
   llmgw doctor [-c ...] [--json]         启动前自检
   llmgw version                          版本信息
 
-管理命令（经 loopback 管理 API，待实现）:
+管理命令（经 loopback 管理 API）:
   status · config get|set|unset|reload|diff · model list|show|enable|disable|pin|unpin|pins
   quota status|set|cooldown clear · agent list|snippet · decision tail · key list
+  usage [--since 24h] [--group-by model] [--json]   按模型/厂商/客户端/Agent 汇总用量
 `)
 }
 
@@ -209,6 +210,10 @@ func cmdServe(args []string) error {
 	go srv.RunDeferred(ctx)
 
 	var adminSrv *admin.Server
+	var usageQuerier admin.UsageQuerier
+	if usageStore != nil {
+		usageQuerier = usageStore
+	}
 	token := os.Getenv(cfg.Admin.TokenEnv)
 	if cfg.Admin.AdminEnabled() && token != "" {
 		if cfg.Admin.AllowNonLoopback {
@@ -221,6 +226,7 @@ func cmdServe(args []string) error {
 			Version:          version,
 			Health:           breaker,
 			Quota:            quotaManager,
+			Usage:            usageQuerier,
 			DecisionsPath:    cfg.Telemetry.DecisionLog,
 			AdminAddr:        cfg.Admin.Addr,
 			Token:            token,

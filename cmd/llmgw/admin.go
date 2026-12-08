@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"text/tabwriter"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -102,6 +103,8 @@ func cmdAdmin(args []string) error {
 		return cmdAgent(args[1:])
 	case "decision":
 		return cmdDecision(args[1:])
+	case "usage":
+		return cmdUsage(args[1:])
 	case "key":
 		return cmdKey(args[1:])
 	}
@@ -681,6 +684,83 @@ func cmdDecision(args []string) error {
 		fmt.Println(line)
 	}
 	return nil
+}
+
+type usageRow struct {
+	Key             string  `json:"key"`
+	Calls           int64   `json:"calls"`
+	OK              int64   `json:"ok"`
+	Errors          int64   `json:"errors"`
+	Cancelled       int64   `json:"cancelled"`
+	CacheHits       int64   `json:"cache_hits"`
+	InputTokens     int64   `json:"input_tokens"`
+	OutputTokens    int64   `json:"output_tokens"`
+	CacheReadTokens int64   `json:"cache_read_tokens"`
+	TotalTokens     int64   `json:"total_tokens"`
+	Cost            float64 `json:"cost"`
+	AvgTTFTMs       float64 `json:"avg_ttft_ms"`
+	AvgDurationMs   float64 `json:"avg_duration_ms"`
+}
+
+func cmdUsage(args []string) error {
+	c, err := newAdminClient()
+	if err != nil {
+		return err
+	}
+	since := flagValue(args, "--since")
+	if since == "" {
+		since = "24h"
+	}
+	groupBy := flagValue(args, "--group-by")
+	if groupBy == "" {
+		groupBy = "model"
+	}
+	path := "/admin/usage/summary?since=" + url.QueryEscape(since) + "&group_by=" + url.QueryEscape(groupBy)
+	data, err := c.do(http.MethodGet, path, nil)
+	if err != nil {
+		return err
+	}
+	if hasFlag(args, "--json") {
+		return printJSON(data)
+	}
+
+	var resp struct {
+		Available bool       `json:"available"`
+		Detail    string     `json:"detail"`
+		Since     time.Time  `json:"since"`
+		Until     time.Time  `json:"until"`
+		GroupBy   string     `json:"group_by"`
+		Rows      []usageRow `json:"rows"`
+		Total     usageRow   `json:"total"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return &exitError{Code: 1, Msg: err.Error()}
+	}
+	if !resp.Available {
+		return &exitError{Code: 1, Msg: "用量库不可用: " + resp.Detail}
+	}
+	fmt.Printf("时间窗: %s ~ %s（按 %s 分组）\n",
+		resp.Since.Local().Format("2006-01-02 15:04"),
+		resp.Until.Local().Format("2006-01-02 15:04"), resp.GroupBy)
+	if len(resp.Rows) == 0 {
+		fmt.Println("该时间窗内没有记录")
+		return nil
+	}
+
+	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "KEY\tCALLS\tOK\tERR\tCANCEL\tHITS\tIN\tOUT\tCACHE\tTOTAL\tCOST\tAVG_TTFT\tAVG_MS")
+	for _, row := range resp.Rows {
+		writeUsageRow(tw, orNone(row.Key), row)
+	}
+	writeUsageRow(tw, "TOTAL", resp.Total)
+	return tw.Flush()
+}
+
+func writeUsageRow(tw *tabwriter.Writer, key string, row usageRow) {
+	fmt.Fprintf(tw, "%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%.6f\t%.0f\t%.0f\n",
+		key, row.Calls, row.OK, row.Errors, row.Cancelled, row.CacheHits,
+		row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.TotalTokens,
+		row.Cost, row.AvgTTFTMs, row.AvgDurationMs)
 }
 
 func cmdKey(args []string) error {

@@ -69,6 +69,7 @@ MiniMax / DeepSeek 模型池中选择模型；管理面只有 CLI + loopback 管
   - `status`、`config get|set|unset|reload|diff`、`model list|show|enable|disable|pin|unpin|pins`
   - `config set --base` 用 yaml.Node 原地修改基线并保留注释；`config diff` 对比有效值与基线
   - `quota status`（如实返回 M4 未接入）、`agent list|snippet`、`decision tail`、`key list`
+  - `usage` 按模型 / 厂商 / 客户端 / Agent 汇总调用数、token 与成本；数据来自 SQLite 用量库
   - 基线 `config.yaml` ⊕ `data/overrides.yaml` 分层，原子写入，校验失败回滚，审计日志
 - SIGHUP 与 CLI 共用的热加载（需重启项不被热采纳）
 
@@ -225,6 +226,16 @@ sqlite3 data/usage.db "
   GROUP BY client, agent, prefix_break ORDER BY n DESC;"
 ```
 
+不想手写 SQL 时，可以直接用内置命令查询同一份数据：
+
+```bash
+llmgw usage --since 24h --group-by model
+llmgw usage --since 7d --group-by client
+llmgw usage --since 1h --group-by agent --json
+```
+
+`--since` 支持 `90m`、`24h`、`7d`、`1w`；`--group-by` 可选 `model` / `provider` / `client` / `agent`。
+
 表 `usage_records` 以 `request_id` 为主键（重复写入覆盖），字段与决策日志一一对应：
 `ts`（Unix 毫秒）、`client` / `agent` / `protocol`、`requested_model` / `model` / `provider` /
 `tier` / `mode` / `complexity`、`input_tokens` / `output_tokens` / `cache_read_tokens` /
@@ -287,6 +298,8 @@ llmgw config get routing.mode
 llmgw config diff                                        # 有效值 vs 基线差异
 llmgw agent snippet claude-code
 llmgw decision tail -n 20 --agent codex
+llmgw usage --since 24h --group-by model       # 按模型汇总调用数/token/成本
+llmgw usage --since 7d --group-by client --json
 llmgw quota status
 llmgw quota set 72                       # 按控制台读数手动校准剩余百分比
 llmgw quota cooldown clear               # 清除额度耗尽冷却
