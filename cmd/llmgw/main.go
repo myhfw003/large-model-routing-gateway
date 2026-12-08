@@ -131,7 +131,8 @@ func cmdServe(args []string) error {
 		return err
 	}
 	providers, providerWarnings := provider.NewRegistry(cfg, os.Getenv)
-	decisions, err := telemetry.NewDecisionLogger(cfg.Telemetry.DecisionLog)
+	decisions, err := telemetry.NewDecisionLoggerWithOptions(cfg.Telemetry.DecisionLog,
+		telemetry.DecisionOptions(cfg.Telemetry.LogRotation))
 	if err != nil {
 		return fmt.Errorf("打开决策日志: %w", err)
 	}
@@ -139,7 +140,8 @@ func cmdServe(args []string) error {
 
 	var shadowLog *telemetry.ShadowLogger
 	if cfg.Telemetry.ShadowLog != "" {
-		shadowLog, err = telemetry.NewShadowLogger(cfg.Telemetry.ShadowLog)
+		shadowLog, err = telemetry.NewShadowLoggerWithOptions(cfg.Telemetry.ShadowLog,
+			telemetry.ShadowOptions(cfg.Telemetry.LogRotation))
 		if err != nil {
 			return fmt.Errorf("打开影子对比日志: %w", err)
 		}
@@ -246,6 +248,7 @@ func cmdServe(args []string) error {
 			Token:            token,
 			AllowNonLoopback: cfg.Admin.AllowNonLoopback,
 			AuditPath:        cfg.Admin.AuditLog,
+			AuditOptions:     telemetry.AuditOptions(cfg.Telemetry.LogRotation),
 			Reload:           reload,
 		})
 		if err != nil {

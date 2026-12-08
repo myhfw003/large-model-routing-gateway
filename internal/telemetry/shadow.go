@@ -106,7 +106,14 @@ type ShadowLogger struct {
 
 // NewShadowLogger 打开（必要时创建）影子对比日志文件。
 func NewShadowLogger(path string) (*ShadowLogger, error) {
-	w, err := NewJSONLWriter(path)
+	return NewShadowLoggerWithOptions(path, JSONLOptions{})
+}
+
+// NewShadowLoggerWithOptions 按给定策略打开影子日志文件（支持轮转与保留期）。
+//
+// 影子日志含完整 prompt 与两份输出，是隐私敏感文件，保留期应显式配置。
+func NewShadowLoggerWithOptions(path string, opts JSONLOptions) (*ShadowLogger, error) {
+	w, err := NewJSONLWriterWithOptions(path, opts)
 	if err != nil {
 		return nil, err
 	}

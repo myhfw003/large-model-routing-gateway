@@ -40,7 +40,12 @@ type DecisionLogger struct {
 
 // NewDecisionLogger 打开（必要时创建）决策日志文件。
 func NewDecisionLogger(path string) (*DecisionLogger, error) {
-	w, err := NewJSONLWriter(path)
+	return NewDecisionLoggerWithOptions(path, JSONLOptions{})
+}
+
+// NewDecisionLoggerWithOptions 按给定策略打开决策日志文件（支持轮转与保留期）。
+func NewDecisionLoggerWithOptions(path string, opts JSONLOptions) (*DecisionLogger, error) {
+	w, err := NewJSONLWriterWithOptions(path, opts)
 	if err != nil {
 		return nil, err
 	}

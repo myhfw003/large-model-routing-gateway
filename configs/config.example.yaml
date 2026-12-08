@@ -210,3 +210,11 @@ telemetry:
   metrics_addr: ":9090"
   usage_db: "data/usage.db"                          # SQLite 用量明细；留空则关闭
   usage_retention: 0                                 # 保留期，如 720h；0 = 永久保留
+  # 日志轮转与保留：作用于决策日志、影子日志、管理审计日志三处 JSONL。
+  # 决策日志随请求量线性增长，影子日志含完整 prompt 与两份输出，都不该无限增长。
+  log_rotation:
+    max_bytes: 67108864                              # 单文件上限 64 MiB，写满后轮转；0 = 不按大小轮转
+    max_files: 5                                     # 保留的备份份数；0 = 只留当前文件
+    retention: 720h                                  # 备份文件保留期；0 = 只按份数保留
+    shadow_retention: 168h                           # 影子日志单独保留期（默认 7 天）；0 = 沿用 retention
+    audit_retention: 0                               # 审计日志单独保留期；0 = 沿用 retention

@@ -38,12 +38,53 @@
 - **管理操作零 Web 依赖**：启动、自检、配置切换、模型启停、固定模型、额度校准、决策查询都由 CLI 完成，适合个人主机与远程 SSH 场景。
 - **固定模型**：可把某厂商的某个模型固定为全局、按 Agent、按虚拟 Key 或单次请求的目标，显式绕过自动路由，且失败语义明确、不静默降级。
 
-### 1.2 非目标（本期不做）
+### 1.2 定位与边界（2026-12-08 确认，作为本项目的正式取舍）
 
+**一句话定位**：llmgw 是**个人与小团队自用**的大模型路由网关。单进程部署、CLI + loopback
+管理面，靠「订阅额度感知 + 峰谷价格 + 复杂度选模」把大模型账单压下来，同时保证 Agent
+客户端零改动接入。
+
+**部署形态（写死，不做多副本）**：
+
+```
+llmgw 单进程  +  Redis 单实例  +  本机文件系统
+```
+
+- **llmgw 永远是单进程**。限流滑动窗口（`internal/limit/limiter.go`）与熔断状态
+  （`internal/health/registry.go`）都在进程内存，多副本时各进程独立判定。
+  **本项目不做多副本 Redis 化**——除非出现「开始有别人依赖这个网关」的信号。
+- **Redis 是硬依赖，不是可选项**。它是额度预扣、Responses 会话状态、L1 缓存、
+  延迟任务队列的共同后端。Redis 连不上时 `cmd/llmgw/main.go` 会切到 `unavailable`
+  模式，**额度闸门拒绝所有订阅模型**，流量全部退化成按量计费。
+  因此 Redis 必须由 systemd（或等价机制）守护并自动重启。
+- **数据留在本机**。配置、日志、SQLite 用量库都在本机目录，密钥只从环境变量读取。
+
+**够用的规模**（实测依据：2026-12-08 决策日志，最忙一分钟 34 个请求）：
+
+| 场景 | 结论 |
+|---|---|
+| 个人单机，1 到 4 个 Agent 并发 | 够用，余量两到三倍（`global.concurrent: 64`） |
+| 家庭多台设备共用一台主机 | 够用，每设备一个虚拟 Key 即可（`client` 维度隔离） |
+| 3 到 5 人小团队共享 | 够用（仍是单进程），需要 Key 命名规范、每 Key 预算、审计可查 |
+| 24x7 无人值守 | 够用，systemd 自动重启 + 日志轮转 |
+| 横向扩容 / 多副本 | **不够**，需限流与熔断 Redis 化；触发条件是「有外部依赖者」 |
+| 公网直接暴露 | **不覆盖**，属于安全模型变更，需要反代 + TLS + 认证，见下 |
+
+**明确不做**（本项目定位之外，写入文档以免反复讨论）：
+
+- 多副本、集群、水平扩容；Kubernetes CRD 控制面、Helm chart、Wasm 插件体系
+  （属 Higress / Envoy AI Gateway 定位）。
+- 管理面远程化：TLS、RBAC、OIDC/SSO。管理 API 强制绑回环
+  （`internal/config/validate.go` 校验），需要远程访问时**走 SSH 隧道或反向代理**，
+  不在网关内实现。
+- 虚拟 Key 的哈希入库、过期与轮换：能读到进程内存的攻击者也能读到 `data/` 下的
+  文件，存哈希换不来实际安全收益。Key 的价值是**归因与限流**，不是认证强度。
+  替代做法是「每人一个 Key + 每 Key 预算上限」。
 - 多租户充值 / 兑换码 / 计费商城（属 One API、New API 定位）。
-- Kubernetes CRD 控制面、Wasm 插件体系（属 Higress / Envoy AI Gateway 定位）。
 - 训练复杂度分类器（先用规则 + 影子流量积累数据）。
 - Web 管理后台与图形界面：管理面只做 CLI + loopback 管理 API，不写前端（§10）。
+- 链路追踪（OpenTelemetry）、灰度分流与 A/B、请求/响应钩子（guardrails）、
+  embeddings / rerank / images / audio / batch 等无路由语义的协议扩展。
 
 ### 1.3 关键事实（2026-12 查证，直接决定架构）
 
@@ -1413,12 +1454,12 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 |---|---|---|
 | 静态检查 | `go vet ./...` 通过 | 本地实跑，退出码 0 |
 | 单元测试 | ~~**有 1 项失败**，属时间依赖型「定时炸弹」~~ **已于 2026-12-08 修复** | 原 `internal/health/registry_test.go:10` 写死 `base = 2026-12-08 10:00 UTC`，`Snapshot()` 用真实 `time.Now()`；冷却期一过 `TestReleaseDoesNotCountAsFailure` 必失败。已改为注入时钟（`Registry.SetClock`）+ `SnapshotAt(now)` 显式指定观察时刻，并修正该用例的断言语义（`HalfOpen` 表示「冷却期已过」，不能用来表达「熔断是否关闭」，后者应断言 `OpenUntil`）。现 `go test ./... -race` 全绿 |
-| 持续集成 | 流水线只存在于 GitHub；本地只配了 Gitee 远程。**2026-12-08 已修复：干净克隆中 `go vet` 与 `go test ./... -race` 首次全绿**（此前 CI 从未通过，两处失败叠加：`internal/health` 时间依赖测试 + `internal/config` 断言了被 .gitignore 排除的 `configs/config.yaml`，干净克隆里不存在） | `.github/workflows/ci.yml`、`release.yml`；`git remote -v` 仅 Gitee。未认证访问 `api.github.com/repos/myhfw003/large-model-routing-gateway` 返回 404（私有仓库也返回 404，无法据此断定仓库不存在）。已用 `git clone` + `go test ./...` 实跑验证 |
+| 持续集成 | **2026-12-08 已修复并首次在托管环境跑通**：主仓库迁到 GitHub（`origin`），Gitee 保留为镜像（`gitee`）；`ci.yml` 补 gofmt 检查、`go test -race`、Redis service 容器，Go 版本钉到 1.27.4。首次运行 run 48093140156 结论 success | `.github/workflows/ci.yml`；此前流水线从未在托管环境通过，且本身只跑 `go test ./...`（无 `-race`）、无 gofmt、`REDIS_TEST_ADDR` 未设置导致 Redis 集成测试必然 `t.Skip` |
 | 版本信息 | 源码构建得到 0.6.0 / 构建时间 unknown，与最近发行版 0.6.1 不一致 | `cmd/llmgw/main.go:37` 默认值；`dist/` 内为 0.6.1 |
-| 文档一致性 | README 提到 GitHub Releases 镜像，其「发布版本」一节的 `git remote add github` 命令仍是 `<你的账号>` 占位；`release.yml` 本身干净（goreleaser + softprops 自动挂载二进制） | README:597「发布版本」；`.github/workflows/release.yml` 实查 |
-| 覆盖率 | `internal/agent` 0%、`internal/token` 0%、`cmd/llmgw` 32.9%、`internal/tasks` 43.0%、`internal/quota` 56.4%，其余 60%~98% | `go test ./... -cover` 实跑 |
+| 文档一致性 | **2026-12-08 已修复**：README 的下载、安装、clone、发布章节改为以 GitHub 为主、Gitee 为镜像；`git remote add github ... <你的账号>` 占位符已删除 | README「下载与安装」「发布版本」 |
+| 覆盖率 | `internal/agent` 0%、`internal/token` 0%、`cmd/llmgw` 32.9%、`internal/tasks` 43.0%、`internal/quota` 56.4%，其余 60%~98%。注意 `internal/agent` 与 `internal/token` **不是死代码**：`agent.Identify` 在 `internal/server/chat.go` 被调用，`token.EstimateRequest` 在 `router/complexity.go`、`router/engine.go`、`server/messages.go` 等多处被调用，属纯测试缺口 | `go test ./... -cover` 实跑 |
 | 工程配套 | 无 Dockerfile / compose / Helm / Makefile / golangci-lint / CHANGELOG / CONTRIBUTING / SECURITY / 依赖更新机器人 | 仓库根目录实查 |
-| 可观测性 | 41 处自由文本 `log.Printf`；JSONL 只追加不轮转；无告警规则、无链路追踪、无 pprof 开关 | `grep` 统计；`internal/telemetry/jsonl.go:24` |
+| 可观测性 | 41 处自由文本 `log.Printf`；**JSONL 轮转与保留已于 2026-12-08 实现**（`internal/rotate`，决策 / 影子 / 审计三处日志统一策略，影子日志保留期默认更短）；仍无告警规则、无链路追踪、无 pprof 开关 | `grep` 统计；`internal/rotate/rotate.go` |
 | 部署安全 | 无任何 TLS 配置；限流与熔断状态在进程内，多副本不共享 | `internal/config` 无 TLS 字段；README「已知限制」 |
 
 ### 17.2 对标（2026-12-08 通过 GitHub API 核实）
@@ -1457,12 +1498,12 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 **C. 运维与可观测**
 
 13. 结构化日志：`log/slog` JSON，字段带 request_id / client / agent / model / attempt。——待定。
-14. 日志轮转与保留期：decision / shadow / admin 三个 JSONL 当前只追加，影子日志含完整 prompt。——待定（也可先写「请自行 logrotate」）。
-15. 告警规则：成本超阈、熔断、额度余量、错误率。——待定。
-16. 链路追踪：OpenTelemetry（GenAI 语义约定）。——待定。
-17. liveness / readiness 分离；readiness 检查 Redis 与上游可达性。——待定。
+14. 日志轮转与保留期：decision / shadow / admin 三个 JSONL 当前只追加，影子日志含完整 prompt。**✅ 已于 2026-12-08 实现**：新增 `internal/rotate`（按大小轮转 + 按保留期清理），三处日志统一走 `telemetry.log_rotation` 策略；影子日志保留期默认 7 天，短于决策日志的 30 天。
+15. 告警规则：成本超阈、熔断、额度余量、错误率。——待定（按 §1.2 定位，只保留「额度余量低」与「熔断」两条）。
+16. 链路追踪：OpenTelemetry（GenAI 语义约定）。——**不做**（单机无链路追踪需求）。
+17. liveness / readiness 分离；readiness 检查 Redis 与上游可达性。——待定（容器化后才有意义）。
 18. pprof 开关（仅回环）。——待定。
-19. 对外可引用的压测数据（RPS、P95、TTFT 开销）。——待定。
+19. 对外可引用的压测数据（RPS、P95、TTFT 开销）。——**不做**（没有 SLA 对象）。
 
 **D. 安全与多租户**
 
@@ -1561,19 +1602,35 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
    出现 `mode=pinned / pin_source=request` 就说明客户端在点名模型。
 3. 若确认客户端无法改（第三方 Agent 硬编码模型名），再考虑启用上表的 B 方案。
 
-### 17.5 建议优先级（待定）
+### 17.5 建议优先级（2026-12-08 已按 §1.2 定位定稿）
+
+定位已确认（见 §1.2）：个人与小团队自用、单进程 + 单 Redis、本机优先。
+§17.3 的 35 项按这个定位重新裁决，**砍掉的是平台化功能，不是工程底座**。
 
 | 阶段 | 内容 | 目的 |
 |---|---|---|
-| 第 1 周 | ~~修时间依赖测试~~（已完成）、加 Makefile、CI 落到 Gitee、统一版本注入 | 流水线常绿、版本可追溯 |
-| 第 2 周 | Dockerfile + compose + install 脚本 + scoop | 新用户 5 分钟跑起来 |
-| 第 3 周 | 结构化日志 + 轮转、readiness、告警、JSON Schema、OpenAPI | 可运维、可排障 |
-| 第 4 周 | Key 管理（哈希/过期/预算/白名单）、管理面 TLS 或反代指引、多副本 Redis 化 | 可进小团队 |
-| 之后 | 厂商扩展、L2/级联、canary、文档站与英文 README | 规模与生态 |
+| 第 1 周 | ~~修时间依赖测试~~（已完成）、~~主仓库迁到 GitHub + CI 首次托管运行~~（已完成）、~~日志轮转与保留期~~（已完成）、~~Redis 集成测试进流水线~~（已完成）、Makefile 与版本注入 | 流水线常绿、版本可追溯、数据不无限增长 |
+| 第 2 周 | quality 校准（用已有影子与 `scripts/gwjudge.py`）、基准报告、CHANGELOG、每 Key 成本上限、§17.4 的绕过自动路由可见性 | 让选模依据有据、账单不跑飞 |
+| 第 3 周 | install.sh、systemd unit（Redis 必须被守护）、关键路径日志带 request_id、golangci-lint、补 `internal/agent` 与 `internal/token` 用例、CSV 导出、pprof 开关 | 长期自用顺手、排障有据 |
+| 之后 | JSON Schema（从 struct 生成）、告警两条（额度余量 / 熔断）、配置参考与升级指南 | 可运维、可交接 |
 
-**定位建议（待定）**：不对标 LiteLLM / New API 的「厂商数量 + Web 后台」；
-保持单二进制、CLI + API、本机优先，把差异化做深：订阅额度预扣与校准、峰谷调度、
-影子流量 + 质量回归、Claude Code 一等公民。
+**已裁决、不做**（详见 §1.2「明确不做」与 §17.3 的逐条结论）：
+
+| 项 | 结论 |
+|---|---|
+| K8s / Helm / 多副本 / 分布式限流熔断 | 不做。触发条件是「有外部依赖者」 |
+| 管理面 TLS / RBAC / OIDC | 不做，走 SSH 隧道或反代，README 写清指引 |
+| 虚拟 Key 哈希入库 / 过期 / 轮换 | 不做，价值归因与限流而非认证强度；用「每 Key 预算」替代 |
+| 依赖更新机器人 | 不做。仓库在 GitHub，dependabot 直接可用（无需自建 renovate） |
+| 签名 / SBOM | 不做，校验和已具备 |
+| 链路追踪 / canary / 钩子 / 多租户 / Web 后台 | 不做 |
+| 厂商扩展（Anthropic / Gemini / Azure / Bedrock / Vertex） | 不做，与「订阅额度优先」定位冲突 |
+| embeddings / rerank / images / audio / batch | 不做，这些端点没有路由语义 |
+| 英文 README / 文档站 / OpenAPI / FAQ / 示例仓库 | 不做，读者是中文且单人维护是陷阱 |
+| Dockerfile / compose | 定位为**演示路径**，不是第一安装路径 |
+
+**差异化重点**（对照 LiteLLM / New API 的「厂商数量 + Web 后台」）：
+订阅额度预扣与在线校准、峰谷调度与影子流量 + 质量回归、Claude Code 一等公民。
 
 ---
 

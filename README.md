@@ -432,6 +432,28 @@ llmgw usage --by month --since 2026-06-01 --json
 `usage_estimated` / `cache_hit`、`prefix_hash` / `prefix_state` / `prefix_break`、
 `shadow_model`、`absorbed`（JSON）。`usage_retention` 大于 0 时启动与每日清理旧记录。
 
+## 日志轮转与保留
+
+决策日志、影子对比日志、管理审计日志三处 JSONL 都按同一套策略自动轮转与清理，
+不需要外部 logrotate：
+
+```yaml
+telemetry:
+  log_rotation:
+    max_bytes: 67108864      # 单文件上限 64 MiB，写满后轮转；0 = 不按大小轮转
+    max_files: 5             # 保留的备份份数；0 = 只留当前文件
+    retention: 720h          # 备份文件保留期；0 = 只按份数保留
+    shadow_retention: 168h   # 影子日志单独保留期（默认 7 天）；0 = 沿用 retention
+    audit_retention: 0       # 审计日志单独保留期；0 = 沿用 retention
+```
+
+轮转后的文件是 `<原路径>.1`、`.2`、`.3`……，超出 `max_files` 的最旧备份直接删除；
+超过 `retention` 的备份按修改时间清理。影子日志含完整 prompt 与两份输出，
+是隐私敏感文件，默认保留期比决策日志短（7 天 vs 30 天）。
+
+保留期只作用于**备份文件**，当前文件不会被清理。要彻底清空历史记录，直接删掉
+`logs/` 下的文件即可。
+
 ## Prometheus 看板
 
 `deploy/grafana/llmgw-dashboard.json` 是随仓库交付的 Grafana 看板（需要 Grafana 10+）：
@@ -646,6 +668,7 @@ internal/agent/        Agent Profile 识别
 internal/server/       业务 HTTP 面与请求生命周期
 internal/admin/        loopback 管理 API 与审计
 internal/telemetry/    决策日志、影子对比日志、JSONL 写入
+internal/rotate/       日志按大小轮转与按保留期清理
 internal/usage/        SQLite 用量明细（异步批量写入与保留期清理）
 ```
 
@@ -668,8 +691,9 @@ internal/usage/        SQLite 用量明细（异步批量写入与保留期清�
 - Responses 会话状态按 client 隔离；内存实现重启即丢，`previous_response_id` 会明确报错而不是静默重开。
 - L1 缓存只缓存非流式成功响应；流式请求不写缓存。缓存命中仍受 RPM/TPM 限流约束。
 - 缓存不区分 `temperature > 0`，同一规范化请求会复用上一次响应；需要多样性时用 `X-GW-Cache: off`。
-- 影子日志含完整 prompt 与两份输出，是「不记录完整 prompt」的唯一例外；需自行设保留期，
-  敏感场景用 `X-GW-Shadow: off` 或 `shadow_store_content: false`。
+- 影子日志含完整 prompt 与两份输出，是「不记录完整 prompt」的唯一例外；
+  已按 `telemetry.log_rotation` 自动轮转与清理（影子日志默认保留 7 天），
+  敏感场景仍建议用 `X-GW-Shadow: off` 或 `shadow_store_content: false`。
 - 影子调用不写健康状态、不占限流名额，但真实消耗额度与费用；`shadow_max_concurrent`
   只限制并发数，不限制累计花费。
 - 影子日志按字段上限截断（prompt 20 万字符、单侧输出 10 万字符），超长 Agent 上下文

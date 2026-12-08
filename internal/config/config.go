@@ -358,6 +358,27 @@ type TelemetryConfig struct {
 	MetricsAddr        string   `yaml:"metrics_addr"`
 	UsageDB            string   `yaml:"usage_db"`
 	UsageRetention     Duration `yaml:"usage_retention"` // 用量明细保留期；0 表示永久保留
+	// LogRotation 是三处 JSONL 日志（决策 / 影子 / 审计）的统一轮转与保留策略。
+	LogRotation LogRotationConfig `yaml:"log_rotation"`
+}
+
+// LogRotationConfig 是日志轮转与保留策略（§17.3 第 14 项）。
+//
+// 默认开启：决策日志随请求量线性增长，影子日志含完整 prompt 与两份输出，
+// 两者都不应无限增长。
+type LogRotationConfig struct {
+	// MaxBytes 是单个日志文件写满后触发轮转的字节数；0 表示不按大小轮转。
+	MaxBytes int64 `yaml:"max_bytes"`
+	// MaxFiles 是保留的备份份数；0 表示只保留当前文件。
+	MaxFiles int `yaml:"max_files"`
+	// Retention 是备份文件的保留期；0 表示只按份数保留，不按时间清理。
+	Retention Duration `yaml:"retention"`
+	// ShadowRetention 单独覆盖影子日志的保留期；0 表示沿用 Retention。
+	//
+	// 影子日志含完整 prompt 与两份输出，是隐私敏感文件，默认保留期比决策日志短。
+	ShadowRetention Duration `yaml:"shadow_retention"`
+	// AuditRetention 单独覆盖管理审计日志的保留期；0 表示沿用 Retention。
+	AuditRetention Duration `yaml:"audit_retention"`
 }
 
 // ModelByID 按模型 ID 查找模型配置。

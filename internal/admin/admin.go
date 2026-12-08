@@ -20,6 +20,7 @@ import (
 	"github.com/myhfw003/large-model-routing-gateway/internal/health"
 	"github.com/myhfw003/large-model-routing-gateway/internal/identity"
 	"github.com/myhfw003/large-model-routing-gateway/internal/quota"
+	"github.com/myhfw003/large-model-routing-gateway/internal/telemetry"
 )
 
 // Deps 是管理 API 的依赖。
@@ -37,6 +38,8 @@ type Deps struct {
 	Token            string
 	AllowNonLoopback bool
 	AuditPath        string
+	// AuditOptions 是审计日志的轮转与保留策略；零值表示只追加不轮转。
+	AuditOptions telemetry.JSONLOptions
 	// Reload 重新读取「基线 ⊕ overrides」并热替换业务面配置。
 	Reload func() error
 }
@@ -55,7 +58,7 @@ func New(d Deps) (*Server, error) {
 	if d.Token == "" {
 		return nil, errors.New("admin token 为空，管理 API 不应启动")
 	}
-	audit, err := newAuditLogger(d.AuditPath)
+	audit, err := newAuditLoggerWithOptions(d.AuditPath, d.AuditOptions)
 	if err != nil {
 		return nil, err
 	}

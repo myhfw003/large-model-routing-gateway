@@ -227,3 +227,9 @@ telemetry:
   metrics_addr: ":9090"
   usage_db: "data/usage.db"
   usage_retention: 0
+  log_rotation:
+    max_bytes: 67108864
+    max_files: 5
+    retention: 720h
+    shadow_retention: 168h
+    audit_retention: 0

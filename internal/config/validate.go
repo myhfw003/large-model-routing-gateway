@@ -315,6 +315,23 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	rot := &c.Telemetry.LogRotation
+	if rot.MaxBytes < 0 {
+		add("telemetry.log_rotation.max_bytes 不能为负")
+	}
+	if rot.MaxFiles < 0 {
+		add("telemetry.log_rotation.max_files 不能为负")
+	}
+	if rot.Retention.Std() < 0 {
+		add("telemetry.log_rotation.retention 不能为负")
+	}
+	if rot.ShadowRetention.Std() < 0 {
+		add("telemetry.log_rotation.shadow_retention 不能为负")
+	}
+	if rot.AuditRetention.Std() < 0 {
+		add("telemetry.log_rotation.audit_retention 不能为负")
+	}
+
 	return errors.Join(errs...)
 }
 

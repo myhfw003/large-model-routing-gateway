@@ -1,11 +1,12 @@
 package admin
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/myhfw003/large-model-routing-gateway/internal/telemetry"
 )
 
 type auditEntry struct {
@@ -22,9 +23,15 @@ type auditEntry struct {
 type auditLogger struct {
 	mu sync.Mutex
 	f  *os.File
+	// w 是底层的轮转写入器，审计日志同样需要按大小轮转与保留期。
+	w *telemetry.JSONLWriter
 }
 
 func newAuditLogger(path string) (*auditLogger, error) {
+	return newAuditLoggerWithOptions(path, telemetry.JSONLOptions{})
+}
+
+func newAuditLoggerWithOptions(path string, opts telemetry.JSONLOptions) (*auditLogger, error) {
 	dir := filepath.Dir(path)
 	if dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -35,7 +42,14 @@ func newAuditLogger(path string) (*auditLogger, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &auditLogger{f: f}, nil
+	w, err := telemetry.NewJSONLWriterWithOptions(path, opts)
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	// 复用轮转写入器；上面单独开的句柄只用于确认目录可写，随后关闭。
+	_ = f.Close()
+	return &auditLogger{w: w}, nil
 }
 
 func (l *auditLogger) write(e auditEntry) {
@@ -45,14 +59,8 @@ func (l *auditLogger) write(e auditEntry) {
 	if e.TS.IsZero() {
 		e.TS = time.Now()
 	}
-	data, err := json.Marshal(e)
-	if err != nil {
-		return
-	}
-	data = append(data, '\n')
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	_, _ = l.f.Write(data)
+	// 审计日志不因写入失败而中断请求，写入错误忽略。
+	_ = l.w.Write(e)
 }
 
 func (l *auditLogger) Close() error {
@@ -61,5 +69,5 @@ func (l *auditLogger) Close() error {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.f.Close()
+	return l.w.Close()
 }

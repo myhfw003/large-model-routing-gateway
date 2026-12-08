@@ -141,6 +141,27 @@ func (c *Config) applyDefaults() {
 		t.ShadowTimeout = Duration(120 * time.Second)
 	}
 
+	// 日志轮转默认开启（§17.3 第 14 项）。决策日志随请求量线性增长，
+	// 影子日志含完整 prompt 与两份输出，两者都不应无限增长。
+	rot := &t.LogRotation
+	if rot.MaxBytes == 0 {
+		rot.MaxBytes = 64 << 20 // 64 MiB
+	}
+	if rot.MaxFiles == 0 {
+		rot.MaxFiles = 5
+	}
+	if rot.Retention == 0 {
+		rot.Retention = Duration(30 * 24 * time.Hour)
+	}
+	if rot.ShadowRetention == 0 {
+		// 影子日志含完整 prompt 与两份输出，是隐私敏感文件，保留期更短。
+		rot.ShadowRetention = Duration(7 * 24 * time.Hour)
+	}
+	if rot.AuditRetention == 0 {
+		// 审计日志是合规凭据，保留期与决策日志一致。
+		rot.AuditRetention = rot.Retention
+	}
+
 	sched := &c.Scheduling
 	if sched.Workers == 0 {
 		sched.Workers = 2
