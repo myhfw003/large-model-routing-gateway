@@ -1,140 +1,193 @@
 # llmgw —— 大模型路由网关
 
-Go 单进程网关：对内提供 OpenAI Chat Completions 兼容入口，按订阅额度、成本与质量在
-MiniMax / DeepSeek 模型池中选择模型；管理面只有 CLI + loopback 管理 API，不做 Web UI。
+Go 单进程网关：对内提供 OpenAI Chat Completions、Anthropic Messages、OpenAI Responses
+三个兼容入口，按订阅额度、成本与质量在 MiniMax / DeepSeek / 任意 OpenAI 兼容模型池中
+自动选择模型；管理面只有 CLI + loopback 管理 API，不做 Web UI。
 
-完整设计见 [DESIGN.md](DESIGN.md)。本 README 只描述**当前代码已实现的范围**。
+- 单个 Go 二进制，无 CGO，Linux / macOS / Windows 下载即用
+- Claude Code、Codex CLI、Cline、OpenCode、WorkBuddy 等客户端可直接接入
+- 自动选模、有序兜底、熔断、限流、L1 精确缓存、订阅额度预扣、用量统计
+- 密钥只从环境变量读取，配置与日志都留在本机
 
-## 当前实现范围（M1 ~ M4 + P1 部分）
+完整设计见 [DESIGN.md](DESIGN.md)。
 
-已实现：
+跳转：[下载与安装](#下载与安装) · [快速上手](#快速上手) · [客户端接入](#客户端接入) · [CLI 管理](#cli-管理)
 
-- L1 精确缓存：缓存键含 clientID + agent + 规范化请求；命中直接返回，不消耗推理与额度；
-  `X-GW-Cache: off` 可绕过，响应头 `hit` / `miss`
-- 上下文裁剪：请求超过上下文上限时从最旧 user 轮次裁剪并清理孤立 tool 消息，
-  裁剪动作写入决策日志 `absorbed`
-- 决策日志记录 `prefix_hash` 与 `absorbed`，可对照上游 `cache_read_tokens` 验证稳定前缀
-- 稳定前缀校验：按会话记住上一轮的 system、工具定义与历史消息指纹，逐轮比对；
-  结论 `prefix_state`（`first` / `stable` / `changed`）与变化原因 `prefix_break`
-  （`system` / `tools` / `history` / `trimmed`）写入决策日志与 `X-GW-Decision`，
-  指标 `llmgw_prefix_breaks_total` 按原因计数
-- Prometheus 指标：请求数/耗时/TTFT、token、成本、缓存命中、额度余量、熔断状态、
-  影子流量（`llmgw_shadow_*`）、延迟任务（`llmgw_deferred_tasks_total`）、
-  前缀变化（`llmgw_prefix_breaks_total`）、熔断半开（`llmgw_circuit_half_open`），
-  请求类指标带 client（虚拟 Key）与 agent 维度，独立监听 `telemetry.metrics_addr`
-  （默认 `:9090`）；配套 Grafana 看板见下
-- 分时段调度：高峰期带 `X-GW-Deferrable: true` 的非流式请求入队并返回 202 + 任务 ID，
-  空闲时段执行，`GET /v1/tasks/{id}` 轮询结果；队列 Redis 持久化，结果按 client 隔离
-- 影子流量：主路由落到非 strong 档且非固定模型时，按 `telemetry.shadow_traffic_ratio`
-  抽样把同一请求另发强模型，只记录不返回；结果写入独立的 `telemetry.shadow_log`
-  （含 prompt 与两份输出），`X-GW-Shadow: off` 单次关闭，`shadow_store_content: false`
-  时只记元数据与哈希
-- 订阅额度三层：官方 `remains` 快照同步、百分比闸门、在途预扣 + 结算/回滚、
-  EWMA 在线校准、额度耗尽冷却；Redis Lua 原子预扣，未配置 Redis 时退回进程内存储
-- 额度耗尽策略：`routing.on_subscription_exhausted: payg` 时保持模型不变、改用该厂商的
-  按量 Key（跳过订阅预扣，按 `pricing` 下的按量价格计费）；默认 `route` 改选其他模型
-- 熔断与健康：连续失败、连续首包超时、滑动窗口失败率（默认关闭，可配）三类信号；
-  熔断到期进入半开，只放行一个探测请求，其余请求走兜底链；探测失败立即重新熔断，
-  探测超时自动释放名额；参数见 `health.*`，全部热生效
-- 限流：按 `(clientID, agent)` 的 RPM / TPM 滑动窗口与并发上限（`isolation.limits`）
-- Responses 会话按 client 隔离保存：Redis 实现，未配置 Redis 时进程内存储
-- `POST /v1/chat/completions` 与并列别名 `POST /chat/completions`（裸 origin 客户端兜底）
-- `POST /v1/messages` 与 `POST /v1/messages/count_tokens`（Claude Code / MiniMax Code）
-- `POST /v1/responses`（Codex CLI）：`instructions` / `input` items / function 与 custom tool /
-  `reasoning.effort` / `previous_response_id` 会话展开 / `store`
-- Responses 流式事件：`response.created`、`response.in_progress`、`output_item.added`、
-  `content_part.added`、`output_text.delta/done`、`function_call_arguments.delta/done`、
-  `custom_tool_call_input.delta/done`、`output_item.done`、`response.completed`
-- 非 Anthropic 上游无法复现的 `reasoning.encrypted_content` 入站丢弃、出站不生成
-- 非流式与 SSE 流式；Chat 与 Anthropic 两套事件序列；上游 `ping` 原样转发
-- Anthropic 完整流式序列：`message_start` → `content_block_start/delta/stop` →
-  `message_delta` → `message_stop`，不输出 `[DONE]`
-- Claude Code 字段吸收：`cache_control`（IR 保真、不转发）、`thinking.adaptive`、
-  `output_config.effort`、`context_management`、`tool_reference`、`advisor` 工具、
-  `tool.strict` / `tool.defer_loading`、中段 `role: system` 转 user 前缀、
-  历史 `thinking` / `redacted_thinking` 剥离
-- Anthropic 错误体形状、`anthropic-version` 校验、`retry-after` 整数秒
-- 统一 IR + Chat Completions 编解码（文本 / 图像 / 工具调用 / tool_result / reasoning_content）
-- 上游适配：DeepSeek 与 MiniMax 的 OpenAI 兼容端点；订阅 Key 与按量 Key 分离
-- 路由引擎：`strong_only` 模式（`auto` = strong 档）、`auto:cheap` = light 档、
-  硬过滤（档位 / 质量 / 能力 / 上下文 / 健康 / 预算）、效用打分、有序兜底链
-- 固定模型：`X-GW-Model`、请求体 `provider/model`、别名、Agent / 虚拟 Key / 全局 pin；
-  `X-GW-Pin: off` 跳过持久 pin；`X-GW-Model` 不转发上游
-- 模型别名与 `GET /v1/models`（内置档位 + 模型池 + `provider/model` + 全量别名）
-- 虚拟 Key 认证（`x-api-key` / `Authorization: Bearer`，冲突 401，常量时间比较）
-- 决策日志 JSONL、`X-GW-Decision` / `X-GW-Attempt` 响应头、`/healthz`、`HEAD /api/hello`
-- 用量明细可选落 SQLite（`telemetry.usage_db`）：异步批量写入、WAL、队列满时丢弃并计数，
-  不影响请求；`usage_retention` 控制保留期，`0` 表示永久保留
-- 管理面：loopback 管理 API + `llmgw` CLI
-  - `status`、`config get|set|unset|reload|diff`、`model list|show|enable|disable|pin|unpin|pins`
-  - `config set --base` 用 yaml.Node 原地修改基线并保留注释；`config diff` 对比有效值与基线
-  - `quota status`（如实返回 M4 未接入）、`agent list|snippet`、`decision tail`、`key list`
-  - `usage` 按模型 / 厂商 / 客户端 / Agent 汇总调用数、token 与成本；数据来自 SQLite 用量库
-  - `usage --by day|week|month` 按天 / 周 / 月汇总每个模型的用量（周期按本地时区，周一起）
-  - 基线 `config.yaml` ⊕ `data/overrides.yaml` 分层，原子写入，校验失败回滚，审计日志
-- SIGHUP 与 CLI 共用的热加载（需重启项不被热采纳）
+## 下载与安装
 
-**尚未实现**（按 DESIGN 路线图，均为 P2）：
+### 方式一：下载预编译二进制（推荐）
 
-- L2 语义缓存、分类器路由、级联升级
+发行版发布在 Gitee：
 
-## 快速开始
+<https://gitee.com/myhfw003/large-model-routing-gateway/releases>
 
-需要 Go 1.27.4+（`go.mod` 要求；本机使用 `~/sdk/go1.27.4/go/bin/go`）。
+每个版本提供以下产物（`<版本>` 形如 `0.6.1`，不带 `v`）：
+
+| 平台 | 文件 |
+|---|---|
+| Linux x86_64 | `llmgw_<版本>_linux_amd64.tar.gz` |
+| Linux ARM64 | `llmgw_<版本>_linux_arm64.tar.gz` |
+| macOS Intel | `llmgw_<版本>_darwin_amd64.tar.gz` |
+| macOS Apple Silicon | `llmgw_<版本>_darwin_arm64.tar.gz` |
+| Windows x86_64 | `llmgw_<版本>_windows_amd64.zip` |
+| 校验和 | `llmgw_<版本>_checksums.txt` |
+
+压缩包内包含可执行文件、`README.md`、`LICENSE` 与参考配置 `config.example.yaml`。
+如使用 GitHub Releases 镜像，文件命名与校验方式完全相同。
+
+#### Linux / macOS
+
+以 Linux x86_64、版本 `0.6.1` 为例。macOS 把 `OS` 改成 `darwin`；
+Apple Silicon 同时把 `ARCH` 改成 `arm64`：
+
+```bash
+VERSION=0.6.1          # 替换为最新版本
+OS=linux               # linux 或 darwin
+ARCH=amd64             # amd64 或 arm64
+BASE=https://gitee.com/myhfw003/large-model-routing-gateway/releases/download/v${VERSION}
+
+curl -LO "${BASE}/llmgw_${VERSION}_${OS}_${ARCH}.tar.gz"
+curl -LO "${BASE}/llmgw_${VERSION}_checksums.txt"
+
+# 校验下载完整性（macOS 用 shasum -a 256 -c -）
+grep "llmgw_${VERSION}_${OS}_${ARCH}.tar.gz" llmgw_${VERSION}_checksums.txt | sha256sum -c -
+
+tar -xzf "llmgw_${VERSION}_${OS}_${ARCH}.tar.gz"
+sudo install -m 0755 "llmgw_${VERSION}_${OS}_${ARCH}/llmgw" /usr/local/bin/llmgw
+```
+
+也可以不安装，直接运行解压目录里的 `./llmgw_${VERSION}_${OS}_${ARCH}/llmgw`。
+不想用 `sudo` 时，装到用户目录并加入 `PATH`：
+
+```bash
+mkdir -p ~/.local/bin
+install -m 0755 "llmgw_${VERSION}_${OS}_${ARCH}/llmgw" ~/.local/bin/llmgw
+export PATH="$HOME/.local/bin:$PATH"   # 建议写进 ~/.bashrc 或 ~/.zshrc
+```
+
+macOS 提示：从浏览器下载的二进制会被 Gatekeeper 标记隔离，首次运行可能被拦截。
+用上面的 `curl` 下载通常不带该标记；若仍被拦截，执行
+`xattr -d com.apple.quarantine /usr/local/bin/llmgw`。
+
+#### Windows
+
+下载 `llmgw_<版本>_windows_amd64.zip` 后解压，得到 `llmgw.exe`。PowerShell 中：
+
+```powershell
+Expand-Archive .\llmgw_0.6.1_windows_amd64.zip -DestinationPath .
+.\llmgw_0.6.1_windows_amd64\llmgw.exe version
+```
+
+把 `llmgw.exe` 放到 `PATH` 中的任意目录（或把所在目录加入 `PATH`），之后即可直接运行
+`llmgw`。
+
+### 方式二：从源码构建
+
+需要 Go 1.27.4 或更高版本（`go.mod` 要求）。纯 Go，无需 CGO：
 
 ```bash
 git clone https://gitee.com/myhfw003/large-model-routing-gateway.git
 cd large-model-routing-gateway
-go build -o llmgw ./cmd/llmgw
+go build -trimpath -o llmgw ./cmd/llmgw
 ```
 
-生成配置。交互式运行会依次询问厂商和计费方式，并打印需要设置的环境变量：
+### 验证安装
 
 ```bash
-./llmgw init
+llmgw version
 ```
 
-非交互用法：
+能打印版本号与 Go 版本即安装成功。
+
+### 升级
+
+重复上面的下载步骤，用新版本二进制替换旧的 `llmgw` 即可。配置与环境变量沿用，
+一般不需要重新 `llmgw init`；升级后先跑一次 `llmgw doctor -c configs/config.yaml`，
+按提示处理配置字段变化。出问题时可以用旧版本二进制回退。
+
+## 快速上手
+
+### 1. 生成配置
 
 ```bash
-./llmgw init --provider deepseek,minimax -o configs/config.yaml
-./llmgw init --provider minimax --minimax-mode payg
-./llmgw init --provider custom \
+llmgw init
+```
+
+交互式运行会依次询问厂商和计费方式，并打印需要设置的环境变量。常用非交互用法：
+
+```bash
+llmgw init --provider deepseek,minimax -o configs/config.yaml
+llmgw init --provider minimax --minimax-mode payg
+llmgw init --provider custom \
   --custom-name myvendor --custom-base-url https://api.example.com/v1 \
   --custom-model my-model --custom-key-env MY_API_KEY
 ```
 
-默认生成 `configs/config.yaml`（已加入 `.gitignore`，不会误提交）。
-仓库携带的 `configs/config.example.yaml` 是包含全部字段的参考示例；
-生成的配置比它更短，只包含你选择的厂商和模型。已有配置时 `init` 会先备份为
-`.bak-时间戳` 再覆盖；日常微调用 `llmgw config set` 或直接编辑，不要重复生成。
+默认生成 `configs/config.yaml`（已加入 `.gitignore`，不会误提交）。仓库自带的
+`configs/config.example.yaml` 是包含全部字段的参考示例；生成的配置比它更短，只包含
+你选择的厂商和模型。已有配置时 `init` 会先备份为 `.bak-时间戳` 再覆盖；日常微调用
+`llmgw config set` 或直接编辑，不要重复生成。
 
-设置密钥并启动：
+### 2. 设置密钥
+
+`GATEWAY_API_KEY` 是网关自己的虚拟 Key，由你自定义，客户端用它访问网关；
+其余是上游厂商密钥，供网关调用模型：
 
 ```bash
-export GATEWAY_API_KEY=sk-...      # 网关虚拟 Key（自己定，客户端用它认证）
-# 管理 API Token 可选：不设置时 serve 首次启动自动生成并写入 ~/.llmgw/admin-token
+export GATEWAY_API_KEY=sk-...      # 网关虚拟 Key（自己定）
 export DEEPSEEK_API_KEY=sk-...     # 选了 deepseek 时
 export MINIMAX_SUB_KEY=sk-...      # 选了 minimax 订阅时
 export MINIMAX_PAYG_KEY=sk-...     # MiniMax 按量 Key（可选）
 export MINIMAX_API_KEY=sk-...      # 选了 minimax 按量时
 export REDIS_ADDR=127.0.0.1:6379   # 可选；额度与会话状态用 Redis 持久化
-
-./llmgw doctor -c configs/config.yaml
-./llmgw serve -c configs/config.yaml
 ```
 
-默认端口：业务 `127.0.0.1:10008`、管理 `127.0.0.1:10007`，都大于 1024，
-普通用户无需 root 或 CAP_NET_BIND_SERVICE。未设置任何虚拟 Key 且
-`server.allow_anonymous: false` 时网关拒绝启动。Prometheus 指标默认监听
-`:9090`，访问 `http://127.0.0.1:9090/metrics`。
+管理 API Token 可选：不设置 `GW_ADMIN_TOKEN` 时，`llmgw serve` 首次启动会自动生成
+一个随机 token 并写入 `~/.llmgw/admin-token`（权限 0600），后续 `llmgw usage` /
+`status` 等 CLI 命令会自动读取，无需手动 export。token 文件默认放在用户级目录，
+因此在任何工作目录下执行 CLI 都能读到同一个 token。读取优先级为：
+环境变量 `GW_ADMIN_TOKEN`（可用 `admin.token_env` 改名）> `admin.token_file`。
 
-管理 API Token 的读取顺序：先读环境变量 `GW_ADMIN_TOKEN`（可用
-`admin.token_env` 改名），未设置则读 `admin.token_file`（默认
-`~/.llmgw/admin-token`）。`llmgw serve` 首次启动发现两者都没有时会自动生成一个
-随机 token 并写入该文件（权限 0600），后续 `llmgw usage` / `status` 等 CLI
-命令会自动读取，无需手动 export。token 文件默认放在用户级目录，因此 CLI
-在任何工作目录下执行都能读到同一个 token。
+### 3. 自检并启动
+
+```bash
+llmgw doctor -c configs/config.yaml    # 启动前自检
+llmgw serve -c configs/config.yaml     # 启动网关
+```
+
+默认端口：
+
+| 用途 | 地址 |
+|---|---|
+| 业务 API | `127.0.0.1:10008` |
+| 管理 API | `127.0.0.1:10007` |
+| Prometheus 指标 | `:9090`，访问 `http://127.0.0.1:9090/metrics` |
+
+端口都大于 1024，普通用户无需 root 或 `CAP_NET_BIND_SERVICE`。未设置任何虚拟 Key
+且 `server.allow_anonymous: false` 时网关拒绝启动。
+
+## 第一个请求
+
+网关启动后，用 curl 验证（`GATEWAY_API_KEY` 为上一步设置的值）：
+
+```bash
+curl -sS http://127.0.0.1:10008/v1/chat/completions \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" -H 'content-type: application/json' \
+  -d '{"model":"auto","stream":false,"max_tokens":64,
+       "messages":[{"role":"user","content":"只回复 OK"}]}'
+```
+
+`model` 填 `auto` 即由网关自动选模；也可以单次固定模型：
+
+```bash
+curl -sS http://127.0.0.1:10008/v1/chat/completions \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" \
+  -H "X-GW-Model: deepseek/deepseek-v4-pro" -H 'content-type: application/json' \
+  -d '{"model":"auto","max_tokens":64,
+       "messages":[{"role":"user","content":"只回复 OK"}]}'
+```
+
+能拿到 `choices` 响应即整条链路打通。接下来按实际使用的客户端接入，见下节。
 
 ## 配置厂商与模型
 
@@ -179,6 +232,8 @@ models:                    # 3. 加入模型池，tier 决定参与 strong 还�
 MiniMax 订阅模型的费用体现为套餐窗口百分比，不走 `pricing`。
 
 ## 客户端接入
+
+### Claude Code / Anthropic 兼容客户端
 
 Anthropic 系客户端（Claude Code / MiniMax Code）使用裸 origin：
 
@@ -242,7 +297,9 @@ export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 
 `llmgw agent snippet ccs` 会按当前监听地址输出可直接保存的完整 JSON。
 
-OpenAI 兼容客户端（WorkBuddy / Cline / OpenCode / Qwen Code 等）：
+### OpenAI 兼容客户端
+
+WorkBuddy / Cline / OpenCode / Qwen Code 等客户端：
 
 ```bash
 curl -sS http://127.0.0.1:10008/v1/chat/completions \
@@ -256,7 +313,9 @@ curl -sS http://127.0.0.1:10008/v1/chat/completions \
 - 单次请求固定模型：`-H "X-GW-Model: deepseek/deepseek-v4-pro"`，
   或把 `model` 写成 `provider/model`。
 
-Codex CLI（Responses 协议，base_url 带 `/v1`）：
+### Codex CLI
+
+Codex CLI 使用 Responses 协议，base_url 带 `/v1`：
 
 ```toml
 # ~/.codex/config.toml，顶层字段必须写在所有 [表] 之前
@@ -438,6 +497,84 @@ llmgw quota cooldown clear               # 清除额度耗尽冷却
 ```
 
 退出码：0 成功、1 参数/校验错误、2 管理 API 不可达、3 未授权。
+
+## 功能与实现范围（M1 ~ M4 + P1 部分）
+
+<details>
+<summary>展开查看已实现能力</summary>
+
+已实现：
+
+- L1 精确缓存：缓存键含 clientID + agent + 规范化请求；命中直接返回，不消耗推理与额度；
+  `X-GW-Cache: off` 可绕过，响应头 `hit` / `miss`
+- 上下文裁剪：请求超过上下文上限时从最旧 user 轮次裁剪并清理孤立 tool 消息，
+  裁剪动作写入决策日志 `absorbed`
+- 决策日志记录 `prefix_hash` 与 `absorbed`，可对照上游 `cache_read_tokens` 验证稳定前缀
+- 稳定前缀校验：按会话记住上一轮的 system、工具定义与历史消息指纹，逐轮比对；
+  结论 `prefix_state`（`first` / `stable` / `changed`）与变化原因 `prefix_break`
+  （`system` / `tools` / `history` / `trimmed`）写入决策日志与 `X-GW-Decision`，
+  指标 `llmgw_prefix_breaks_total` 按原因计数
+- Prometheus 指标：请求数/耗时/TTFT、token、成本、缓存命中、额度余量、熔断状态、
+  影子流量（`llmgw_shadow_*`）、延迟任务（`llmgw_deferred_tasks_total`）、
+  前缀变化（`llmgw_prefix_breaks_total`）、熔断半开（`llmgw_circuit_half_open`），
+  请求类指标带 client（虚拟 Key）与 agent 维度，独立监听 `telemetry.metrics_addr`
+  （默认 `:9090`）；配套 Grafana 看板见上
+- 分时段调度：高峰期带 `X-GW-Deferrable: true` 的非流式请求入队并返回 202 + 任务 ID，
+  空闲时段执行，`GET /v1/tasks/{id}` 轮询结果；队列 Redis 持久化，结果按 client 隔离
+- 影子流量：主路由落到非 strong 档且非固定模型时，按 `telemetry.shadow_traffic_ratio`
+  抽样把同一请求另发强模型，只记录不返回；结果写入独立的 `telemetry.shadow_log`
+  （含 prompt 与两份输出），`X-GW-Shadow: off` 单次关闭，`shadow_store_content: false`
+  时只记元数据与哈希
+- 订阅额度三层：官方 `remains` 快照同步、百分比闸门、在途预扣 + 结算/回滚、
+  EWMA 在线校准、额度耗尽冷却；Redis Lua 原子预扣，未配置 Redis 时退回进程内存储
+- 额度耗尽策略：`routing.on_subscription_exhausted: payg` 时保持模型不变、改用该厂商的
+  按量 Key（跳过订阅预扣，按 `pricing` 下的按量价格计费）；默认 `route` 改选其他模型
+- 熔断与健康：连续失败、连续首包超时、滑动窗口失败率（默认关闭，可配）三类信号；
+  熔断到期进入半开，只放行一个探测请求，其余请求走兜底链；探测失败立即重新熔断，
+  探测超时自动释放名额；参数见 `health.*`，全部热生效
+- 限流：按 `(clientID, agent)` 的 RPM / TPM 滑动窗口与并发上限（`isolation.limits`）
+- Responses 会话按 client 隔离保存：Redis 实现，未配置 Redis 时进程内存储
+- `POST /v1/chat/completions` 与并列别名 `POST /chat/completions`（裸 origin 客户端兜底）
+- `POST /v1/messages` 与 `POST /v1/messages/count_tokens`（Claude Code / MiniMax Code）
+- `POST /v1/responses`（Codex CLI）：`instructions` / `input` items / function 与 custom tool /
+  `reasoning.effort` / `previous_response_id` 会话展开 / `store`
+- Responses 流式事件：`response.created`、`response.in_progress`、`output_item.added`、
+  `content_part.added`、`output_text.delta/done`、`function_call_arguments.delta/done`、
+  `custom_tool_call_input.delta/done`、`output_item.done`、`response.completed`
+- 非 Anthropic 上游无法复现的 `reasoning.encrypted_content` 入站丢弃、出站不生成
+- 非流式与 SSE 流式；Chat 与 Anthropic 两套事件序列；上游 `ping` 原样转发
+- Anthropic 完整流式序列：`message_start` → `content_block_start/delta/stop` →
+  `message_delta` → `message_stop`，不输出 `[DONE]`
+- Claude Code 字段吸收：`cache_control`（IR 保真、不转发）、`thinking.adaptive`、
+  `output_config.effort`、`context_management`、`tool_reference`、`advisor` 工具、
+  `tool.strict` / `tool.defer_loading`、中段 `role: system` 转 user 前缀、
+  历史 `thinking` / `redacted_thinking` 剥离
+- Anthropic 错误体形状、`anthropic-version` 校验、`retry-after` 整数秒
+- 统一 IR + Chat Completions 编解码（文本 / 图像 / 工具调用 / tool_result / reasoning_content）
+- 上游适配：DeepSeek 与 MiniMax 的 OpenAI 兼容端点；订阅 Key 与按量 Key 分离
+- 路由引擎：`strong_only` 模式（`auto` = strong 档）、`auto:cheap` = light 档、
+  硬过滤（档位 / 质量 / 能力 / 上下文 / 健康 / 预算）、效用打分、有序兜底链
+- 固定模型：`X-GW-Model`、请求体 `provider/model`、别名、Agent / 虚拟 Key / 全局 pin；
+  `X-GW-Pin: off` 跳过持久 pin；`X-GW-Model` 不转发上游
+- 模型别名与 `GET /v1/models`（内置档位 + 模型池 + `provider/model` + 全量别名）
+- 虚拟 Key 认证（`x-api-key` / `Authorization: Bearer`，冲突 401，常量时间比较）
+- 决策日志 JSONL、`X-GW-Decision` / `X-GW-Attempt` 响应头、`/healthz`、`HEAD /api/hello`
+- 用量明细可选落 SQLite（`telemetry.usage_db`）：异步批量写入、WAL、队列满时丢弃并计数，
+  不影响请求；`usage_retention` 控制保留期，`0` 表示永久保留
+- 管理面：loopback 管理 API + `llmgw` CLI
+  - `status`、`config get|set|unset|reload|diff`、`model list|show|enable|disable|pin|unpin|pins`
+  - `config set --base` 用 yaml.Node 原地修改基线并保留注释；`config diff` 对比有效值与基线
+  - `quota status`（如实返回 M4 未接入）、`agent list|snippet`、`decision tail`、`key list`
+  - `usage` 按模型 / 厂商 / 客户端 / Agent 汇总调用数、token 与成本；数据来自 SQLite 用量库
+  - `usage --by day|week|month` 按天 / 周 / 月汇总每个模型的用量（周期按本地时区，周一起）
+  - 基线 `config.yaml` ⊕ `data/overrides.yaml` 分层，原子写入，校验失败回滚，审计日志
+- SIGHUP 与 CLI 共用的热加载（需重启项不被热采纳）
+
+**尚未实现**（按 DESIGN 路线图，均为 P2）：
+
+- L2 语义缓存、分类器路由、级联升级
+
+</details>
 
 ## 发布版本
 
