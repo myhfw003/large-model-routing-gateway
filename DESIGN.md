@@ -162,9 +162,9 @@ flowchart TB
 
 > **监听面分离**：`/v1/*` 与 `/api/hello` 在 `server.addr` 上对外服务；`/admin/*` 只注册在 `admin.addr`（默认 `127.0.0.1:1007`），必须绑定回环并校验 admin token，**不**出现在业务端口。管理 API 的完整契约与 CLI 命令见 §10。
 
-> **base_url 形状差异（最高频的接入故障）**：Claude Code / MiniMax Code 走 Anthropic 协议，客户端会自行拼接 `/v1/messages`，因此 `ANTHROPIC_BASE_URL` 必须是**裸 origin**（如 `http://127.0.0.1:8080`）；Codex、Cline、OpenCode、WorkBuddy 等 OpenAI 兼容客户端的 base_url 必须**带 `/v1`**。网关在同一端口同时提供两类路径，不做路径重写，避免 `/v1/v1/messages` 式 404。
+> **base_url 形状差异（最高频的接入故障）**：Claude Code / MiniMax Code 走 Anthropic 协议，客户端会自行拼接 `/v1/messages`，因此 `ANTHROPIC_BASE_URL` 必须是**裸 origin**（如 `http://127.0.0.1:1008`）；Codex、Cline、OpenCode、WorkBuddy 等 OpenAI 兼容客户端的 base_url 必须**带 `/v1`**。网关在同一端口同时提供两类路径，不做路径重写，避免 `/v1/v1/messages` 式 404。
 
-> **WorkBuddy 的容错路径**：其界面明示「仅支持 OpenAI 兼容协议 API」，按 OpenAI 惯例填 `http://127.0.0.1:8080/v1`。但部分桌面客户端把 base_url 当作裸 origin、自行拼 `chat/completions`（不带 `v1`），因此网关额外注册 `POST /chat/completions` 作为 `/v1/chat/completions` 的**并列别名**——两条精确路径指向同一 handler，**不做前缀重写**，所以不会破坏 Anthropic 裸 origin 语义，也不会掩盖 `/v1/v1/...` 这类真实配置错误。启动自检同时打印两种示例地址。
+> **WorkBuddy 的容错路径**：其界面明示「仅支持 OpenAI 兼容协议 API」，按 OpenAI 惯例填 `http://127.0.0.1:1008/v1`。但部分桌面客户端把 base_url 当作裸 origin、自行拼 `chat/completions`（不带 `v1`），因此网关额外注册 `POST /chat/completions` 作为 `/v1/chat/completions` 的**并列别名**——两条精确路径指向同一 handler，**不做前缀重写**，所以不会破坏 Anthropic 裸 origin 语义，也不会掩盖 `/v1/v1/...` 这类真实配置错误。启动自检同时打印两种示例地址。
 
 > **认证头差异**：`ANTHROPIC_AUTH_TOKEN` 发 `Authorization: Bearer`，`ANTHROPIC_API_KEY` / Anthropic SDK 发 `x-api-key`，`apiKeyHelper` 两者都发。网关统一归一化（§4.10）。
 
@@ -445,16 +445,16 @@ Agent 会发送它自己认定的模型名，网关**不能**返回 404。解析
 
 | Agent | 协议 | base_url 形状 | 客户端配置要点 | 网关侧要点 |
 |---|---|---|---|---|
-| **Claude Code** | Messages | **裸 origin** | `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`；`ANTHROPIC_AUTH_TOKEN=<虚拟Key>`；`ANTHROPIC_MODEL=auto`；`ANTHROPIC_DEFAULT_HAIKU_MODEL=auto:cheap`（后台小任务；旧变量 `ANTHROPIC_SMALL_FAST_MODEL` 未在官方指南中提及）；`ANTHROPIC_DEFAULT_SONNET_MODEL` / `ANTHROPIC_DEFAULT_OPUS_MODEL` 也指向 `auto`，避免内部路径去请求真实 Claude 模型；`~/.claude.json` 加 `hasCompletedOnboarding:true`；`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`；建议 `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` | 支持 `x-api-key` / Bearer、`count_tokens`（可选）、beta、`cache_control`、`thinking`；按 §4.11 吸收预发布字段；`/status` 应显示网关地址。官方声明：不支持通过网关把 Claude Code 路由到非 Claude 模型（可用但不受官方支持） |
-| **Codex CLI** | Responses | **带 `/v1`** | `~/.codex/config.toml` 顶层 `model = "auto"`、`model_provider = "gateway"`（须写在所有 `[表]` 之前）；`[model_providers.gateway]` 填 `base_url="http://127.0.0.1:8080/v1"`、`env_key="GATEWAY_API_KEY"`、`wire_api="responses"` | 自 0.95 起**只支持 `responses`**（0.94 及以前保留 `chat` 但已弃用；新版里 `wire_api="chat"` 是配置加载错误）；`/v1/models` 必须列出 `auto`；`previous_response_id` 状态；custom tool 与 reasoning item 策略见 §4.6；注意客户端自带 `request_max_retries` |
+| **Claude Code** | Messages | **裸 origin** | `ANTHROPIC_BASE_URL=http://127.0.0.1:1008`；`ANTHROPIC_AUTH_TOKEN=<虚拟Key>`；`ANTHROPIC_MODEL=auto`；`ANTHROPIC_DEFAULT_HAIKU_MODEL=auto:cheap`（后台小任务；旧变量 `ANTHROPIC_SMALL_FAST_MODEL` 未在官方指南中提及）；`ANTHROPIC_DEFAULT_SONNET_MODEL` / `ANTHROPIC_DEFAULT_OPUS_MODEL` 也指向 `auto`，避免内部路径去请求真实 Claude 模型；`~/.claude.json` 加 `hasCompletedOnboarding:true`；`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`；建议 `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` | 支持 `x-api-key` / Bearer、`count_tokens`（可选）、beta、`cache_control`、`thinking`；按 §4.11 吸收预发布字段；`/status` 应显示网关地址。官方声明：不支持通过网关把 Claude Code 路由到非 Claude 模型（可用但不受官方支持） |
+| **Codex CLI** | Responses | **带 `/v1`** | `~/.codex/config.toml` 顶层 `model = "auto"`、`model_provider = "gateway"`（须写在所有 `[表]` 之前）；`[model_providers.gateway]` 填 `base_url="http://127.0.0.1:1008/v1"`、`env_key="GATEWAY_API_KEY"`、`wire_api="responses"` | 自 0.95 起**只支持 `responses`**（0.94 及以前保留 `chat` 但已弃用；新版里 `wire_api="chat"` 是配置加载错误）；`/v1/models` 必须列出 `auto`；`previous_response_id` 状态；custom tool 与 reasoning item 策略见 §4.6；注意客户端自带 `request_max_retries` |
 | **MiniMax Code / MiniMax 系工具** | Messages（官方 `/anthropic` 兼容） | **裸 origin** | 把官方 `ANTHROPIC_BASE_URL=https://api.minimax.cn/anthropic` 换成网关 root；模型名保持 `MiniMax-M4[1m]` 或改 `auto`；官方配置常用 `ANTHROPIC_DEFAULT_SONNET/OPUS/HAIKU_MODEL` 全部指向同一模型 | 别名 `MiniMax-M4[1m]` → `MiniMax-M4`；`effort=max` 视为 C2 强信号；1M 上下文，超过 `context_limit` 时裁剪 |
-| **WorkBuddy / 桌面 Agent** | **OpenAI 兼容 Chat Completions**（界面明示「仅支持 OpenAI 兼容协议 API」） | **带 `/v1`** | 「添加模型」→ 自定义供应商：`base_url=http://127.0.0.1:8080/v1`、API Key = 网关虚拟 Key、模型 ID 填 `auto`（或 `auto:cheap` / `auto:strong` 锁档）；认证为 `Authorization: Bearer` | 走最薄的主链路：**不发** `x-api-key` / `anthropic-version` / `cache_control` / `thinking`，工具调用为 OpenAI `tool_calls` 形态；`/v1/models` 需含 `auto`；**网关须自行构造稳定前缀**（§4.11 末注记） |
-| **Cline / Cursor / OpenCode / Qwen Code / Gemini CLI / Goose / Continue / Roo** | OpenAI 兼容 Chat | 带 `/v1` | 注册自定义 OpenAI Compatible provider，`baseURL=http://127.0.0.1:8080/v1`，模型填 `auto` | 自动兼容；Cursor 的 Tab 补全与订阅模式不走自定义 API，属明确边界 |
+| **WorkBuddy / 桌面 Agent** | **OpenAI 兼容 Chat Completions**（界面明示「仅支持 OpenAI 兼容协议 API」） | **带 `/v1`** | 「添加模型」→ 自定义供应商：`base_url=http://127.0.0.1:1008/v1`、API Key = 网关虚拟 Key、模型 ID 填 `auto`（或 `auto:cheap` / `auto:strong` 锁档）；认证为 `Authorization: Bearer` | 走最薄的主链路：**不发** `x-api-key` / `anthropic-version` / `cache_control` / `thinking`，工具调用为 OpenAI `tool_calls` 形态；`/v1/models` 需含 `auto`；**网关须自行构造稳定前缀**（§4.11 末注记） |
+| **Cline / Cursor / OpenCode / Qwen Code / Gemini CLI / Goose / Continue / Roo** | OpenAI 兼容 Chat | 带 `/v1` | 注册自定义 OpenAI Compatible provider，`baseURL=http://127.0.0.1:1008/v1`，模型填 `auto` | 自动兼容；Cursor 的 Tab 补全与订阅模式不走自定义 API，属明确边界 |
 
 每个 Agent 的冒烟用例（以 Claude Code 为例）：
 
 ```bash
-curl -sS -X POST http://127.0.0.1:8080/v1/messages \
+curl -sS -X POST http://127.0.0.1:1008/v1/messages \
   -H "x-api-key: $GATEWAY_API_KEY" -H "anthropic-version: 2023-06-01" \
   -H 'content-type: application/json' \
   -d '{"model":"auto","max_tokens":64,"messages":[{"role":"user","content":"只回复 OK"}]}'
@@ -463,7 +463,7 @@ curl -sS -X POST http://127.0.0.1:8080/v1/messages \
 WorkBuddy（OpenAI 兼容）冒烟用例：
 
 ```bash
-curl -sS -X POST http://127.0.0.1:8080/v1/chat/completions \
+curl -sS -X POST http://127.0.0.1:1008/v1/chat/completions \
   -H "Authorization: Bearer $GATEWAY_API_KEY" \
   -H 'content-type: application/json' \
   -d '{"model":"auto","stream":false,"max_tokens":64,"messages":[{"role":"user","content":"只回复 OK"}]}'
@@ -485,7 +485,7 @@ curl -sS -X POST http://127.0.0.1:8080/v1/chat/completions \
 
 ### 4.14 多 Agent 并发共存（同一主机同时接入）
 
-**目标形态**：一个网关进程、一个监听端口（本机 `127.0.0.1:8080`），Claude Code、Codex、WorkBuddy、MiniMax Code、Cline 等**同时连接、并发请求**，互不干扰；共享同一份 MiniMax 订阅额度、模型健康状态与缓存，但成本与决策按 Agent / 虚拟 Key 归因。
+**目标形态**：一个网关进程、一个监听端口（本机 `127.0.0.1:1008`），Claude Code、Codex、WorkBuddy、MiniMax Code、Cline 等**同时连接、并发请求**，互不干扰；共享同一份 MiniMax 订阅额度、模型健康状态与缓存，但成本与决策按 Agent / 虚拟 Key 归因。
 
 **请求级隔离**：链路全程无共享可变状态——
 
@@ -514,7 +514,7 @@ HTTP 请求 → Identify(Profile) → Auth(ClientIdentity) → 独立 IR Request
 
 ```yaml
 server:
-  addr: "127.0.0.1:8080"
+  addr: "127.0.0.1:1008"
   max_concurrent_streams: 64
   api_keys:                       # 可选：每 Agent 一个虚拟 Key，便于隔离与归因
     - { name: claude-code, env: GW_KEY_CLAUDE }
@@ -659,12 +659,12 @@ type Decision struct {
 
 ```bash
 # 单次请求固定到 DeepSeek 的 pro 模型
-curl -sS http://127.0.0.1:8080/v1/chat/completions \
+curl -sS http://127.0.0.1:1008/v1/chat/completions \
   -H "Authorization: Bearer $GATEWAY_API_KEY" -H 'content-type: application/json' \
   -d '{"model":"deepseek/deepseek-v4-pro","messages":[{"role":"user","content":"只回复 OK"}]}'
 
 # Agent 写死的模型名不方便改时，用头覆盖
-curl -sS http://127.0.0.1:8080/v1/messages \
+curl -sS http://127.0.0.1:1008/v1/messages \
   -H "x-api-key: $GATEWAY_API_KEY" -H "anthropic-version: 2023-06-01" \
   -H "X-GW-Model: minimax/MiniMax-M4" -H 'content-type: application/json' \
   -d '{"model":"auto","max_tokens":64,"messages":[{"role":"user","content":"只回复 OK"}]}'
@@ -856,7 +856,7 @@ func EffectiveCost(m ModelSpec, u Usage, now time.Time, hitRatio float64) float6
 
 ```yaml
 server:
-  addr: "127.0.0.1:8080"    # 本机 Agent 场景默认只监听 loopback
+  addr: "127.0.0.1:1008"    # 本机 Agent 场景默认只监听 loopback
   read_timeout: 30s
   write_timeout: 0s          # SSE 长连接，不设全局写超时
   first_byte_timeout: 30s

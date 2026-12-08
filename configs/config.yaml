@@ -2,7 +2,7 @@
 # 密钥一律通过环境变量引用，本文件不保存任何密钥。
 
 server:
-  addr: "127.0.0.1:8080"    # 本机 Agent 场景默认只监听 loopback
+  addr: "127.0.0.1:1008"    # 本机 Agent 场景默认只监听 loopback；避开常用的 8080
   read_timeout: 30s
   write_timeout: 0s          # SSE 长连接，不设全局写超时
   first_byte_timeout: 30s

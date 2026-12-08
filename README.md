@@ -105,7 +105,7 @@ Prometheus 指标默认监听 `:9090`，访问 `http://127.0.0.1:9090/metrics`�
 Anthropic 系客户端（Claude Code / MiniMax Code）使用裸 origin：
 
 ```bash
-curl -sS http://127.0.0.1:8080/v1/messages \
+curl -sS http://127.0.0.1:1008/v1/messages \
   -H "x-api-key: $GATEWAY_API_KEY" -H "anthropic-version: 2023-06-01" \
   -H 'content-type: application/json' \
   -d '{"model":"auto","max_tokens":64,
@@ -115,7 +115,7 @@ curl -sS http://127.0.0.1:8080/v1/messages \
 Claude Code 的典型环境变量：
 
 ```bash
-export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
+export ANTHROPIC_BASE_URL=http://127.0.0.1:1008
 export ANTHROPIC_AUTH_TOKEN=<网关虚拟 Key>
 export ANTHROPIC_MODEL=auto
 export ANTHROPIC_DEFAULT_SONNET_MODEL=auto
@@ -130,7 +130,7 @@ export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 OpenAI 兼容客户端（WorkBuddy / Cline / OpenCode / Qwen Code 等）：
 
 ```bash
-curl -sS http://127.0.0.1:8080/v1/chat/completions \
+curl -sS http://127.0.0.1:1008/v1/chat/completions \
   -H "Authorization: Bearer $GATEWAY_API_KEY" -H 'content-type: application/json' \
   -d '{"model":"auto","stream":false,"max_tokens":64,
        "messages":[{"role":"user","content":"只回复 OK"}]}'
@@ -150,7 +150,7 @@ model_provider = "gateway"
 
 [model_providers.gateway]
 name = "llmgw"
-base_url = "http://127.0.0.1:8080/v1"
+base_url = "http://127.0.0.1:1008/v1"
 env_key = "GATEWAY_API_KEY"
 wire_api = "responses"
 ```
@@ -186,13 +186,13 @@ pricing:
 
 ```bash
 # 高峰期提交：返回 202 与任务 ID
-curl -sS -D - http://127.0.0.1:8080/v1/chat/completions \
+curl -sS -D - http://127.0.0.1:1008/v1/chat/completions \
   -H "Authorization: Bearer $GATEWAY_API_KEY" -H "X-GW-Deferrable: true" \
   -H 'content-type: application/json' \
   -d '{"model":"auto","messages":[{"role":"user","content":"整理这份日志"}]}'
 
 # 轮询：排队中返回 202，完成后回放原协议响应
-curl -sS http://127.0.0.1:8080/v1/tasks/task_xxx \
+curl -sS http://127.0.0.1:1008/v1/tasks/task_xxx \
   -H "Authorization: Bearer $GATEWAY_API_KEY"
 ```
 
