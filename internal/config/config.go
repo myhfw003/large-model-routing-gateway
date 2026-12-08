@@ -366,19 +366,73 @@ type TelemetryConfig struct {
 //
 // 默认开启：决策日志随请求量线性增长，影子日志含完整 prompt 与两份输出，
 // 两者都不应无限增长。
+//
+// MaxBytes 与 MaxFiles 需要区分「显式设为 0」与「省略」：
+// 省略时套用默认值，显式设为 0 时表示关闭对应行为
+// （max_bytes 为 0 = 不按大小轮转，max_files 为 0 = 不留备份）。
+// 因此这两个字段用指针承载，解析后由 Resolve 拆开。
 type LogRotationConfig struct {
 	// MaxBytes 是单个日志文件写满后触发轮转的字节数；0 表示不按大小轮转。
-	MaxBytes int64 `yaml:"max_bytes"`
+	MaxBytes *int64 `yaml:"max_bytes"`
 	// MaxFiles 是保留的备份份数；0 表示只保留当前文件。
-	MaxFiles int `yaml:"max_files"`
-	// Retention 是备份文件的保留期；0 表示只按份数保留，不按时间清理。
-	Retention Duration `yaml:"retention"`
-	// ShadowRetention 单独覆盖影子日志的保留期；0 表示沿用 Retention。
+	MaxFiles *int `yaml:"max_files"`
+	// Retention 是备份文件的保留期；0 表示不按时间清理。
+	Retention *Duration `yaml:"retention"`
+	// ShadowRetention 单独覆盖影子日志的保留期。
 	//
 	// 影子日志含完整 prompt 与两份输出，是隐私敏感文件，默认保留期比决策日志短。
-	ShadowRetention Duration `yaml:"shadow_retention"`
-	// AuditRetention 单独覆盖管理审计日志的保留期；0 表示沿用 Retention。
-	AuditRetention Duration `yaml:"audit_retention"`
+	ShadowRetention *Duration `yaml:"shadow_retention"`
+	// AuditRetention 单独覆盖管理审计日志的保留期；省略时沿用 Retention。
+	AuditRetention *Duration `yaml:"audit_retention"`
+}
+
+// 日志轮转的默认值（省略配置时套用）。
+const (
+	DefaultLogRotationMaxBytes int64 = 64 << 20 // 64 MiB
+	DefaultLogRotationMaxFiles       = 5
+	// DefaultLogRotationRetention 是决策日志与审计日志的默认保留期（30 天）。
+	DefaultLogRotationRetention = 30 * 24 * time.Hour
+	// DefaultLogShadowRetention 是影子日志的默认保留期（7 天）。
+	//
+	// 影子日志含完整 prompt 与两份输出，是隐私敏感文件，保留期比决策日志短。
+	DefaultLogShadowRetention = 7 * 24 * time.Hour
+)
+
+// ResolvedLogRotation 是解析后的轮转策略，指针已拆开。
+type ResolvedLogRotation struct {
+	MaxBytes        int64
+	MaxFiles        int
+	Retention       time.Duration
+	ShadowRetention time.Duration
+	AuditRetention  time.Duration
+}
+
+// Resolve 把配置解析成不含指针的策略。
+func (c *LogRotationConfig) Resolve() ResolvedLogRotation {
+	r := ResolvedLogRotation{
+		MaxBytes:        DefaultLogRotationMaxBytes,
+		MaxFiles:        DefaultLogRotationMaxFiles,
+		Retention:       DefaultLogRotationRetention,
+		ShadowRetention: DefaultLogShadowRetention,
+	}
+	if c.MaxBytes != nil {
+		r.MaxBytes = *c.MaxBytes
+	}
+	if c.MaxFiles != nil {
+		r.MaxFiles = *c.MaxFiles
+	}
+	if c.Retention != nil {
+		r.Retention = c.Retention.Std()
+	}
+	if c.ShadowRetention != nil {
+		r.ShadowRetention = c.ShadowRetention.Std()
+	}
+	// 审计日志省略时沿用决策日志的保留期。
+	r.AuditRetention = r.Retention
+	if c.AuditRetention != nil {
+		r.AuditRetention = c.AuditRetention.Std()
+	}
+	return r
 }
 
 // ModelByID 按模型 ID 查找模型配置。

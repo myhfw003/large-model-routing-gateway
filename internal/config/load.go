@@ -143,24 +143,10 @@ func (c *Config) applyDefaults() {
 
 	// 日志轮转默认开启（§17.3 第 14 项）。决策日志随请求量线性增长，
 	// 影子日志含完整 prompt 与两份输出，两者都不应无限增长。
-	rot := &t.LogRotation
-	if rot.MaxBytes == 0 {
-		rot.MaxBytes = 64 << 20 // 64 MiB
-	}
-	if rot.MaxFiles == 0 {
-		rot.MaxFiles = 5
-	}
-	if rot.Retention == 0 {
-		rot.Retention = Duration(30 * 24 * time.Hour)
-	}
-	if rot.ShadowRetention == 0 {
-		// 影子日志含完整 prompt 与两份输出，是隐私敏感文件，保留期更短。
-		rot.ShadowRetention = Duration(7 * 24 * time.Hour)
-	}
-	if rot.AuditRetention == 0 {
-		// 审计日志是合规凭据，保留期与决策日志一致。
-		rot.AuditRetention = rot.Retention
-	}
+	//
+	// 默认值在 LogRotationConfig.Resolve 里套用：这些字段都是指针，
+	// 「省略」与「显式设为 0」必须能区分——省略套用默认值，
+	// 显式为 0 表示关闭对应行为（如 max_bytes: 0 = 不按大小轮转）。
 
 	sched := &c.Scheduling
 	if sched.Workers == 0 {

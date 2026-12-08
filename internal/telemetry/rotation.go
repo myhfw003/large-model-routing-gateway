@@ -17,12 +17,13 @@ const cleanupInterval = 10 * time.Minute
 //
 // retention 为 0 时沿用配置里的保留期。
 func RotationPolicy(cfg config.LogRotationConfig, retention time.Duration) rotate.Policy {
+	r := cfg.Resolve()
 	if retention == 0 {
-		retention = cfg.Retention.Std()
+		retention = r.Retention
 	}
 	return rotate.Policy{
-		MaxBytes:  cfg.MaxBytes,
-		MaxFiles:  cfg.MaxFiles,
+		MaxBytes:  r.MaxBytes,
+		MaxFiles:  r.MaxFiles,
 		Retention: retention,
 	}
 }
@@ -38,7 +39,7 @@ func DecisionOptions(cfg config.LogRotationConfig) JSONLOptions {
 // ShadowOptions 返回影子日志的写入选项（保留期更短，因其含完整 prompt）。
 func ShadowOptions(cfg config.LogRotationConfig) JSONLOptions {
 	return JSONLOptions{
-		Policy:          RotationPolicy(cfg, cfg.ShadowRetention.Std()),
+		Policy:          RotationPolicy(cfg, cfg.Resolve().ShadowRetention),
 		CleanupInterval: cleanupInterval,
 	}
 }
@@ -46,7 +47,7 @@ func ShadowOptions(cfg config.LogRotationConfig) JSONLOptions {
 // AuditOptions 返回管理审计日志的写入选项。
 func AuditOptions(cfg config.LogRotationConfig) JSONLOptions {
 	return JSONLOptions{
-		Policy:          RotationPolicy(cfg, cfg.AuditRetention.Std()),
+		Policy:          RotationPolicy(cfg, cfg.Resolve().AuditRetention),
 		CleanupInterval: cleanupInterval,
 	}
 }

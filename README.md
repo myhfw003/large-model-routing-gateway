@@ -442,10 +442,13 @@ telemetry:
   log_rotation:
     max_bytes: 67108864      # 单文件上限 64 MiB，写满后轮转；0 = 不按大小轮转
     max_files: 5             # 保留的备份份数；0 = 只留当前文件
-    retention: 720h          # 备份文件保留期；0 = 只按份数保留
-    shadow_retention: 168h   # 影子日志单独保留期（默认 7 天）；0 = 沿用 retention
-    audit_retention: 0       # 审计日志单独保留期；0 = 沿用 retention
+    retention: 720h          # 备份文件保留期；0 = 不按时间清理
+    shadow_retention: 168h   # 影子日志单独保留期（默认 7 天）
+    audit_retention: 720h    # 审计日志单独保留期（默认同 retention）
 ```
+
+省略某个字段时套用默认值；显式写 `0` 表示关闭对应行为
+（`max_bytes: 0` = 不按大小轮转，`max_files: 0` = 不留备份，`retention: 0` = 不按时间清理）。
 
 轮转后的文件是 `<原路径>.1`、`.2`、`.3`……，超出 `max_files` 的最旧备份直接删除；
 超过 `retention` 的备份按修改时间清理。影子日志含完整 prompt 与两份输出，

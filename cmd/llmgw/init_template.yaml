@@ -232,4 +232,4 @@ telemetry:
     max_files: 5
     retention: 720h
     shadow_retention: 168h
-    audit_retention: 0
+    audit_retention: 720h
