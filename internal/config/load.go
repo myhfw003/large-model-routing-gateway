@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 	"time"
 
@@ -82,6 +83,9 @@ func (c *Config) applyDefaults() {
 	if a.TokenEnv == "" {
 		a.TokenEnv = "GW_ADMIN_TOKEN"
 	}
+	if a.TokenFile == "" {
+		a.TokenFile = defaultAdminTokenFile()
+	}
 	if a.OverridesFile == "" {
 		a.OverridesFile = "data/overrides.yaml"
 	}
@@ -154,6 +158,19 @@ func (c *Config) applyDefaults() {
 		sched.MaxTaskBytes = 1 << 20 // 1 MiB
 	}
 }
+
+// defaultAdminTokenFile 返回跨目录稳定的默认 token 文件路径（用户级）。
+// os.UserHomeDir 不可用时回退到相对项目目录的 data/admin-token。
+func defaultAdminTokenFile() string {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".llmgw", "admin-token")
+	}
+	return "data/admin-token"
+}
+
+// DefaultAdminTokenFile 暴露默认 admin token 文件路径，供 serve 与 CLI 共用，
+// 保证「任意目录执行 CLI」时仍能读到同一个 token。
+func DefaultAdminTokenFile() string { return defaultAdminTokenFile() }
 
 // Store 持有当前生效的配置快照。读路径无锁，热加载时整体替换。
 type Store struct {

@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
 )
 
 // exitError 携带 CLI 退出码：0 成功、1 参数/校验错误、2 服务不可达、3 未授权。
@@ -30,16 +32,33 @@ type adminClient struct {
 }
 
 func newAdminClient() (*adminClient, error) {
+	// 连接参数：环境变量优先，其次默认配置文件（与 serve 的默认 -c 一致），最后内置默认值。
+	// token 文件默认放用户级目录（~/.llmgw/admin-token），保证任意 cwd 都能执行 CLI。
+	envName := "GW_ADMIN_TOKEN"
+	tokenFile := config.DefaultAdminTokenFile()
+	addr := "127.0.0.1:10007"
+	if cfg := loadAdminConfig(); cfg != nil {
+		if cfg.Admin.TokenEnv != "" {
+			envName = cfg.Admin.TokenEnv
+		}
+		if cfg.Admin.TokenFile != "" {
+			tokenFile = cfg.Admin.TokenFile
+		}
+		if cfg.Admin.Addr != "" {
+			addr = cfg.Admin.Addr
+		}
+	}
+
 	base := os.Getenv("GW_ADMIN_ADDR")
 	if base == "" {
-		base = "http://127.0.0.1:10007"
+		base = addr
 	}
 	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
 		base = "http://" + base
 	}
-	token := os.Getenv("GW_ADMIN_TOKEN")
-	if token == "" {
-		return nil, &exitError{Code: 3, Msg: "环境变量 GW_ADMIN_TOKEN 未设置"}
+	token, err := readAdminToken(envName, tokenFile)
+	if err != nil {
+		return nil, err
 	}
 	return &adminClient{base: strings.TrimRight(base, "/"), token: token, http: &http.Client{Timeout: 15 * time.Second}}, nil
 }

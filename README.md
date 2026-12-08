@@ -113,7 +113,7 @@ go build -o llmgw ./cmd/llmgw
 
 ```bash
 export GATEWAY_API_KEY=sk-...      # 网关虚拟 Key（自己定，客户端用它认证）
-export GW_ADMIN_TOKEN=sk-admin     # 管理 API Token（不设置则不启动管理面）
+# 管理 API Token 可选：不设置时 serve 首次启动自动生成并写入 ~/.llmgw/admin-token
 export DEEPSEEK_API_KEY=sk-...     # 选了 deepseek 时
 export MINIMAX_SUB_KEY=sk-...      # 选了 minimax 订阅时
 export MINIMAX_PAYG_KEY=sk-...     # MiniMax 按量 Key（可选）
@@ -128,6 +128,13 @@ export REDIS_ADDR=127.0.0.1:6379   # 可选；额度与会话状态用 Redis 持
 普通用户无需 root 或 CAP_NET_BIND_SERVICE。未设置任何虚拟 Key 且
 `server.allow_anonymous: false` 时网关拒绝启动。Prometheus 指标默认监听
 `:9090`，访问 `http://127.0.0.1:9090/metrics`。
+
+管理 API Token 的读取顺序：先读环境变量 `GW_ADMIN_TOKEN`（可用
+`admin.token_env` 改名），未设置则读 `admin.token_file`（默认
+`~/.llmgw/admin-token`）。`llmgw serve` 首次启动发现两者都没有时会自动生成一个
+随机 token 并写入该文件（权限 0600），后续 `llmgw usage` / `status` 等 CLI
+命令会自动读取，无需手动 export。token 文件默认放在用户级目录，因此 CLI
+在任何工作目录下执行都能读到同一个 token。
 
 ## 配置厂商与模型
 
@@ -411,8 +418,7 @@ L1 缓存，重复跑同一批日志不会重复计费。订阅额度内模型�
 
 ```bash
 llmgw init                              # 生成配置（新增厂商/模型时重新生成）
-export GW_ADMIN_TOKEN=...
-llmgw status
+llmgw status                            # token 自动来自 ~/.llmgw/admin-token（或 GW_ADMIN_TOKEN）
 llmgw model list
 llmgw model pin deepseek/deepseek-v4-pro --agent codex   # 持久 pin，立即生效
 llmgw model pins

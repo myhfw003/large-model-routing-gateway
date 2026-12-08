@@ -96,7 +96,7 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	log.Printf("llmgw 管理面监听 %s（仅回环，需 Bearer GW_ADMIN_TOKEN）", ln.Addr())
+	log.Printf("llmgw 管理面监听 %s（仅回环，需 Bearer token）", ln.Addr())
 
 	srv := &http.Server{
 		Handler:           s.mux,

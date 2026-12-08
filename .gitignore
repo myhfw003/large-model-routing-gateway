@@ -3,7 +3,7 @@
 /llmgw.exe
 /bin/
 
-# 运行时数据（overrides、SQLite、日志）
+# 运行时数据（overrides、SQLite、日志、admin token）
 /data/
 /logs/
 

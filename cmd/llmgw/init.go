@@ -309,7 +309,7 @@ func printInitSummary(out io.Writer, opt *initOptions, cfg *config.Config, path 
 	fmt.Fprintf(out, "  模型池: %d 个（strong %d / light %d）\n", len(cfg.Models), strong, light)
 	fmt.Fprintf(out, "  兜底链: %s\n", strings.Join(opt.Fallback, " -> "))
 
-	envs := []struct{ name, desc string }{{opt.GatewayKeyEnv, "网关虚拟 Key"}, {"GW_ADMIN_TOKEN", "管理 API Token"}}
+	envs := []struct{ name, desc string }{{opt.GatewayKeyEnv, "网关虚拟 Key"}, {"GW_ADMIN_TOKEN", "管理 API Token（可选，未设置时自动生成到 data/admin-token）"}}
 	if opt.DeepSeek {
 		envs = append(envs, struct{ name, desc string }{"DEEPSEEK_API_KEY", "DeepSeek 密钥"})
 	}

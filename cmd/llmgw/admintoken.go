@@ -1,0 +1,133 @@
+package main
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"gitee.com/myhfw003/large-model-routing-gateway/internal/config"
+)
+
+// defaultAdminConfigPath 是 CLI 侧自动发现管理连接参数的默认配置文件路径，
+// 与 serve 的默认 -c 保持一致。找不到时回退到内置默认值 + 环境变量。
+const defaultAdminConfigPath = "configs/config.yaml"
+
+// expandHome 展开路径开头的 "~/" 为当前用户主目录，其余原样返回。
+func expandHome(path string) string {
+	if path == "~" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return home
+		}
+		return path
+	}
+	if strings.HasPrefix(path, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return filepath.Join(home, path[2:])
+		}
+	}
+	return path
+}
+
+// loadAdminConfig 尽力加载默认配置文件以发现 admin 连接参数。
+// 加载失败（不存在、语法错误等）返回 nil，调用方回退到内置默认值。
+func loadAdminConfig() *config.Config {
+	cfg, err := config.Load(defaultAdminConfigPath)
+	if err != nil {
+		return nil
+	}
+	return cfg
+}
+
+// generateAdminToken 生成 32 字节随机数并十六进制编码（64 字符）。
+func generateAdminToken() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+// loadAdminTokenFile 读取 token 文件，返回 (token, 是否存在, error)。
+// 文件不存在返回 exists=false 且无 error；文件存在但为空视为错误。
+func loadAdminTokenFile(path string) (string, bool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	token := strings.TrimSpace(string(data))
+	if token == "" {
+		return "", false, fmt.Errorf("token 文件 %s 为空", path)
+	}
+	return token, true, nil
+}
+
+// persistAdminToken 以 0600 权限原子写入 token 文件（先写临时文件再 rename）。
+func persistAdminToken(path, token string) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".admin-token-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+
+	if _, err := tmp.WriteString(token + "\n"); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
+
+// ensureAdminToken 解析 serve 侧管理 token，优先级：环境变量 > token 文件 > 生成并落盘。
+func ensureAdminToken(envName, tokenFile string) (string, error) {
+	tokenFile = expandHome(tokenFile)
+	if t := os.Getenv(envName); t != "" {
+		return t, nil
+	}
+	if token, ok, err := loadAdminTokenFile(tokenFile); err != nil {
+		return "", fmt.Errorf("读取 %s: %w", tokenFile, err)
+	} else if ok {
+		return token, nil
+	}
+	token, err := generateAdminToken()
+	if err != nil {
+		return "", fmt.Errorf("生成随机 token: %w", err)
+	}
+	if err := persistAdminToken(tokenFile, token); err != nil {
+		return "", fmt.Errorf("写入 %s: %w", tokenFile, err)
+	}
+	return token, nil
+}
+
+// readAdminToken 解析 CLI 侧管理 token，优先级：环境变量 > token 文件；均缺失时报错。
+func readAdminToken(envName, tokenFile string) (string, error) {
+	tokenFile = expandHome(tokenFile)
+	if t := os.Getenv(envName); t != "" {
+		return t, nil
+	}
+	if token, ok, err := loadAdminTokenFile(tokenFile); err != nil {
+		return "", &exitError{Code: 3, Msg: fmt.Sprintf("读取管理 token 文件 %s: %v", tokenFile, err)}
+	} else if ok {
+		return token, nil
+	}
+	return "", &exitError{Code: 3, Msg: fmt.Sprintf(
+		"环境变量 %s 未设置，且 %s 不存在（请先启动 llmgw serve 自动生成，或手动设置 %s）",
+		envName, tokenFile, envName)}
+}

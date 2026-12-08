@@ -73,9 +73,10 @@ type APIKey struct {
 
 // AdminConfig 是管理面的监听与持久化参数（§10）。
 type AdminConfig struct {
-	Enabled          *bool  `yaml:"enabled"` // 省略视为启用；GW_ADMIN_TOKEN 未设置时仍不会启动
+	Enabled          *bool  `yaml:"enabled"` // 省略视为启用；token 未设置且无法生成时仍不会启动
 	Addr             string `yaml:"addr"`
 	TokenEnv         string `yaml:"token_env"`
+	TokenFile        string `yaml:"token_file"` // 未通过 TokenEnv 提供时，serve 自动生成并落盘到此文件
 	OverridesFile    string `yaml:"overrides_file"`
 	AuditLog         string `yaml:"audit_log"`
 	MaxBodyBytes     int64  `yaml:"max_body_bytes"`

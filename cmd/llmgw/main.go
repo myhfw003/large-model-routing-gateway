@@ -222,8 +222,14 @@ func cmdServe(args []string) error {
 	if usageStore != nil {
 		usageQuerier = usageStore
 	}
-	token := os.Getenv(cfg.Admin.TokenEnv)
-	if cfg.Admin.AdminEnabled() && token != "" {
+	adminEnabled := cfg.Admin.AdminEnabled()
+	var token string
+	if adminEnabled {
+		if token, err = ensureAdminToken(cfg.Admin.TokenEnv, cfg.Admin.TokenFile); err != nil {
+			log.Printf("管理 API 未启动：%v（fail-safe）", err)
+		}
+	}
+	if token != "" {
 		if cfg.Admin.AllowNonLoopback {
 			log.Printf("高危告警: admin.allow_non_loopback=true，管理 API 将接受非回环来源（%s）", cfg.Admin.Addr)
 		}
@@ -251,10 +257,8 @@ func cmdServe(args []string) error {
 				log.Printf("管理 API 退出: %v", err)
 			}
 		}()
-	} else if !cfg.Admin.AdminEnabled() {
+	} else if !adminEnabled {
 		log.Printf("管理 API 已禁用（admin.enabled=false），仅业务面可用")
-	} else {
-		log.Printf("管理 API 未启动：环境变量 %s 未设置（fail-safe）", cfg.Admin.TokenEnv)
 	}
 
 	err = srv.ListenAndServe(ctx)
@@ -382,7 +386,7 @@ func logStartup(cfg *config.Config, keys *identity.KeyRing, cfgPath string) {
 	log.Printf("Agent 接入地址:")
 	log.Printf("  Anthropic 系（Claude Code 等，裸 origin）: ANTHROPIC_BASE_URL=http://%s", cfg.Server.Addr)
 	log.Printf("  OpenAI 系（Codex / WorkBuddy / Cline 等，带 /v1）: base_url=http://%s/v1", cfg.Server.Addr)
-	log.Printf("管理 API: 设置 %s 后监听 %s（仅回环）", cfg.Admin.TokenEnv, cfg.Admin.Addr)
+	log.Printf("管理 API: 监听 %s（仅回环；token 取 %s 或 %s）", cfg.Admin.Addr, cfg.Admin.TokenEnv, cfg.Admin.TokenFile)
 }
 
 func cmdDoctor(args []string) error {
@@ -464,10 +468,15 @@ func cmdDoctor(args []string) error {
 			}
 		}
 
-		if os.Getenv(cfg.Admin.TokenEnv) == "" {
-			add("管理 Token", true, fmt.Sprintf("%s 未设置，管理 API 不会启动（可选；需要 llmgw status 等命令时再设置）", cfg.Admin.TokenEnv))
-		} else {
+		switch {
+		case os.Getenv(cfg.Admin.TokenEnv) != "":
 			add("管理 Token", true, fmt.Sprintf("%s 已设置", cfg.Admin.TokenEnv))
+		default:
+			if _, ok, _ := loadAdminTokenFile(cfg.Admin.TokenFile); ok {
+				add("管理 Token", true, fmt.Sprintf("%s 已生成（%s）", cfg.Admin.TokenEnv, cfg.Admin.TokenFile))
+			} else {
+				add("管理 Token", true, fmt.Sprintf("%s 未设置，serve 启动时将自动生成并写入 %s", cfg.Admin.TokenEnv, cfg.Admin.TokenFile))
+			}
 		}
 	}
 

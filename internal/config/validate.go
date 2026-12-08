@@ -88,6 +88,9 @@ func (c *Config) Validate() error {
 	if strings.TrimSpace(c.Admin.OverridesFile) == "" {
 		add("admin.overrides_file 不能为空")
 	}
+	if strings.TrimSpace(c.Admin.TokenFile) == "" {
+		add("admin.token_file 不能为空")
+	}
 
 	if len(c.Models) == 0 {
 		add("models 不能为空")

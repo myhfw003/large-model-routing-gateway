@@ -5,7 +5,7 @@
 | 状态 | v0.5 已按补充确认修订；待 M0 事实校准后进入实现 |
 | 版本 | v0.5 / 2026-12-07 |
 | 技术栈 | Go 1.23+ / Redis / YAML 配置 / 单进程部署 |
-| 已确认决策 | ① 先落设计文档再编码 ② 单进程 + Redis + YAML ③ 第一阶段兼容 OpenAI Chat Completions、Anthropic Messages、OpenAI Responses API 三套协议 ④ 额度改为「官方余量百分比闸门 + 在途估算 + 在线校准」三层 ⑤ P0 阶段 `auto` 默认等价 `auto:strong`（`auto:cheap` 例外，走 light 档），影子数据达标后再放开复杂度路由 ⑥ Agent 落地优先级：Claude Code > Codex > WorkBuddy > 其他 ⑦ 不做 Web UI，全部设置为单二进制 `llmgw` 的 CLI 子命令，经 loopback 管理 API 生效 ⑧ 支持 `provider/model` 形式固定指定某个厂商的某个模型，可按请求、按 Agent、按虚拟 Key 或全局锁定 ⑨ 固定模型额度耗尽默认 fail，切回 auto 或 unpin 后才由路由改选仍有额度的模型 ⑩ 全局 pin 默认不接管 `auto:cheap`，后台小任务保留 light 档 ⑪ 管理 API 默认监听 `127.0.0.1:10007` ⑫ 不做 admin token 轮换命令，token 只从 `GW_ADMIN_TOKEN` 读取，更换时改环境变量并重启 |
+| 已确认决策 | ① 先落设计文档再编码 ② 单进程 + Redis + YAML ③ 第一阶段兼容 OpenAI Chat Completions、Anthropic Messages、OpenAI Responses API 三套协议 ④ 额度改为「官方余量百分比闸门 + 在途估算 + 在线校准」三层 ⑤ P0 阶段 `auto` 默认等价 `auto:strong`（`auto:cheap` 例外，走 light 档），影子数据达标后再放开复杂度路由 ⑥ Agent 落地优先级：Claude Code > Codex > WorkBuddy > 其他 ⑦ 不做 Web UI，全部设置为单二进制 `llmgw` 的 CLI 子命令，经 loopback 管理 API 生效 ⑧ 支持 `provider/model` 形式固定指定某个厂商的某个模型，可按请求、按 Agent、按虚拟 Key 或全局锁定 ⑨ 固定模型额度耗尽默认 fail，切回 auto 或 unpin 后才由路由改选仍有额度的模型 ⑩ 全局 pin 默认不接管 `auto:cheap`，后台小任务保留 light 档 ⑪ 管理 API 默认监听 `127.0.0.1:10007` ⑫ 不做 admin token 轮换命令，token 优先读 `GW_ADMIN_TOKEN`，其次读 `~/.llmgw/admin-token`（serve 首次启动自动生成并落盘），更换时删文件或改环境变量并重启 |
 
 ---
 
@@ -875,7 +875,8 @@ server:
 admin:                       # 管理面：CLI 与 loopback 管理 API，见 §10
   enabled: true
   addr: "127.0.0.1:10007"     # 必须回环；不要暴露到 0.0.0.0
-  token_env: GW_ADMIN_TOKEN  # 未设置时管理 API 不启动（fail-safe）
+  token_env: GW_ADMIN_TOKEN  # 未设置时读 token_file，仍无则 serve 自动生成并落盘
+  token_file: "~/.llmgw/admin-token"
   overrides_file: "data/overrides.yaml"   # CLI config set 的持久化覆盖
   audit_log: "logs/admin-audit.jsonl"
   max_body_bytes: 1048576
@@ -1076,7 +1077,7 @@ telemetry:
 - 单二进制 `llmgw`：`llmgw serve` 启动网关，其余子命令是管理客户端。不另做 `gatewayctl`，避免版本漂移。
 - **不写前端、不做 Web 后台**。所有运行时设置通过 CLI → loopback 管理 API 完成；CLI 不直接改运行进程内存，也不与 `SIGHUP` 并发写同一个文件。
 - 管理 API 独立监听 `admin.addr`（默认 `127.0.0.1:10007`），与业务端口分离，**必须绑定回环地址**。
-- 未设置 `GW_ADMIN_TOKEN` 时管理 API 不启动（fail-safe）；`llmgw serve` 在启动日志中提示，此时运行时命令全部不可用，只能离线使用 `llmgw doctor` 与 `llmgw config get --file`。
+- 管理 token 优先读 `admin.token_env`（默认 `GW_ADMIN_TOKEN`），未设置则读 `admin.token_file`（默认 `~/.llmgw/admin-token`）；`llmgw serve` 首次启动发现两者都没有时自动生成随机 token 并落盘，仍失败（如目录不可写）才不启动管理 API（fail-safe）。
 - 每次变更走同一条链路：**全量校验 → 写临时文件并原子 rename → `atomic.Pointer[Config]` 整体替换 → 写审计日志**。校验失败不落盘、不生效；持久化失败不切换内存配置。
 - CLI 输出默认人类可读，`--json` 输出机器可读；退出码：0 成功、1 参数/校验错误、2 服务不可达、3 未授权。
 
@@ -1182,11 +1183,11 @@ curl -sS -X PUT http://127.0.0.1:10007/admin/config \
 
 - 审计日志 `logs/admin-audit.jsonl`：`ts`、`remote`、`command`、`path`、`old`、`new`、`result`、`error`。
 - 管理 API 只绑回环；如显式配置非回环地址，启动时打印高危告警并要求 `admin.allow_non_loopback: true` 二次确认。
-- 管理 token 只从环境变量读取，常量时间比较；CLI 不打印 token，也不把 token 写进 shell history（提示用 `GW_ADMIN_TOKEN` 环境变量）。
+- 管理 token 优先从环境变量 `GW_ADMIN_TOKEN` 读取，其次从 `~/.llmgw/admin-token` 文件读取；认证用常量时间比较；CLI 不打印 token，也不把 token 写进 shell history。
 - `config get` 只显示环境变量名（如 `DEEPSEEK_API_KEY`），绝不解析或显示其值。
 - 未授权请求返回 401 且不泄露配置结构；审计日志记录失败尝试。
 - 管理 API 请求体上限独立配置（默认 1 MiB），不复用业务端点的 10 MiB。
-- 不提供 admin token 轮换命令：单机回环场景下静态 token 足够；更换 token 时修改 `GW_ADMIN_TOKEN` 并重启网关，CLI 侧同步更新环境变量。若将来管理 API 需要暴露到局域网，再补轮换机制。
+- 不提供 admin token 轮换命令：单机回环场景下静态 token 足够；更换 token 时删除 `~/.llmgw/admin-token` 并重启（或改 `GW_ADMIN_TOKEN` 并重启），CLI 侧自动读取同一来源。若将来管理 API 需要暴露到局域网，再补轮换机制。
 
 ### 10.7 启动自检与接入片段
 
@@ -1388,7 +1389,7 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 13. **新增**：Claude Code 与 Codex 的实际版本号；Codex 的 `store` / `include` 行为。
 14. **新增**：打开复杂度路由的门槛（质量保持率与成本削减率的具体数值），待回归集数据后定。
 15. ✅ **已确认（2026-12-07）**：固定到订阅模型且额度耗尽时默认 `fail`（明确报 429）；请求级切回 `model=auto` 或执行 `llmgw model unpin` 后，自动路由按额度闸门过滤掉已耗尽模型，改选仍有额度的模型。`fallback` 保留为可选配置。
-16. ✅ **已确认（2026-12-07）**：管理 API 默认 `127.0.0.1:10007`；不做 admin token 轮换命令，token 只从 `GW_ADMIN_TOKEN` 读取，更换时改环境变量并重启网关。
+16. ✅ **已确认（2026-12-07，2026-12-08 修订）**：管理 API 默认 `127.0.0.1:10007`；不做 admin token 轮换命令。token 优先读 `GW_ADMIN_TOKEN`，未设置则读 `~/.llmgw/admin-token`；`llmgw serve` 首次启动发现两者都没有时自动生成随机 token 并落盘（权限 0600），CLI 自动读取同一来源，无需手动 export。
 17. **新增（v0.3）**：是否需要更多 pin 作用域（如按模型别名组、按时间段）；当前支持请求级 / Agent / 虚拟 Key / 全局四级（别名归属请求级）。
 18. ✅ **已确认（2026-12-07）**：影子流量的质量保持率用 **LLM 盲评**判定，并在独立日志中留存 prompt 与两份输出（§8）；这是「不记录完整 prompt」的例外，靠 `shadow_store_content` 开关与保留期控制。回归脚本见 `scripts/`。
 19. ✅ **已确认并实现（2026-12-07 确认，2026-12-08 实现）**：分时段调度采用 **排队 + 202 + 轮询**——高峰期收到 `X-GW-Deferrable` 请求先入持久队列，立即返回 202 与任务 ID，客户端轮询 `GET /v1/tasks/{id}`，空闲时段执行（§7.2）。
