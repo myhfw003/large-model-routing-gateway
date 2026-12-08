@@ -439,11 +439,57 @@ llmgw quota cooldown clear               # 清除额度耗尽冷却
 
 退出码：0 成功、1 参数/校验错误、2 管理 API 不可达、3 未授权。
 
+## 发布版本
+
+发布由 **tag 触发**（不是每次 push master 都发），这样版本号才有意义。
+两个平台都发布、且都挂各平台二进制附件。
+
+产物平台：`linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64`、
+`windows/amd64`（纯 Go，`modernc.org/sqlite` 无 CGO，可静态交叉编译）。
+
+### GitHub（全自动）
+
+推送 `v*` tag 后，`.github/workflows/release.yml` 自动交叉编译并创建
+GitHub Release、挂载二进制附件与校验和，无需人工干预：
+
+```bash
+git tag -a v0.7.0 -m "发布 v0.7.0"
+git push github v0.7.0        # 触发 Actions → 自动发布
+```
+
+前提：仓库已加 GitHub 远程（`git remote add github git@github.com:<你的账号>/large-model-routing-gateway.git`），
+且已推送到 GitHub。Actions 默认的 `GITHUB_TOKEN` 即可创建 Release，无需额外密钥。
+
+### 码云 Gitee（本地脚本，一行命令）
+
+Gitee 没有等价的托管流水线，需要本地构建后调 Gitee API 上传附件：
+
+```bash
+scripts/build-dist.sh v0.7.0                        # 交叉编译 → dist/
+GITEE_TOKEN=<私人令牌> scripts/release-gitee.sh v0.7.0   # 创建发行版 + 上传附件
+```
+
+`GITEE_TOKEN` 在 Gitee「设置 → 私人令牌」生成，需具备仓库读写权限。
+脚本依据 Gitee Open API 5.4.93 官方 swagger 实现（创建发行版
+`POST /repos/{owner}/{repo}/releases`、上传附件
+`POST /repos/{owner}/{repo}/releases/{id}/attach_files`），认证用
+`Authorization: token <令牌>` 头，令牌不进 URL。发行版已存在时自动复用、只补传附件。
+
+### 一次发两个平台
+
+```bash
+VERSION=v0.7.0
+git tag -a $VERSION -m "发布 $VERSION"
+git push origin $VERSION && git push github $VERSION   # Gitee 推 tag + 触发 GitHub 自动发布
+scripts/build-dist.sh $VERSION                          # 本地构建给 Gitee 用
+GITEE_TOKEN=<令牌> scripts/release-gitee.sh $VERSION    # 补 Gitee 发行版
+```
+
 ## 代码结构
 
 ```
 cmd/llmgw/             init / serve / version / doctor / 管理 CLI
-scripts/                质量回归脚本（shadow_report / regression / gwjudge）
+scripts/                质量回归脚本（shadow_report / regression / gwjudge）+ 发版脚本
 deploy/grafana/         Grafana 看板 JSON
 internal/config/       配置加载、校验、分层 overrides、原子快照
 internal/identity/     虚拟 Key 与认证头归一化

@@ -2,6 +2,7 @@
 /llmgw
 /llmgw.exe
 /bin/
+/dist/
 
 # 运行时数据（overrides、SQLite、日志、admin token）
 /data/

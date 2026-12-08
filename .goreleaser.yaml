@@ -1,0 +1,65 @@
+# goreleaser 配置：交叉编译各平台二进制并打包。
+# 用法见 README「发布版本」。纯 Go（modernc.org/sqlite，无 CGO），可静态交叉编译。
+version: 2
+
+project_name: llmgw
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: llmgw
+    main: ./cmd/llmgw
+    binary: llmgw
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+      - -X main.version={{ .Version }}
+      - -X main.buildTime={{ .Date }}
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ignore:
+      - goos: windows
+        goarch: arm64
+
+archives:
+  - id: llmgw
+    formats:
+      - tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    files:
+      - README.md
+      - LICENSE
+      - configs/config.example.yaml
+
+checksum:
+  name_template: "{{ .ProjectName }}_{{ .Version }}_checksums.txt"
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^chore:"
+      - "^test:"
+
+release:
+  # Release 由 GitHub Actions 显式创建（见 .github/workflows/release.yml），
+  # goreleaser 只负责构建与打包，避免重复创建 Release。
+  disable: true
