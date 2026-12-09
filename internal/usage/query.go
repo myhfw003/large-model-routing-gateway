@@ -446,3 +446,60 @@ func (s *Store) Series(ctx context.Context, since time.Time, bucket time.Duratio
 	}
 	return res, nil
 }
+
+// RecentRecord 是最近一条请求的摘要记录。
+//
+// 看板的「最近活动」列表用：汇总接口只能给聚合数，
+// 但排查问题时最需要的是「刚才那几条具体失败在哪」。
+type RecentRecord struct {
+	TS         int64   `json:"ts"`
+	Model      string  `json:"model"`
+	Provider   string  `json:"provider"`
+	Client     string  `json:"client"`
+	Agent      string  `json:"agent"`
+	Protocol   string  `json:"protocol"`
+	Mode       string  `json:"mode"`
+	Status     string  `json:"status"`
+	Error      string  `json:"error"`
+	Cost       float64 `json:"cost"`
+	DurationMs int64   `json:"duration_ms"`
+	Attempts   int64   `json:"attempts"`
+}
+
+// Recent 返回最近 limit 条请求记录，按时间倒序。
+//
+// limit 会被夹到 1 到 200，防止看板被当成明细导出接口。
+func (s *Store) Recent(ctx context.Context, limit int) ([]RecentRecord, error) {
+	out := []RecentRecord{}
+	if s == nil || s.roDB == nil {
+		return out, ErrUnavailable
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 200 {
+		limit = 200
+	}
+
+	rows, err := s.roDB.QueryContext(ctx, `SELECT ts, model, provider, client, agent,
+		protocol, mode, status, error, cost, duration_ms, attempts
+		FROM usage_records ORDER BY ts DESC LIMIT ?`, limit)
+	if err != nil {
+		return out, fmt.Errorf("查询最近记录: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r RecentRecord
+		if err := rows.Scan(
+			&r.TS, &r.Model, &r.Provider, &r.Client, &r.Agent,
+			&r.Protocol, &r.Mode, &r.Status, &r.Error, &r.Cost, &r.DurationMs, &r.Attempts,
+		); err != nil {
+			return out, fmt.Errorf("读取最近记录: %w", err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return out, fmt.Errorf("查询最近记录: %w", err)
+	}
+	return out, nil
+}

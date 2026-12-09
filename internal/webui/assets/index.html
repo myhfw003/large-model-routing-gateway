@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llmgw 用量看板</title>
+<link rel="stylesheet" href="/ui/app.css">
+</head>
+<body class="viz-root">
+
+<div id="login" class="login-wrap hidden">
+  <form id="login-form" class="login-card">
+    <h1>llmgw 用量看板</h1>
+    <p class="hint">请输入管理令牌登录。令牌来自环境变量 <code>GW_ADMIN_TOKEN</code>，
+      或本机 <code>~/.llmgw/admin-token</code> 文件。</p>
+    <input id="token" type="password" autocomplete="current-password" placeholder="管理令牌" autofocus>
+    <button type="submit" class="btn primary">登录</button>
+    <p id="login-error" class="error" role="alert"></p>
+  </form>
+</div>
+
+<div id="app" class="app hidden">
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">llmgw</span>
+      <span class="sub">大模型路由网关 · 用量看板</span>
+    </div>
+    <div class="actions">
+      <button id="refresh" class="btn ghost" type="button">刷新</button>
+      <button id="logout" class="btn ghost" type="button">退出</button>
+    </div>
+  </header>
+
+  <div class="toolbar">
+    <label class="filter">
+      <span class="filter-label">统计范围</span>
+      <select id="window">
+        <option value="today" selected>今天（自然日）</option>
+        <option value="yesterday">昨天（自然日）</option>
+        <option value="1h">最近 1 小时</option>
+        <option value="7d">最近 7 天</option>
+        <option value="30d">最近 30 天</option>
+      </select>
+    </label>
+    <span id="range-text" class="range-text"></span>
+    <span id="status-strip" class="status-strip"></span>
+  </div>
+
+  <main id="content" class="content">
+    <section class="kpis" id="kpis" aria-label="核心指标"></section>
+    <section class="substats" id="substats" aria-label="辅助指标"></section>
+
+    <section class="card" id="quota-card">
+      <h2 class="card-title">订阅额度</h2>
+      <div id="quota" class="quota-list"></div>
+    </section>
+
+    <section class="charts">
+      <figure class="card chart-card">
+        <figcaption class="card-head">
+          <div>
+            <h2 class="card-title">请求量趋势</h2>
+            <p class="card-sub">按模型堆叠，横轴为时间桶</p>
+          </div>
+          <button class="btn ghost sm" type="button" data-toggle="calls">表格视图</button>
+        </figcaption>
+        <div class="legend" id="legend-calls"></div>
+        <div class="chart" id="chart-calls" tabindex="0" role="img"
+             aria-label="请求量随时间变化，按模型堆叠"></div>
+        <div class="chart-table hidden" id="table-calls"></div>
+      </figure>
+
+      <figure class="card chart-card">
+        <figcaption class="card-head">
+          <div>
+            <h2 class="card-title">成本趋势（元）</h2>
+            <p class="card-sub">按模型堆叠，横轴为时间桶</p>
+          </div>
+          <button class="btn ghost sm" type="button" data-toggle="cost">表格视图</button>
+        </figcaption>
+        <div class="legend" id="legend-cost"></div>
+        <div class="chart" id="chart-cost" tabindex="0" role="img"
+             aria-label="成本随时间变化，按模型堆叠"></div>
+        <div class="chart-table hidden" id="table-cost"></div>
+      </figure>
+    </section>
+
+    <section class="card">
+      <h2 class="card-title">按模型用量</h2>
+      <p class="card-sub">调用占比按调用次数计算，条形长度与右侧数值一致</p>
+      <div class="table-wrap">
+        <table id="by-model">
+          <thead>
+            <tr>
+              <th>模型</th>
+              <th class="num">调用</th>
+              <th class="share">调用占比</th>
+              <th class="num">失败</th>
+              <th class="num">请求 token</th>
+              <th class="num">输出 token</th>
+              <th class="num">缓存读</th>
+              <th class="num">成本(元)</th>
+              <th class="num">平均耗时</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2 class="card-title">模型池</h2>
+      <div class="table-wrap">
+        <table id="models">
+          <thead>
+            <tr>
+              <th>模型</th><th>厂商</th><th>档位</th><th>套餐</th>
+              <th class="num">质量</th><th>状态</th><th>健康</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2 class="card-title">最近活动</h2>
+      <p class="card-sub">最新 30 条请求记录，不受统计范围影响</p>
+      <div class="table-wrap">
+        <table id="recent">
+          <thead>
+            <tr>
+              <th>时间</th><th>模型</th><th>客户端</th><th>路由模式</th>
+              <th>状态</th><th class="num">耗时</th><th class="num">成本(元)</th><th>错误</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <span id="foot-meta"></span>
+    <span class="ui-version">界面版本 <b>__UI_VERSION__</b></span>
+  </footer>
+</div>
+
+<script src="/ui/app.js"></script>
+</body>
+</html>

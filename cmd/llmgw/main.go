@@ -8,10 +8,12 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -31,6 +33,7 @@ import (
 	"github.com/myhfw003/large-model-routing-gateway/internal/tasks"
 	"github.com/myhfw003/large-model-routing-gateway/internal/telemetry"
 	usageStorePkg "github.com/myhfw003/large-model-routing-gateway/internal/usage"
+	"github.com/myhfw003/large-model-routing-gateway/internal/webui"
 )
 
 var (
@@ -111,6 +114,22 @@ func loadConfig(path string) (*config.Config, error) {
 	return cfg, nil
 }
 
+// isLoopbackAddr 判断监听地址是否只绑回环。
+//
+// 空 host（如 ":10010"）按所有网卡处理，不算回环。
+func isLoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(host) {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	cfgPath := fs.String("c", "configs/config.yaml", "配置文件路径")
@@ -120,6 +139,8 @@ func cmdServe(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	startedAt := time.Now()
 
 	base, err := loadConfig(*cfgPath)
 	if err != nil {
@@ -228,13 +249,17 @@ func cmdServe(args []string) error {
 		usageQuerier = usageStore
 	}
 	adminEnabled := cfg.Admin.AdminEnabled()
+	uiEnabled := cfg.UI.UIEnabled()
 	var token string
-	if adminEnabled {
-		if token, err = ensureAdminToken(cfg.Admin.TokenEnv, cfg.Admin.TokenFile); err != nil {
-			log.Printf("管理 API 未启动：%v（fail-safe）", err)
+	if adminEnabled || uiEnabled {
+		t, terr := ensureAdminToken(cfg.Admin.TokenEnv, cfg.Admin.TokenFile)
+		if terr != nil {
+			log.Printf("管理令牌不可用：%v（管理 API 与看板均不启动）", terr)
+		} else {
+			token = t
 		}
 	}
-	if token != "" {
+	if token != "" && adminEnabled {
 		if cfg.Admin.AllowNonLoopback {
 			log.Printf("高危告警: admin.allow_non_loopback=true，管理 API 将接受非回环来源（%s）", cfg.Admin.Addr)
 		}
@@ -266,6 +291,37 @@ func cmdServe(args []string) error {
 		}()
 	} else if !adminEnabled {
 		log.Printf("管理 API 已禁用（admin.enabled=false），仅业务面可用")
+	}
+
+	if token != "" && uiEnabled {
+		var uiUsage webui.UsageQuerier
+		if usageStore != nil {
+			uiUsage = usageStore
+		}
+		uiSrv, err := webui.New(webui.Deps{
+			Config:     store,
+			Usage:      uiUsage,
+			Quota:      quotaManager,
+			Health:     breaker,
+			Token:      token,
+			Version:    version,
+			Addr:       cfg.UI.Addr,
+			SessionTTL: cfg.UI.SessionTTL.Std(),
+			Start:      startedAt,
+		})
+		if err != nil {
+			return fmt.Errorf("启动看板: %w", err)
+		}
+		if !isLoopbackAddr(cfg.UI.Addr) {
+			log.Printf("高危告警: 看板绑定非回环地址（%s），同网段可访问，需管理令牌登录", cfg.UI.Addr)
+		}
+		go func() {
+			if err := uiSrv.ListenAndServe(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("看板退出: %v", err)
+			}
+		}()
+	} else if !uiEnabled {
+		log.Printf("看板已禁用（ui.enabled=false）")
 	}
 
 	err = srv.ListenAndServe(ctx)

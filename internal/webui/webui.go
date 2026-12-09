@@ -1,0 +1,581 @@
+// Package webui 提供面向人的只读看板：浏览器里看用量、额度、模型池与最近活动。
+//
+// 与管理 API（internal/admin）的分工：
+//
+//   - 管理 API 是 CLI 的后端，只绑回环、只认 Bearer token、面向脚本。
+//   - 看板是给人看的，浏览器要能登录，所以用会话 cookie；默认只读，
+//     不暴露配置写接口，避免一个网页就能改掉网关配置。
+//
+// 安全边界：看板监听地址可配成非回环（局域网可用），但登录必须通过管理令牌，
+// 且管理令牌只在本机留存，不下发到前端。
+package webui
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/myhfw003/large-model-routing-gateway/internal/config"
+	"github.com/myhfw003/large-model-routing-gateway/internal/health"
+	"github.com/myhfw003/large-model-routing-gateway/internal/quota"
+	"github.com/myhfw003/large-model-routing-gateway/internal/usage"
+)
+
+// sessionCookie 是登录后下发会话的 cookie 名。
+const sessionCookie = "llmgw_ui_session"
+
+// uiVersionPlaceholder 在首页里占位，渲染时替换成资源版本号。
+const uiVersionPlaceholder = "__UI_VERSION__"
+
+// UsageQuerier 是看板需要的用量查询能力。
+type UsageQuerier interface {
+	Available() bool
+	Summary(ctx context.Context, since time.Time, groupBy string, until ...time.Time) (usage.SummaryResult, error)
+	Series(ctx context.Context, since time.Time, bucket time.Duration, groupBy string) (usage.SeriesResult, error)
+	Recent(ctx context.Context, limit int) ([]usage.RecentRecord, error)
+}
+
+// Deps 是看板的依赖。
+type Deps struct {
+	Config  *config.Store
+	Usage   UsageQuerier
+	Quota   *quota.Manager
+	Health  *health.Registry
+	Token   string // 管理令牌，登录时校验
+	Version string
+	Addr    string
+	// SessionTTL 是登录会话有效期。
+	SessionTTL time.Duration
+	// Start 是网关启动时间，用于计算运行时长。
+	Start time.Time
+}
+
+// Server 是看板 listener。
+type Server struct {
+	deps     Deps
+	mux      http.Handler
+	sessions *sessionStore
+	login    *loginGuard
+	start    time.Time
+}
+
+// New 组装看板路由。
+func New(d Deps) (*Server, error) {
+	if d.Token == "" {
+		return nil, errors.New("看板需要管理令牌，未设置时不应启动")
+	}
+	if d.SessionTTL <= 0 {
+		d.SessionTTL = 12 * time.Hour
+	}
+	if d.Config == nil {
+		return nil, errors.New("看板需要配置快照")
+	}
+	if d.Start.IsZero() {
+		d.Start = time.Now()
+	}
+
+	s := &Server{
+		deps:     d,
+		sessions: newSessionStore(d.SessionTTL),
+		login:    newLoginGuard(10, 5*time.Minute),
+		start:    d.Start,
+	}
+
+	r := chi.NewRouter()
+	r.Get("/", s.handleIndex)
+	r.Get("/favicon.ico", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	r.Get("/ui/app.css", func(w http.ResponseWriter, r *http.Request) {
+		serveAsset(w, r, "app.css", "text/css; charset=utf-8")
+	})
+	r.Get("/ui/app.js", func(w http.ResponseWriter, r *http.Request) {
+		serveAsset(w, r, "app.js", "text/javascript; charset=utf-8")
+	})
+
+	r.Route("/ui/api", func(r chi.Router) {
+		r.Post("/login", s.handleLogin)
+		r.Post("/logout", s.handleLogout)
+		r.Get("/session", s.handleSession)
+		r.Group(func(r chi.Router) {
+			r.Use(s.requireSession)
+			r.Get("/dashboard", s.handleDashboard)
+		})
+	})
+	s.mux = r
+	return s, nil
+}
+
+// Handler 返回看板 handler，便于测试。
+func (s *Server) Handler() http.Handler { return s.mux }
+
+// ListenAndServe 只监听配置中的看板地址。
+func (s *Server) ListenAndServe(ctx context.Context) error {
+	ln, err := net.Listen("tcp", s.deps.Addr)
+	if err != nil {
+		return err
+	}
+	log.Printf("llmgw 看板监听 %s（需用管理令牌登录）", ln.Addr())
+
+	srv := &http.Server{
+		Handler:           s.mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
+// handleIndex 返回看板首页。页面本身不含数据，未登录时前端会先要求登录。
+func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
+	data, err := fs.ReadFile(assetFS, "assets/index.html")
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "看板页面缺失"})
+		return
+	}
+	// 把资源版本号写进页面，用户一眼能看出自己看的是不是新版。
+	page := strings.ReplaceAll(string(data), uiVersionPlaceholder, uiVersion())
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(page))
+}
+
+// assetETags 缓存静态资源的 ETag，避免每次请求都算哈希。
+var assetETags = map[string]string{}
+
+// assetETagOnce 保证哈希只算一次。
+var assetETagOnce sync.Once
+
+// computeAssetETags 计算静态资源的内容哈希。
+func computeAssetETags() {
+	assetETagOnce.Do(func() {
+		for _, n := range []string{"app.css", "app.js"} {
+			data, err := fs.ReadFile(assetFS, "assets/"+n)
+			if err != nil {
+				continue
+			}
+			sum := sha256.Sum256(data)
+			assetETags[n] = hex.EncodeToString(sum[:8])
+		}
+	})
+}
+
+// uiVersion 返回前端资源版本号，取自 app.js 的内容哈希。
+func uiVersion() string {
+	computeAssetETags()
+	return assetETags["app.js"]
+}
+
+// serveAsset 输出静态资源，带 ETag 与强制校验缓存策略。
+//
+// 不用 no-store：那样每次都要重下全部资源。也不用无条件的强缓存：
+// 浏览器会一直用旧文件，网关升级后用户看到的还是老界面。
+// no-cache 的含义是「可以存，但每次都要回源校验」，命中 ETag 就回 304。
+func serveAsset(w http.ResponseWriter, r *http.Request, name, contentType string) {
+	computeAssetETags()
+	etag := assetETags[name]
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "no-cache")
+	if etag != "" {
+		w.Header().Set("ETag", `"`+etag+`"`)
+		if match := r.Header.Get("If-None-Match"); match != "" && strings.Contains(match, etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+	data, err := fs.ReadFile(assetFS, "assets/"+name)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "资源不存在"})
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+// handleLogin 校验管理令牌并下发会话。
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if !s.login.allow(r.RemoteAddr) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "尝试过于频繁，请稍后再试"})
+		return
+	}
+	var body struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
+		return
+	}
+	if body.Token == "" || subtle.ConstantTimeCompare([]byte(body.Token), []byte(s.deps.Token)) != 1 {
+		log.Printf("看板登录失败，来源 %s", r.RemoteAddr)
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "令牌不正确"})
+		return
+	}
+	sid := s.sessions.create()
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookie,
+		Value:    sid,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   int(s.deps.SessionTTL.Seconds()),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "expires_in": int(s.deps.SessionTTL.Seconds())})
+}
+
+// handleLogout 注销当前会话。
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if c, err := r.Cookie(sessionCookie); err == nil {
+		s.sessions.drop(c.Value)
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name: sessionCookie, Value: "", Path: "/", HttpOnly: true,
+		SameSite: http.SameSiteStrictMode, MaxAge: -1,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleSession 报告当前浏览器是否已登录。
+func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"authenticated": s.authed(r)})
+}
+
+// requireSession 拦截未登录的接口请求。
+func (s *Server) requireSession(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.authed(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "未登录"})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// authed 判断请求是否带有效会话。
+func (s *Server) authed(r *http.Request) bool {
+	c, err := r.Cookie(sessionCookie)
+	if err != nil || c.Value == "" {
+		return false
+	}
+	return s.sessions.valid(c.Value)
+}
+
+// windowSpec 是一个时间窗口的展示口径。
+type windowSpec struct {
+	Label string        `json:"label"`
+	Since time.Time     `json:"since"`
+	Until time.Time     `json:"until"`
+	Span  time.Duration `json:"-"`
+	// Calendar 为真表示这是自然日口径（日历边界），不是滚动窗口。
+	Calendar bool `json:"calendar"`
+}
+
+// parseWindow 解析 since 参数。
+//
+// 默认口径是**自然日**（今天 00:00:00 至 23:59:59.999），
+// 与 `llmgw usage` 不传 --since 时的口径一致（§10.2）：
+// 看板说「今天花了多少」，就必须按今天算，滚动 24 小时会含昨天的量。
+//
+// 除自然日外支持 yesterday（昨天）与 1h、24h、7d 这类滚动窗口。
+func parseWindow(raw string, now time.Time) (windowSpec, error) {
+	raw = strings.TrimSpace(raw)
+	switch raw {
+	case "", "today", "day":
+		start := usage.PeriodStart(usage.PeriodDay, now)
+		end := endOfDay(start)
+		return windowSpec{
+			Label: "today", Since: start, Until: end, Span: end.Sub(start), Calendar: true,
+		}, nil
+	case "yesterday":
+		start := usage.PeriodStart(usage.PeriodDay, now.AddDate(0, 0, -1))
+		end := endOfDay(start)
+		return windowSpec{
+			Label: "yesterday", Since: start, Until: end, Span: end.Sub(start), Calendar: true,
+		}, nil
+	}
+
+	d, err := usage.ParseWindow(raw)
+	if err != nil {
+		return windowSpec{}, err
+	}
+	if d < time.Minute || d > 365*24*time.Hour {
+		return windowSpec{}, errors.New("时间窗口必须在 1m 到 365d 之间")
+	}
+	return windowSpec{Label: raw, Since: now.Add(-d), Until: now, Span: d}, nil
+}
+
+// endOfDay 返回当天最后一毫秒。
+func endOfDay(dayStart time.Time) time.Time {
+	return dayStart.AddDate(0, 0, 1).Add(-time.Millisecond)
+}
+
+// handleDashboard 汇总看板所需的全部数据。
+func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
+	now := time.Now()
+	raw := strings.TrimSpace(r.URL.Query().Get("since"))
+	win, err := parseWindow(raw, now)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+
+	cfg := s.deps.Config.Get()
+	out := map[string]any{
+		"generated_at": now,
+		"window":       win,
+		"status":       s.statusView(cfg),
+		"quota":        s.quotaView(r.Context()),
+		"models":       s.modelsView(cfg),
+	}
+
+	if s.deps.Usage == nil || !s.deps.Usage.Available() {
+		out["usage"] = map[string]any{"available": false, "detail": "用量库不可用"}
+		out["recent"] = []usage.RecentRecord{}
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
+
+	summary, err := s.deps.Usage.Summary(r.Context(), win.Since, usage.GroupByModel, win.Until)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("汇总用量失败: %v", err)})
+		return
+	}
+	series, err := s.deps.Usage.Series(r.Context(), win.Since, usage.DefaultBucket(win.Span), usage.GroupByModel)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("查询时间序列失败: %v", err)})
+		return
+	}
+	// Series 只接受起点，没有上界。查「昨天」时要自己砍掉今天的数据，
+	// 否则昨天的曲线会混进今天。
+	if win.Until.Before(time.Now()) {
+		cut := win.Until.UnixMilli()
+		kept := series.Rows[:0]
+		for _, row := range series.Rows {
+			if row.Bucket <= cut {
+				kept = append(kept, row)
+			}
+		}
+		series.Rows = kept
+	}
+	recent, err := s.deps.Usage.Recent(r.Context(), 30)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("查询最近记录失败: %v", err)})
+		return
+	}
+
+	out["usage"] = map[string]any{
+		"available": true,
+		"total":     summary.Total,
+		"by_model":  summary.Rows,
+		"series":    series,
+	}
+	out["recent"] = recent
+	writeJSON(w, http.StatusOK, out)
+}
+
+// statusView 汇总运行状态。
+func (s *Server) statusView(cfg *config.Config) map[string]any {
+	enabledStrong, enabledLight := 0, 0
+	for _, m := range cfg.Models {
+		if !m.IsEnabled() {
+			continue
+		}
+		switch m.Tier {
+		case config.TierStrong:
+			enabledStrong++
+		case config.TierLight:
+			enabledLight++
+		}
+	}
+	return map[string]any{
+		"version":        s.deps.Version,
+		"uptime_seconds": int(time.Since(s.start).Seconds()),
+		"routing_mode":   cfg.Routing.Mode,
+		"alpha":          cfg.Routing.Alpha,
+		"models": map[string]any{
+			"total": len(cfg.Models), "strong_enabled": enabledStrong, "light_enabled": enabledLight,
+		},
+		"server_addr": cfg.Server.Addr,
+		"admin_addr":  cfg.Admin.Addr,
+		"ui_addr":     s.deps.Addr,
+	}
+}
+
+// quotaView 汇总各套餐额度状态。
+func (s *Server) quotaView(ctx context.Context) []map[string]any {
+	out := []map[string]any{}
+	if s.deps.Quota == nil {
+		return out
+	}
+	for _, st := range s.deps.Quota.Statuses(ctx) {
+		item := map[string]any{
+			"plan":         st.Plan,
+			"mode":         st.Mode,
+			"inflight_pct": st.InflightPct,
+			"sync_error":   st.SyncError,
+		}
+		if st.Snapshot != nil {
+			item["pct_remaining"] = st.Snapshot.PctRemaining
+			item["window_start"] = st.Snapshot.WindowStart
+			item["reset_at"] = st.Snapshot.ResetAt
+			item["synced_at"] = st.Snapshot.SyncedAt
+		}
+		if st.Cooldown != nil {
+			item["cooldown_until"] = *st.Cooldown
+		}
+		if st.LastSync != nil {
+			item["last_sync"] = *st.LastSync
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+// modelsView 汇总模型池状态，含熔断情况。
+func (s *Server) modelsView(cfg *config.Config) []map[string]any {
+	breakers := map[string]health.Status{}
+	if s.deps.Health != nil {
+		breakers = s.deps.Health.Snapshot()
+	}
+	out := make([]map[string]any, 0, len(cfg.Models))
+	for _, m := range cfg.Models {
+		item := map[string]any{
+			"id":            m.ID,
+			"provider":      m.Provider,
+			"tier":          m.Tier,
+			"plan":          m.Plan,
+			"quality":       m.Quality,
+			"enabled":       m.IsEnabled(),
+			"capabilities":  m.Capabilities,
+			"context_limit": m.ContextLimit,
+		}
+		if st, ok := breakers[m.ID]; ok {
+			item["healthy"] = st.Healthy
+			item["half_open"] = st.HalfOpen
+			item["consecutive_failures"] = st.ConsecutiveFailures
+			item["latency_p95_ms"] = st.LatencyP95.Milliseconds()
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+// writeJSON 输出 JSON 响应。
+func writeJSON(w http.ResponseWriter, code int, body any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+// sessionStore 是内存会话表。
+//
+// 单进程部署，重启即失效，符合本项目的部署形态（§1.2）。
+type sessionStore struct {
+	mu     sync.Mutex
+	ttl    time.Duration
+	tokens map[string]time.Time
+}
+
+func newSessionStore(ttl time.Duration) *sessionStore {
+	return &sessionStore{ttl: ttl, tokens: map[string]time.Time{}}
+}
+
+// create 生成一个新会话。
+func (s *sessionStore) create() string {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		// 随机源不可用时不该让看板起不来，退回时间戳派生值。
+		return strconv.FormatInt(time.Now().UnixNano(), 16)
+	}
+	sid := hex.EncodeToString(raw)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tokens[sid] = time.Now().Add(s.ttl)
+	return sid
+}
+
+// valid 判断会话是否有效，顺带清理过期会话。
+func (s *sessionStore) valid(sid string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	exp, ok := s.tokens[sid]
+	if !ok {
+		return false
+	}
+	if time.Now().After(exp) {
+		delete(s.tokens, sid)
+		return false
+	}
+	return true
+}
+
+// drop 注销一个会话。
+func (s *sessionStore) drop(sid string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.tokens, sid)
+}
+
+// loginGuard 限制同一来源的登录尝试次数，避免令牌被暴力猜解。
+type loginGuard struct {
+	mu      sync.Mutex
+	limit   int
+	window  time.Duration
+	records map[string]*loginRecord
+}
+
+type loginRecord struct {
+	count int
+	reset time.Time
+}
+
+func newLoginGuard(limit int, window time.Duration) *loginGuard {
+	return &loginGuard{limit: limit, window: window, records: map[string]*loginRecord{}}
+}
+
+// allow 判断该来源是否还能继续尝试。
+func (g *loginGuard) allow(remote string) bool {
+	host, _, err := net.SplitHostPort(remote)
+	if err != nil {
+		host = remote
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := time.Now()
+	rec, ok := g.records[host]
+	if !ok || now.After(rec.reset) {
+		g.records[host] = &loginRecord{count: 1, reset: now.Add(g.window)}
+		return true
+	}
+	if rec.count >= g.limit {
+		return false
+	}
+	rec.count++
+	return true
+}
