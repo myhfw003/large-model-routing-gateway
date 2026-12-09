@@ -1,12 +1,15 @@
 # llmgw 构建与开发任务入口。
 #
 # 常用目标：
-#   make build       编译当前平台的二进制（版本号由 git tag 推导）
+#   make build       编译当前平台的二进制到 ./llmgw（仅供本地验证与 CI，
+#                    服务和命令行请用 make install / make deploy，
+#                    否则会多出一套没人更新的旧二进制）
 #   make test        跑单元测试
 #   make test-race   跑竞态检测
 #   make check       提交前的全量检查（格式 + vet + 测试）
 #   make dist        交叉编译各平台产物到 dist/（与 goreleaser 命名一致）
-#   make install     安装到 GOBIN
+#   make install     安装到 ~/.local/bin（命令行与服务用同一个二进制）
+#   make deploy      本机部署新版本：安装 + 重启 systemd 用户单元
 #
 # 版本号注入规则（解决「源码构建得到 0.6.0，与发行版 0.6.1 不一致」）：
 #   1. 有 tag 且 HEAD 正好在 tag 上：版本取 tag（去掉 v 前缀）
@@ -22,7 +25,12 @@ GO      ?= go
 BINARY  ?= llmgw
 PKG     ?= ./cmd/llmgw
 DIST    ?= dist
-GOBIN   ?= $(shell $(GO) env GOPATH)/bin
+# 安装目录。默认装到 ~/.local/bin：命令行（llmgw）与 systemd 服务
+# 指向同一个二进制，避免两套版本各自漂移。go env GOBIN 默认是 ~/go/bin，
+# 多数人不在 PATH 里，所以不用它。
+BINDIR  ?= $(HOME)/.local/bin
+# 本机 systemd 用户单元名，make deploy 用它重启服务。
+UNIT    ?= llmgw.service
 
 # 版本推导。VERSION 可由外部覆盖（发布流水线会显式传）。
 #
@@ -61,9 +69,21 @@ build: ## 编译当前平台的二进制到 ./llmgw
 	@echo "已构建 $(BINARY) （版本 $(VERSION)）"
 
 .PHONY: install
-install: ## 安装到 GOBIN
-	$(GO) install -trimpath -ldflags "$(LDFLAGS)" $(PKG)
-	@echo "已安装到 $(GOBIN)/$(BINARY) （版本 $(VERSION)）"
+install: ## 安装到 BINDIR（默认 ~/.local/bin）
+	@mkdir -p $(BINDIR)
+	@# 先构建到 .new 再 rename：直接覆盖正在运行的二进制会 ETXTBSY 失败，
+	@# rename 是原子的，替换瞬间老进程仍能跑完，新请求由新进程接手。
+	$(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BINDIR)/$(BINARY).new $(PKG)
+	@mv -f $(BINDIR)/$(BINARY).new $(BINDIR)/$(BINARY)
+	@echo "已安装到 $(BINDIR)/$(BINARY) （版本 $(VERSION)）"
+
+.PHONY: deploy
+deploy: install ## 本机部署新版本：安装并重启 systemd 用户单元
+	@systemctl --user daemon-reload
+	@systemctl --user restart $(UNIT)
+	@sleep 1
+	@systemctl --user is-active $(UNIT) && echo "已重启 $(UNIT)"
+	@$(BINDIR)/$(BINARY) version
 
 .PHONY: test
 test: ## 跑单元测试

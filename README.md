@@ -88,8 +88,12 @@ Expand-Archive .\llmgw_0.6.1_windows_amd64.zip -DestinationPath .
 ```bash
 git clone https://github.com/myhfw003/large-model-routing-gateway.git
 cd large-model-routing-gateway
-go build -trimpath -o llmgw ./cmd/llmgw
+make install          # 装到 ~/.local/bin/llmgw（命令行与服务用同一个）
 ```
+
+`make install` 默认装到 `~/.local/bin`，需要装到别处用 `make install BINDIR=/usr/local/bin`。
+不想装只想临时跑：`make build` 会在仓库根目录生成 `./llmgw`（仅供本地验证，
+systemd 服务不要指向它，否则命令行和服务会变成两套版本）。
 
 ### 验证安装
 
@@ -191,12 +195,40 @@ curl -sS http://127.0.0.1:10008/v1/chat/completions \
 
 ## 长期运行（systemd）
 
-网关要 24x7 跑着时，用 systemd 托管。仓库提供了现成的单元文件：
+网关要 24x7 跑着时，用 systemd 托管。分两种形态，**二进制位置要和服务保持一致**：
+
+### 开发机 / 自用（用户级单元）
+
+不需要 root，服务和命令行 `llmgw` 用**同一个二进制**（`~/.local/bin/llmgw`）：
 
 ```bash
 # 1. 编译安装
-make install                       # 装到 $(go env GOPATH)/bin
-sudo install -m 0755 "$(go env GOPATH)/bin/llmgw" /usr/local/bin/llmgw
+make install                    # 装到 ~/.local/bin/llmgw
+
+# 2. 准备配置与密钥
+mkdir -p ~/.config/llmgw
+cp configs/config.example.yaml configs/config.yaml   # 本机私有配置，不进仓库
+install -m 0600 deploy/systemd/llmgw.env ~/.config/llmgw/llmgw.env
+vi ~/.config/llmgw/llmgw.env   # 填入密钥
+
+# 3. 启用服务
+cp deploy/systemd/llmgw.user.service ~/.config/systemd/user/llmgw.service
+systemctl --user daemon-reload
+systemctl --user enable --now llmgw.service
+systemctl --user status llmgw
+```
+
+之后每次更新版本，只要一条命令：
+
+```bash
+make deploy    # make install + systemctl --user restart，并打印新版本号
+```
+
+### 正式部署（系统级单元）
+
+```bash
+# 1. 编译安装
+make install BINDIR=/usr/local/bin
 
 # 2. 准备配置与密钥
 sudo mkdir -p /etc/llmgw /var/lib/llmgw
@@ -223,6 +255,8 @@ systemctl status llmgw
 只有第三种才是花钱的场景。规避方式二选一：要么修好 Redis，要么**不配
 `REDIS_ADDR`** 让它走 `memory`——不配 Redis 反而更安全，不会因为一个外部进程
 挂掉就导致额度失效。配 Redis 的收益只是跨重启保留状态。
+
+下面两段说的是**系统级单元** `deploy/systemd/llmgw.service`。
 
 单元文件里用 `Requires=redis-server.service` 把 Redis 绑成同一组，是为了
 「配了 Redis 就别让它悄悄挂掉」：Redis 挂掉时网关跟着停，而不是让网关活着

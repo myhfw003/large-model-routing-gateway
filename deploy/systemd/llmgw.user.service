@@ -1,0 +1,48 @@
+# llmgw 网关的用户级 systemd 单元（开发机 / 自用部署）。
+#
+# 与同目录的 llmgw.service（系统级、正式部署）不是一套东西：
+#   llmgw.service     系统级，User=llmgw，装在 /usr/local/bin，跑 /etc/llmgw/config.yaml
+#   llmgw.user.service 用户级，用当前登录用户跑，二进制与命令行同一个
+#
+# 本单元的特点：**服务与命令行指向同一个二进制**（~/.local/bin/llmgw）。
+# 以前服务跑仓库里的 ./llmgw、命令行跑 ~/.local/bin/llmgw，两套各更新一次，
+# 会出现「命令输出还是旧的」这种漂移。现在只有一份，靠 `make deploy` 统一更新。
+#
+# 安装（把路径按实际情况替换）：
+#   mkdir -p ~/.config/systemd/user ~/.config/llmgw
+#   cp deploy/systemd/llmgw.user.service ~/.config/systemd/user/llmgw.service
+#   # 密钥文件权限 0600
+#   install -m 0600 deploy/systemd/llmgw.env ~/.config/llmgw/llmgw.env
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now llmgw.service
+#
+# 之后每次更新版本只需要一条命令：
+#   make deploy      # make install + systemctl --user restart
+#
+# 常用排查：
+#   systemctl --user status llmgw
+#   journalctl --user -u llmgw -f
+#   systemctl --user restart llmgw
+
+[Unit]
+Description=llmgw 大模型路由网关
+Documentation=https://github.com/myhfw003/large-model-routing-gateway
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+# 数据目录（usage.db、日志）相对工作目录，所以要指向仓库根目录。
+WorkingDirectory=/home/wooz/myGitProjects/large-model-routing-gateway
+# 密钥只从环境变量读取，不写进配置文件。
+EnvironmentFile=/home/wooz/.config/llmgw/llmgw.env
+# 与命令行 llmgw 同一个二进制。
+ExecStart=/home/wooz/.local/bin/llmgw serve -c /home/wooz/myGitProjects/large-model-routing-gateway/configs/config.yaml
+Restart=on-failure
+RestartSec=3
+# 优雅关闭：等 SSE 长连接结束。
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target
