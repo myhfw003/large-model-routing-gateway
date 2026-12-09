@@ -151,6 +151,10 @@ def ask_model(
     usage = body.get("usage") or {}
     ans.input_tokens = int(usage.get("prompt_tokens") or 0)
     ans.output_tokens = int(usage.get("completion_tokens") or 0)
+    # 成本从 X-GW-Decision 响应头读：订阅额度内的模型成本记 0，
+    # 按量的按实际价格记（§6.5）。这让校准本身的开销可归因。
+    decision = gwjudge.decode_decision(headers.get("x-gw-decision", ""))
+    ans.cost = float(decision.get("estimated_cost") or 0.0)
     return ans
 
 
@@ -255,8 +259,8 @@ def format_report(summary: dict[str, Any], notes: list[str] | None = None) -> st
     lines.append(f"质量校准结果（锚点：{anchor}，下限 {summary['anchor_floor']:.2f}）")
     lines.append("")
     lines.append(f"{'模型':<22}{'评审数':>6}{'胜':>5}{'平':>5}{'负':>5}"
-                 f"{'胜率':>9}{'quality':>10}{'输出 token':>12}")
-    lines.append("-" * 76)
+                 f"{'胜率':>9}{'quality':>10}{'输出 token':>12}{'成本(元)':>10}")
+    lines.append("-" * 88)
     for m in summary["models"]:
         keep = m["keep_vs_anchor"]
         keep_s = f"{keep:.3f}" if keep is not None else "—"
@@ -265,9 +269,11 @@ def format_report(summary: dict[str, Any], notes: list[str] | None = None) -> st
         lines.append(
             f"{m['model']:<22}{m['judged']:>6}{m['win']:>5}{m['tie']:>5}{m['loss']:>5}"
             f"{keep_s + ci_s:>9}{m['quality']:>10.3f}{m['output_tokens']:>12}"
+            f"{m['cost_yuan']:>10.4f}"
         )
     lines.append("")
-    lines.append(f"作答 {summary['total_answers']} 次，失败 {summary['failed_answers']} 次")
+    lines.append(f"作答 {summary['total_answers']} 次，失败 {summary['failed_answers']} 次，"
+                 f"总成本 {sum(m['cost_yuan'] for m in summary['models']):.4f} 元")
     if notes:
         lines.append("")
         for n in notes:
