@@ -1,0 +1,82 @@
+# llmgw 网关的 systemd 服务单元。
+#
+# 安装：
+#   sudo cp deploy/systemd/llmgw.service /etc/systemd/system/
+#   sudo cp deploy/systemd/llmgw.env /etc/llmgw/llmgw.env   # 填入密钥
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now llmgw
+#
+# 查看状态与日志：
+#   systemctl status llmgw
+#   journalctl -u llmgw -f
+#
+# 为什么需要 systemd 守护（DESIGN §1.2）：
+#   Redis 是 llmgw 的硬依赖，不是可选项。Redis 连不上时网关会切到
+#   unavailable 模式，额度闸门拒绝所有订阅模型，流量全部退化成按量计费。
+#   因此下面用 Requires= 与 After= 把 Redis 绑成同一个依赖单元，
+#   Redis 挂了网关跟着停，不要让网关「活着但只会花钱」。
+
+[Unit]
+Description=llmgw —— 大模型路由网关
+Documentation=https://github.com/myhfw003/large-model-routing-gateway
+# Redis 是硬依赖：Redis 不可用时订阅额度闸门会拒绝所有订阅模型，
+# 流量退化成按量计费。与其让网关这样跑着，不如一起停掉。
+Requires=redis-server.service
+After=network-online.target redis-server.service
+Wants=network-online.target
+
+# 短时间内反复失败就停下来，避免无限重启刷屏。
+# StartLimit* 属于 [Unit] 段，写在 [Service] 会被 systemd 忽略。
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=llmgw
+Group=llmgw
+
+# 二进制与配置的位置。按实际部署修改这两行。
+ExecStart=/usr/local/bin/llmgw serve -c /etc/llmgw/config.yaml
+WorkingDirectory=/var/lib/llmgw
+
+# 密钥只从环境变量读取，不写进配置文件。
+# 文件权限建议 0600，属主 llmgw。
+EnvironmentFile=-/etc/llmgw/llmgw.env
+
+# 崩溃后自动重启。网关是 24x7 在跑的，重启比人工介入快。
+Restart=always
+RestartSec=3
+
+# 优雅关闭：等 SSE 长连接结束。略大于 server.write_timeout 的实际等待。
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+# 日志进 journald，不再另写文件。
+# 业务日志（决策日志 / 影子日志 / 审计日志）仍由 llmgw 自己写 JSONL，
+# 见 config.yaml 的 telemetry 段。
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=llmgw
+
+# 资源限制：网关是 IO 密集型，不需要太多内存。
+LimitNOFILE=65535
+
+# 基础加固：除网关自身外不允许任何特权操作。
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+# 网关只监听回环地址与本机端口，不需要创建网络接口。
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+# 只有状态目录可写；配置与密钥目录只读。
+ReadWritePaths=/var/lib/llmgw
+
+[Install]
+WantedBy=multi-user.target

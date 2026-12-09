@@ -1455,10 +1455,10 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 | 静态检查 | `go vet ./...` 通过 | 本地实跑，退出码 0 |
 | 单元测试 | ~~**有 1 项失败**，属时间依赖型「定时炸弹」~~ **已于 2026-12-08 修复** | 原 `internal/health/registry_test.go:10` 写死 `base = 2026-12-08 10:00 UTC`，`Snapshot()` 用真实 `time.Now()`；冷却期一过 `TestReleaseDoesNotCountAsFailure` 必失败。已改为注入时钟（`Registry.SetClock`）+ `SnapshotAt(now)` 显式指定观察时刻，并修正该用例的断言语义（`HalfOpen` 表示「冷却期已过」，不能用来表达「熔断是否关闭」，后者应断言 `OpenUntil`）。现 `go test ./... -race` 全绿 |
 | 持续集成 | **2026-12-08 已修复并首次在托管环境跑通**：主仓库迁到 GitHub（`origin`），Gitee 保留为镜像（`gitee`）；`ci.yml` 补 gofmt 检查、`go test -race`、Redis service 容器，Go 版本钉到 1.27.4。首次运行 run 48093140156 结论 success | `.github/workflows/ci.yml`；此前流水线从未在托管环境通过，且本身只跑 `go test ./...`（无 `-race`）、无 gofmt、`REDIS_TEST_ADDR` 未设置导致 Redis 集成测试必然 `t.Skip` |
-| 版本信息 | 源码构建得到 0.6.0 / 构建时间 unknown，与最近发行版 0.6.1 不一致 | `cmd/llmgw/main.go:37` 默认值；`dist/` 内为 0.6.1 |
+| 版本信息 | **2026-12-08 已修复**：新增 `Makefile`，版本号由 git tag 推导（`git describe --tags --dirty --always`），源码构建不再恒为 0.6.0。同时把 `cmd/llmgw/main.go` 的默认值从 `0.6.0` 改为 `dev`，未注入 ldflags 时一眼能看出不是正式构建；CI 增加「构建并核对版本注入」步骤 | `Makefile`；四种场景实测：有 tag=0.9.9、tag 之后=0.9.9-1-gcf4af29、无 tag=0.0.0-dev.be8098e、脏工作区=0.6.1-12-gbe8098e-dirty |
 | 文档一致性 | **2026-12-08 已修复**：README 的下载、安装、clone、发布章节改为以 GitHub 为主、Gitee 为镜像；`git remote add github ... <你的账号>` 占位符已删除 | README「下载与安装」「发布版本」 |
 | 覆盖率 | **2026-12-08 已修复**：`internal/agent` 从 0% 补到 **100%**，`internal/token` 从 0% 补到 **96.2%**（两个包都在主链路上：`agent.Identify` 在 `internal/server/chat.go` 被调用，`token.EstimateRequest` 在 `router/complexity.go`、`router/engine.go`、`server/messages.go` 等多处被调用，属纯测试缺口而非死代码）。当前：`internal/agent` 100%、`internal/health` 97.2%、`internal/limit` 96.6%、`internal/token` 96.2%、`internal/identity` 94.3%、`internal/metrics` 91.3%、`internal/cost` 88.3%、`internal/router` 85.6%、`internal/rotate` 82.2%、`internal/usage` 80.5%、`internal/cache` 79.4%、`internal/telemetry` 78.8%、`internal/tasks` 76.2%、`internal/protocol/messages` 76.1%、`internal/server` 73.7%、`internal/protocol/chat` 71.2%、`internal/protocol/responses` 70.8%、`internal/protocol/ir` 70.2%、`internal/provider` 69.1%、`internal/quota` 65.9%、`internal/admin` 63.1%、`internal/config` 61.1%、`cmd/llmgw` 32.9% | `go test ./... -cover` 实跑。**注意**：带 Redis 的数字才准——`internal/tasks` 无 Redis 时 37.7%、有 Redis 时 76.2%，`internal/quota` 56.4% -> 65.9% |
-| 工程配套 | 无 Dockerfile / compose / Helm / Makefile / golangci-lint / CHANGELOG / CONTRIBUTING / SECURITY / 依赖更新机器人 | 仓库根目录实查 |
+| 工程配套 | **Makefile 已于 2026-12-08 补齐**（build/test/test-race/cover/fmt/vet/check/ci/dist/install/clean/version）；systemd 单元与密钥模板已交付（`deploy/systemd/`）。仍无 Dockerfile / compose / Helm / golangci-lint / CHANGELOG / CONTRIBUTING / SECURITY | 仓库根目录实查 |
 | 可观测性 | 41 处自由文本 `log.Printf`；**JSONL 轮转与保留已于 2026-12-08 实现**（`internal/rotate`，决策 / 影子 / 审计三处日志统一策略，影子日志保留期默认更短）；仍无告警规则、无链路追踪、无 pprof 开关 | `grep` 统计；`internal/rotate/rotate.go` |
 | 部署安全 | 无任何 TLS 配置；限流与熔断状态在进程内，多副本不共享 | `internal/config` 无 TLS 字段；README「已知限制」 |
 
@@ -1593,6 +1593,19 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 `llmgw doctor` 或 `status` 中提示「当前有 N 个请求因客户端点名模型而绕过自动路由」，
 让「额度闲置」这件事可见。最终取舍待定。
 
+**可见性已实现（2026-12-08）**：「让额度闲置可见」这一半已经落地：
+
+- 新增 Prometheus 指标 `llmgw_auto_route_bypassed_total{client,agent,model}`，
+  只统计 `mode=pinned` 且 `pin_source=request` 的请求——即客户端在请求体里点名模型。
+  `auto` 请求、别名指向 auto 的模型名、`X-GW-Model` 头固定都不计入。
+- `/admin/status` 增加 `bypass` 字段，给出总数与按模型的明细（按数量倒序）。
+- `llmgw status` 在有绕过时打印一行提示：
+  `绕过自动路由: N 个请求（客户端点名模型）model-x=N`，并说明这类请求不参与订阅额度优先。
+- Grafana 看板新增「路由绕过（订阅额度闲置的根因）」一行三个面板。
+- 补 6 个用例（`internal/server/bypass_test.go` 4 个、`internal/admin/bypass_test.go` 2 个）。
+
+**B 方案（裸模型名降级为「偏好」）仍未实现**，按上面的建议保持默认关闭的语义待定。
+
 **立即可用的规避**：
 
 1. 客户端 `ANTHROPIC_MODEL=auto`、`ANTHROPIC_DEFAULT_*_MODEL=auto` / `auto:cheap`，
@@ -1609,9 +1622,9 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 
 | 阶段 | 内容 | 目的 |
 |---|---|---|
-| 第 1 周 | ~~修时间依赖测试~~（已完成）、~~主仓库迁到 GitHub + CI 首次托管运行~~（已完成）、~~日志轮转与保留期~~（已完成）、~~Redis 集成测试进流水线~~（已完成）、~~补 `internal/agent` 与 `internal/token` 用例~~（已完成）、Makefile 与版本注入 | 流水线常绿、版本可追溯、数据不无限增长 |
-| 第 2 周 | quality 校准（用已有影子与 `scripts/gwjudge.py`）、基准报告、CHANGELOG、每 Key 成本上限、§17.4 的绕过自动路由可见性 | 让选模依据有据、账单不跑飞 |
-| 第 3 周 | install.sh、systemd unit（Redis 必须被守护）、关键路径日志带 request_id、golangci-lint、CSV 导出、pprof 开关 | 长期自用顺手、排障有据 |
+| 第 1 周 | ~~修时间依赖测试~~（已完成）、~~主仓库迁到 GitHub + CI 首次托管运行~~（已完成）、~~日志轮转与保留期~~（已完成）、~~Redis 集成测试进流水线~~（已完成）、~~补 `internal/agent` 与 `internal/token` 用例~~（已完成）、~~Makefile 与版本注入~~（已完成） | 流水线常绿、版本可追溯、数据不无限增长 |
+| 第 2 周 | ~~§17.4 的绕过自动路由可见性~~（已完成）、quality 校准（用已有影子与 `scripts/gwjudge.py`）、基准报告、CHANGELOG、每 Key 成本上限 | 让选模依据有据、账单不跑飞 |
+| 第 3 周 | ~~systemd unit~~（已完成）、install.sh、关键路径日志带 request_id、golangci-lint、CSV 导出、pprof 开关 | 长期自用顺手、排障有据 |
 | 之后 | JSON Schema（从 struct 生成）、告警两条（额度余量 / 熔断）、配置参考与升级指南 | 可运维、可交接 |
 
 **已裁决、不做**（详见 §1.2「明确不做」与 §17.3 的逐条结论）：

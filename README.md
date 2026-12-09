@@ -189,6 +189,42 @@ curl -sS http://127.0.0.1:10008/v1/chat/completions \
 
 能拿到 `choices` 响应即整条链路打通。接下来按实际使用的客户端接入，见下节。
 
+## 长期运行（systemd）
+
+网关要 24x7 跑着时，用 systemd 托管。仓库提供了现成的单元文件：
+
+```bash
+# 1. 编译安装
+make install                       # 装到 $(go env GOPATH)/bin
+sudo install -m 0755 "$(go env GOPATH)/bin/llmgw" /usr/local/bin/llmgw
+
+# 2. 准备配置与密钥
+sudo mkdir -p /etc/llmgw /var/lib/llmgw
+sudo cp configs/config.example.yaml /etc/llmgw/config.yaml
+sudo cp deploy/systemd/llmgw.env /etc/llmgw/llmgw.env
+sudo chmod 600 /etc/llmgw/llmgw.env
+sudo vi /etc/llmgw/llmgw.env   # 填入密钥
+
+# 3. 启用服务
+sudo cp deploy/systemd/llmgw.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now llmgw
+systemctl status llmgw
+```
+
+**Redis 是硬依赖，不是可选项。** Redis 连不上时网关会切到 `unavailable` 模式，
+额度闸门拒绝所有订阅模型，流量全部退化成按量计费。所以单元文件里用
+`Requires=redis-server.service` 把 Redis 绑成同一组：Redis 挂了网关跟着停，
+不要让网关「活着但只会花钱」。
+
+如果你的 Redis 跑在 Docker 里，把 `Requires=` 那一行换成对应的容器服务，
+或直接删掉它并自己保证 Redis 的可用性。
+
+单元文件做了基础加固（`ProtectSystem=strict`、`NoNewPrivileges`、
+`RestrictAddressFamilies` 等），只放开 `/var/lib/llmgw` 可写。业务日志
+（决策日志、影子日志、审计日志）仍由网关自己写 JSONL，systemd 只接管
+进程的标准输出。
+
 ## 配置厂商与模型
 
 `llmgw init` 内置三套预设，选择后直接生成可运行的配置：
@@ -595,6 +631,11 @@ llmgw quota cooldown clear               # 清除额度耗尽冷却
   - 基线 `config.yaml` ⊕ `data/overrides.yaml` 分层，原子写入，校验失败回滚，审计日志
 - SIGHUP 与 CLI 共用的热加载（需重启项不被热采纳）
 
+**绕过自动路由的可见性**：客户端在请求体里点名具体模型时，网关按固定模型处理，
+不参与订阅额度优先——这是订阅额度闲置的常见原因。`llmgw status` 会报出这类请求的
+总数与按模型明细（`绕过自动路由: N 个请求`），也可以看 Prometheus 指标
+`llmgw_auto_route_bypassed_total`。
+
 **尚未实现**（按 DESIGN 路线图，均为 P2）：
 
 - L2 语义缓存、分类器路由、级联升级
@@ -652,6 +693,7 @@ GITEE_TOKEN=<令牌> scripts/release-gitee.sh $VERSION    # 补 Gitee 发行版
 cmd/llmgw/             init / serve / version / doctor / 管理 CLI
 scripts/                质量回归脚本（shadow_report / regression / gwjudge）+ 发版脚本
 deploy/grafana/         Grafana 看板 JSON
+deploy/systemd/         systemd 服务单元与环境变量模板
 internal/config/       配置加载、校验、分层 overrides、原子快照
 internal/identity/     虚拟 Key 与认证头归一化
 internal/protocol/ir/  统一内部表示
