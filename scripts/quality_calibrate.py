@@ -69,7 +69,7 @@ DEFAULT_ANCHOR = "deepseek-v4-pro"
 # 上游的 max_tokens 覆盖「输出 + 思维链」两部分（实测 MiniMax-M4 在
 # max_tokens=8192 时思维链吃掉 37738 字符、content 为空、finish_reason=length），
 # 所以这里给足预算，并统一把 reasoning_effort 压到 low。
-GEN_MAX_TOKENS = 8192
+GEN_MAX_TOKENS = 16384
 
 # 统一的推理档位。四个模型的默认推理强度差别很大（M4 常开且很长，
 # Flash 几乎不推理），不统一的话比较的是「推理风格」而不是「能力」。
@@ -181,7 +181,14 @@ def judge_against_anchor(
         anchor_answer.output,
         judge_model,
     )
-    res.winner = verdict.winner
+    # judge_pair 返回的是通用评审语义：primary = 主输出（候选模型）、
+    # shadow = 基线输出（锚点）。校准要的 winner 是 model/anchor/tie。
+    if verdict.winner == "primary":
+        res.winner = "model"
+    elif verdict.winner == "shadow":
+        res.winner = "anchor"
+    else:
+        res.winner = verdict.winner  # tie | unjudged
     res.reason = verdict.reason
     res.error = verdict.error
     return res
