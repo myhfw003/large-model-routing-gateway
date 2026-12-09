@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 	"testing"
-	"text/tabwriter"
 )
 
 func TestFormatWan(t *testing.T) {
@@ -37,19 +36,14 @@ func TestFormatWan(t *testing.T) {
 }
 
 // 确认分隔符只作用于计数类列，成本与耗时列不受影响。
-func TestWriteUsageCellsFormatting(t *testing.T) {
-	var buf bytes.Buffer
-	tw := tabwriter.NewWriter(&buf, 0, 0, 2, ' ', 0)
-	writeUsageCells(tw, usageRow{
+func TestUsageCellsFormatting(t *testing.T) {
+	cells := usageCells(usageRow{
 		Calls: 151, OK: 136, Errors: 14, Cancelled: 1, CacheHits: 0,
 		InputTokens: 10750941, OutputTokens: 90112,
 		CacheReadTokens: 10203812, TotalTokens: 10841053,
 		Cost: 7.005911, AvgTTFTMs: 1383, AvgDurationMs: 8387,
 	})
-	if err := tw.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
-	out := buf.String()
+	out := strings.Join(cells, " ")
 	for _, want := range []string{
 		"1075,0941", "9,0112", "1020,3812", "1084,1053", // 万分位计数
 		"7.005911", // 成本保持 6 位小数
@@ -62,6 +56,22 @@ func TestWriteUsageCellsFormatting(t *testing.T) {
 	for _, bad := range []string{"1,51", "1,36", "8,387"} {
 		if strings.Contains(out, bad) {
 			t.Errorf("输出不应出现 %q:\n%s", bad, out)
+		}
+	}
+}
+
+// 网格表格应有框线、表头与合计行，且各行列数一致。
+func TestPrintGrid(t *testing.T) {
+	var buf bytes.Buffer
+	printGrid(&buf,
+		[]string{"KEY", "CALLS"},
+		[][]string{{"MiniMax-M4", "3"}, {"deepseek-v4-pro", "1"}},
+		[]string{"TOTAL", "4"},
+	)
+	out := buf.String()
+	for _, want := range []string{"┌", "┬", "┐", "├", "┼", "┤", "└", "┴", "┘", "│", "MiniMax-M4", "TOTAL"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("表格缺少 %q:\n%s", want, out)
 		}
 	}
 }

@@ -10,7 +10,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"text/tabwriter"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -867,25 +866,27 @@ func cmdUsage(args []string) error {
 		return nil
 	}
 
-	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	// 用网格表格输出：列多且数字密集，没有框线一眼难对齐。
+	var header []string
+	var rows [][]string
+	var footer []string
 	if resp.Period != "" {
-		fmt.Fprintln(tw, "PERIOD\tKEY\tCALLS\tOK\tERR\tCANCEL\tHITS\tIN\tOUT\tCACHE\tTOTAL\tCOST\tAVG_TTFT\tAVG_MS")
+		header = []string{"PERIOD", "KEY", "CALLS", "OK", "ERR", "CANCEL", "HITS",
+			"IN", "OUT", "CACHE", "TOTAL", "COST", "AVG_TTFT", "AVG_MS"}
 		for _, row := range resp.Rows {
-			fmt.Fprintf(tw, "%s\t%s\t", row.Period, orNone(row.Key))
-			writeUsageCells(tw, row.usageRow)
+			rows = append(rows, append([]string{row.Period, orNone(row.Key)}, usageCells(row.usageRow)...))
 		}
-		fmt.Fprint(tw, "合计\t\t")
-		writeUsageCells(tw, resp.Total)
-		return tw.Flush()
+		footer = append([]string{"合计", ""}, usageCells(resp.Total)...)
+	} else {
+		header = []string{"KEY", "CALLS", "OK", "ERR", "CANCEL", "HITS",
+			"IN", "OUT", "CACHE", "TOTAL", "COST", "AVG_TTFT", "AVG_MS"}
+		for _, row := range resp.Rows {
+			rows = append(rows, append([]string{orNone(row.Key)}, usageCells(row.usageRow)...))
+		}
+		footer = append([]string{"TOTAL"}, usageCells(resp.Total)...)
 	}
-	fmt.Fprintln(tw, "KEY\tCALLS\tOK\tERR\tCANCEL\tHITS\tIN\tOUT\tCACHE\tTOTAL\tCOST\tAVG_TTFT\tAVG_MS")
-	for _, row := range resp.Rows {
-		fmt.Fprintf(tw, "%s\t", orNone(row.Key))
-		writeUsageCells(tw, row.usageRow)
-	}
-	fmt.Fprint(tw, "TOTAL\t")
-	writeUsageCells(tw, resp.Total)
-	return tw.Flush()
+	printGrid(os.Stdout, header, rows, footer)
+	return nil
 }
 
 // formatWan 按「万分位」给整数加分隔符：每 4 位一组，用逗号隔开。
@@ -920,15 +921,18 @@ func formatWan(n int64) string {
 	return b.String()
 }
 
-// writeUsageCells 输出指标列（不含首列 KEY），以换行结尾。
+// usageCells 把一行指标格式化成字符串单元，顺序与表头一致（不含首列 KEY）。
 // 计数类指标按万分位分隔；成本与耗时保持原样（数值小或需保留精度）。
-func writeUsageCells(tw *tabwriter.Writer, row usageRow) {
-	fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%.6f\t%.0f\t%.0f\n",
+func usageCells(row usageRow) []string {
+	return []string{
 		formatWan(row.Calls), formatWan(row.OK), formatWan(row.Errors),
 		formatWan(row.Cancelled), formatWan(row.CacheHits),
 		formatWan(row.InputTokens), formatWan(row.OutputTokens),
 		formatWan(row.CacheReadTokens), formatWan(row.TotalTokens),
-		row.Cost, row.AvgTTFTMs, row.AvgDurationMs)
+		fmt.Sprintf("%.6f", row.Cost),
+		fmt.Sprintf("%.0f", row.AvgTTFTMs),
+		fmt.Sprintf("%.0f", row.AvgDurationMs),
+	}
 }
 
 func cmdKey(args []string) error {
