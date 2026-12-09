@@ -24,6 +24,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          # 版本推导依赖 tag 与提交历史，需要完整历史。
+          fetch-depth: 0
 
       - uses: actions/setup-go@v5
         with:
@@ -57,3 +60,17 @@ jobs:
         env:
           REDIS_TEST_ADDR: 127.0.0.1:6379
         run: go test -race -count=1 -v ./internal/quota ./internal/tasks
+
+      - name: 构建并核对版本注入
+        # 版本号必须由 git tag 推导，不能是源码里的固定值
+        # （此前源码构建恒为 0.6.0，与发行版 0.6.1 不一致）。
+        run: |
+          make build
+          ./llmgw version
+          reported="$(./llmgw version | head -1 | awk '{print $2}')"
+          # "dev" 是源码里的占位值，出现即说明 ldflags 没注入成功。
+          if [ "$reported" = "dev" ]; then
+            echo "版本注入失效：仍报告占位值 dev"
+            exit 1
+          fi
+          echo "版本注入正常：$reported"

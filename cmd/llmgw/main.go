@@ -34,7 +34,10 @@ import (
 )
 
 var (
-	version   = "0.6.0"
+	// version 与 buildTime 由构建时注入（见 Makefile 的 LDFLAGS 与 .goreleaser.yaml）。
+	// 这里的默认值只是占位：直接 `go build` 而不注入时，version 会是 "dev"，
+	// 便于一眼看出这不是正式构建的产物。
+	version   = "dev"
 	buildTime = "unknown"
 )
 
@@ -243,6 +246,7 @@ func cmdServe(args []string) error {
 			Health:           breaker,
 			Quota:            quotaManager,
 			Usage:            usageQuerier,
+			Metrics:          prom,
 			DecisionsPath:    cfg.Telemetry.DecisionLog,
 			AdminAddr:        cfg.Admin.Addr,
 			Token:            token,
