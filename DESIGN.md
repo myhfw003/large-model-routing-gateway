@@ -804,6 +804,15 @@ type QuotaSnapshot struct {
 | 在途估算（Inflight） | 挡住两次同步之间的并发超发 | 每个在途请求按 `est_pct = est_tokens / tokens_per_window[model]` 预扣；`tokens_per_window` 是「100% 窗口对应多少 token」的校准值 |
 | 在线校准（Calibration） | 修正 `tokens_per_window` | 每次结算后若已有更新的快照，计算 `tokens_used / pct_delta` 作为观测值，用 EWMA 更新该模型的校准值；跨重置点的观测丢弃 |
 
+**在途的口径：只含「已预扣未结算」的请求**（2026-12-09 修正）。结算时释放预扣占用，
+已结算的消耗不再留在在途里。原因是官方快照是权威，每 30 秒同步一次，已经把这笔消耗
+算进剩余百分比；本地再留一份，闸门判据「剩余 - 在途 - 安全余量」会把同一笔消耗
+扣两次。实测当日上午在途一度高达 23%（等于近 10 分钟的已结算消耗），而官方剩余只有
+26%，可用额度被算成 3%，订阅模型大面积误拒，流量全落到按量计费，3.5 小时多花 15 元。
+
+代价是官方快照同步前存在一个同步周期（约 30 秒）的超发窗口，按当时 2.3%/分钟 的
+消耗速率约 1.2% 的窗口额度，取舍可接受。
+
 判定规则：
 
 1. 同步新鲜（`now - synced_at < stale_after`，默认 2 分钟）：`pct_remaining - inflight_pct - safety_pct >= est_pct` 才放行。自用场景把余量设为 0，订阅额度要全部用完。
@@ -818,7 +827,7 @@ type QuotaSnapshot struct {
 | 操作 | 时机 | 动作 |
 |---|---|---|
 | `Reserve(ctx, modelID, estTokens)` | 路由选中订阅模型、发上游前 | Lua 原子检查「远程百分比 - 在途 - 安全余量」并预扣 `est_pct`，返回 `reserveToken` |
-| `Settle(ctx, token, usage)` | 成功拿到 usage | 按 `actual_tokens / tokens_per_window[model]` 修正在途值；把 `(tokens, 时间)` 记入校准样本 |
+| `Settle(ctx, token, usage)` | 成功拿到 usage | 释放在途占用（消耗交由官方快照反映，不在本地重复计入）；把 `(tokens, 时间)` 记入校准样本 |
 | `Release(ctx, token)` | 上游失败 / 客户端取消 / 参数错误 | 在途值全额回滚 |
 
 ### 6.4 Redis Lua 原子预扣（示意）

@@ -128,15 +128,48 @@ func TestSettleAndGate(t *testing.T) {
 	if !ok {
 		t.Fatal("预扣失败")
 	}
-	m.Settle(ctx, "plan", "m1", token, 100_000) // 实际 10%
+	m.Settle(ctx, "plan", "m1", token, 100_000) // 实际消耗 10%
 
+	// 结算后释放在途占用：官方快照会把这 10% 算进剩余百分比，
+	// 本地再留一份就会被重复扣减（2026-12-09 上午的误伤根因）。
 	inflight, err := backend.InflightPct(ctx, "plan", now)
-	if err != nil || inflight < 9.99 || inflight > 10.01 {
-		t.Errorf("结算后在途 = %v, err=%v，期望 10", inflight, err)
+	if err != nil || inflight != 0 {
+		t.Errorf("结算后在途 = %v, err=%v，期望 0", inflight, err)
 	}
-	// 剩余 50 - 在途 10 - 安全 3 = 37，本次要 40% → 拒绝。
-	if ok, reason := m.Allowed(testModel(), 400_000, now); ok {
-		t.Fatalf("应拒绝，实际放行（%s）", reason)
+	// 剩余 50 - 在途 0 - 安全 3 = 47，本次要 40% → 放行。
+	if ok, reason := m.Allowed(testModel(), 400_000, now); !ok {
+		t.Fatalf("结算后不应被已结算消耗挡住: %s", reason)
+	}
+}
+
+// 回归用例：结算后的消耗不得在在途里重复扣减。
+//
+// 场景取自 2026-12-09 上午的真实故障：官方剩余 26%，本地在途 23%（近 10 分钟
+// 已结算消耗），闸门把可用额度算成 3%，订阅模型被大面积误拒。
+func TestSettleDoesNotDoubleCount(t *testing.T) {
+	m, backend := testManager(t)
+	now := time.Now()
+	seedSnapshot(t, backend, 26, now)
+	ctx := context.Background()
+
+	// 连续 10 次请求，每次预扣 2.5%，结算后立即放行下一个。
+	for i := 0; i < 10; i++ {
+		token, _, ok := m.Reserve(ctx, testModel(), 25_000, now)
+		if !ok {
+			t.Fatalf("第 %d 次预扣被拒，额度本应充足", i+1)
+		}
+		m.Settle(ctx, "plan", "m1", token, 25_000)
+	}
+	inflight, err := backend.InflightPct(ctx, "plan", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inflight != 0 {
+		t.Fatalf("10 次结算后在途 = %v，期望 0", inflight)
+	}
+	// 剩余 26 - 安全 3 = 23，本次要 20% → 应放行。
+	if ok, reason := m.Allowed(testModel(), 200_000, now); !ok {
+		t.Fatalf("可用额度被已结算消耗误伤: %s", reason)
 	}
 }
 

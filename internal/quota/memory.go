@@ -64,15 +64,13 @@ func (b *MemoryBackend) Reserve(_ context.Context, plan, token string, pct, estP
 	return true, nil
 }
 
-func (b *MemoryBackend) Settle(_ context.Context, plan, token string, pct float64) error {
+// Settle 结束一个已完成的预扣，释放在途占用。
+//
+// 消耗不留在在途里：官方余量快照已经反映了它，本地再留一份会被重复扣减。
+func (b *MemoryBackend) Settle(_ context.Context, plan, token string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if entries, ok := b.inflight[plan]; ok {
-		if e, exists := entries[token]; exists {
-			e.pct = pct
-			entries[token] = e
-		}
-	}
+	delete(b.inflight[plan], token)
 	return nil
 }
 

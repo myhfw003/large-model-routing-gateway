@@ -78,9 +78,9 @@ func TestQuotaReserveSettleOnSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 120 token / 1M → 0.012%
-	if inflight < 0.011 || inflight > 0.013 {
-		t.Errorf("结算后在途 = %v，期望约 0.012", inflight)
+	// 结算后释放在途占用：消耗由官方余量快照反映，本地不再重复计入。
+	if inflight != 0 {
+		t.Errorf("结算后在途 = %v，期望 0", inflight)
 	}
 }
 

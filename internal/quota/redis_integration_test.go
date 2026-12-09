@@ -60,12 +60,12 @@ func TestRedisBackendReserveSettleRelease(t *testing.T) {
 		t.Fatal("第二次预扣应被 Lua 拒绝")
 	}
 
-	// 结算为 10% 后，应能再预扣 30%。
-	if err := backend.Settle(ctx, "plan", "t1", 10); err != nil {
+	// 结算后释放在途占用（消耗交由官方快照反映，本地不重复计入）。
+	if err := backend.Settle(ctx, "plan", "t1"); err != nil {
 		t.Fatal(err)
 	}
-	if inflight, _ := backend.InflightPct(ctx, "plan", now); inflight < 9.9 || inflight > 10.1 {
-		t.Errorf("结算后在途 = %v，期望 10", inflight)
+	if inflight, _ := backend.InflightPct(ctx, "plan", now); inflight != 0 {
+		t.Errorf("结算后在途 = %v，期望 0", inflight)
 	}
 	ok, err = backend.Reserve(ctx, "plan", "t2", 50, 30, 3, reservationTTL, now)
 	if err != nil || !ok {

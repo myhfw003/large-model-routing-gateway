@@ -29,7 +29,11 @@ type Backend interface {
 
 	InflightPct(ctx context.Context, plan string, now time.Time) (float64, error)
 	Reserve(ctx context.Context, plan, token string, pct, estPct, safetyPct float64, ttl time.Duration, now time.Time) (bool, error)
-	Settle(ctx context.Context, plan, token string, pct float64) error
+	// Settle 结束一个已完成的预扣：释放它在途额度。
+	//
+	// 结算后的消耗由官方余量快照反映（快照每 30 秒同步一次），
+	// 本地不再重复计入在途，否则同一笔消耗会被扣两次。
+	Settle(ctx context.Context, plan, token string) error
 	Release(ctx context.Context, plan, token string) error
 
 	GetCooldown(ctx context.Context, plan string) (time.Time, bool, error)
@@ -194,21 +198,23 @@ func (m *Manager) Reserve(ctx context.Context, model config.ModelConfig, estToke
 	return token, "", true
 }
 
-// Settle 用真实用量修正在途值，并累积校准样本。
+// Settle 用真实用量结束预扣，并累积校准样本。
+//
+// 结算只做两件事：释放在途占用、记一笔校准样本。
+//
+// **不在途里保留已结算的消耗**：官方余量快照是权威，每 30 秒同步一次，
+// 已经把这笔消耗算进剩余百分比。若本地再留一份，闸门判据
+// 「剩余 - 在途 - 安全余量」会把同一笔消耗扣两次。
+// 实测 2026-12-09 上午高峰期在途高达 23%，而官方剩余只有 26%，
+// 可用额度被算成 3%，订阅模型大面积误拒，流量全落到按量计费。
+//
+// 代价：官方快照同步之前存在一个同步周期（约 30 秒）的超发窗口。
+// 按当时 2.3%/分钟 的消耗速率，约 1.2% 的窗口额度，取舍可接受。
 func (m *Manager) Settle(ctx context.Context, plan, modelID, token string, totalTokens int) {
 	if m.backend == nil || token == "" || totalTokens <= 0 {
 		return
 	}
-	pcfg, ok := m.planConfig(plan)
-	if !ok {
-		return
-	}
-	consumption, err := m.consumption(ctx, plan, modelID, pcfg)
-	if err != nil {
-		return
-	}
-	pct := float64(totalTokens) / consumption * 100
-	if err := m.backend.Settle(ctx, plan, token, pct); err != nil {
+	if err := m.backend.Settle(ctx, plan, token); err != nil {
 		return
 	}
 	m.mu.Lock()

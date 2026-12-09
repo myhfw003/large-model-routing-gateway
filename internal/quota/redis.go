@@ -110,8 +110,11 @@ func (b *RedisBackend) Reserve(ctx context.Context, plan, token string, pct, est
 	return raw == 1, nil
 }
 
-func (b *RedisBackend) Settle(ctx context.Context, plan, token string, pct float64) error {
-	return b.client.HSet(ctx, inflightKey(plan), token, pct).Err()
+// Settle 结束一个已完成的预扣，释放在途占用。
+//
+// 消耗不留在在途里：官方余量快照已经反映了它，本地再留一份会被重复扣减。
+func (b *RedisBackend) Settle(ctx context.Context, plan, token string) error {
+	return b.Release(ctx, plan, token)
 }
 
 func (b *RedisBackend) Release(ctx context.Context, plan, token string) error {
