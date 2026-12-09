@@ -10,17 +10,24 @@
 #   systemctl status llmgw
 #   journalctl -u llmgw -f
 #
-# 为什么需要 systemd 守护（DESIGN §1.2）：
-#   Redis 是 llmgw 的硬依赖，不是可选项。Redis 连不上时网关会切到
-#   unavailable 模式，额度闸门拒绝所有订阅模型，流量全部退化成按量计费。
-#   因此下面用 Requires= 与 After= 把 Redis 绑成同一个依赖单元，
-#   Redis 挂了网关跟着停，不要让网关「活着但只会花钱」。
+# 关于 Redis（DESIGN §1.2）：
+#   Redis 是「推荐依赖」而不是「启动依赖」。三种模式的差别是持久性，不是可用性：
+#     redis       —— 设了 REDIS_ADDR 且连得上：状态持久化，重启不丢
+#     memory      —— 没设 REDIS_ADDR：进程内存储，功能完整，重启即丢
+#     unavailable —— 设了 REDIS_ADDR 但连不上：额度闸门拒绝所有订阅模型，
+#                    流量全部退化成按量计费（这才是花钱的场景）
+#
+#   下面用 Requires= 把 Redis 绑成同一组，是为了「配了 Redis 就别让它悄悄挂掉」：
+#   Redis 挂掉时网关跟着停，而不是让网关活着却只能按量计费。
+#   如果你不想引入 Redis 依赖，把 Requires= 与 After= 里的 redis-server.service
+#   删掉即可——网关走 memory 模式正常工作，只是不跨重启保留状态。
 
 [Unit]
 Description=llmgw —— 大模型路由网关
 Documentation=https://github.com/myhfw003/large-model-routing-gateway
-# Redis 是硬依赖：Redis 不可用时订阅额度闸门会拒绝所有订阅模型，
+# 配了 Redis 就把它绑成同一组：Redis 不可用时订阅额度闸门会拒绝所有订阅模型，
 # 流量退化成按量计费。与其让网关这样跑着，不如一起停掉。
+# 不用 Redis 的话删掉这两行，网关走 memory 模式正常工作。
 Requires=redis-server.service
 After=network-online.target redis-server.service
 Wants=network-online.target

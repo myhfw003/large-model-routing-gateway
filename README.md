@@ -212,13 +212,23 @@ sudo systemctl enable --now llmgw
 systemctl status llmgw
 ```
 
-**Redis 是硬依赖，不是可选项。** Redis 连不上时网关会切到 `unavailable` 模式，
-额度闸门拒绝所有订阅模型，流量全部退化成按量计费。所以单元文件里用
-`Requires=redis-server.service` 把 Redis 绑成同一组：Redis 挂了网关跟着停，
-不要让网关「活着但只会花钱」。
+**关于 Redis。** 三种模式的差别是持久性，不是可用性：
 
-如果你的 Redis 跑在 Docker 里，把 `Requires=` 那一行换成对应的容器服务，
-或直接删掉它并自己保证 Redis 的可用性。
+| `quota.mode` | 触发条件 | 后果 |
+|---|---|---|
+| `redis` | 设了 `REDIS_ADDR` 且连得上 | 额度在途预扣、会话状态、缓存、延迟任务都持久化，重启不丢 |
+| `memory` | 没设 `REDIS_ADDR` | 同上，但都存在进程内存里，**重启即丢** |
+| `unavailable` | 设了 `REDIS_ADDR` 但**连不上** | **额度闸门拒绝所有订阅模型**，流量全部退化成按量计费 |
+
+只有第三种才是花钱的场景。规避方式二选一：要么修好 Redis，要么**不配
+`REDIS_ADDR`** 让它走 `memory`——不配 Redis 反而更安全，不会因为一个外部进程
+挂掉就导致额度失效。配 Redis 的收益只是跨重启保留状态。
+
+单元文件里用 `Requires=redis-server.service` 把 Redis 绑成同一组，是为了
+「配了 Redis 就别让它悄悄挂掉」：Redis 挂掉时网关跟着停，而不是让网关活着
+却只能按量计费。**不用 Redis 的话把 `Requires=` 与 `After=` 里的
+`redis-server.service` 删掉即可。** 如果你的 Redis 跑在 Docker 里，把
+`Requires=` 换成对应的容器服务。
 
 单元文件做了基础加固（`ProtectSystem=strict`、`NoNewPrivileges`、
 `RestrictAddressFamilies` 等），只放开 `/var/lib/llmgw` 可写。业务日志
