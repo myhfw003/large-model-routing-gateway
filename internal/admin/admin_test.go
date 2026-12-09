@@ -12,6 +12,7 @@ import (
 
 	"github.com/myhfw003/large-model-routing-gateway/internal/config"
 	"github.com/myhfw003/large-model-routing-gateway/internal/health"
+	"github.com/myhfw003/large-model-routing-gateway/internal/metrics"
 	"github.com/myhfw003/large-model-routing-gateway/internal/quota"
 	"github.com/myhfw003/large-model-routing-gateway/internal/router"
 	"github.com/myhfw003/large-model-routing-gateway/internal/telemetry"
@@ -116,6 +117,7 @@ func newHarness(t *testing.T) *harness {
 		Health:        health.New(),
 		Quota:         quota.NewManager(store, quota.NewMemoryBackend(), "memory", func(string) string { return "k" }, nil),
 		Usage:         usageStore,
+		Metrics:       metrics.New(),
 		Token:         "admin-token",
 		AdminAddr:     "127.0.0.1:10007",
 		AuditPath:     auditPath,

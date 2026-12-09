@@ -7,6 +7,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	dto "github.com/prometheus/client_model/go"
 
 	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
 )
@@ -28,6 +29,11 @@ type Metrics struct {
 	shadowCost  *prometheus.CounterVec
 	deferred    *prometheus.CounterVec
 	prefixBreak *prometheus.CounterVec
+	// bypass 统计「客户端点名模型、绕过自动路由」的请求（§17.4）。
+	//
+	// 这是订阅额度闲置的根因：客户端发的是具体模型名而不是 auto，
+	// 网关只能按固定模型处理，永远不会考虑额度更充足的订阅模型。
+	bypass *prometheus.CounterVec
 }
 
 // New 创建并注册指标。
@@ -78,9 +84,13 @@ func New() *Metrics {
 		prefixBreak: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "llmgw_prefix_breaks_total", Help: "稳定前缀校验发现的前缀变化数（按原因）",
 		}, []string{"client", "agent", "reason"}),
+		bypass: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "llmgw_auto_route_bypassed_total",
+			Help: "客户端点名模型、绕过自动路由的请求数（按 client/agent/模型）",
+		}, []string{"client", "agent", "model"}),
 	}
 	m.reg.MustRegister(m.requests, m.duration, m.ttft, m.tokens, m.cost, m.cacheHits, m.quota, m.breaker, m.halfOpen,
-		m.shadowRuns, m.shadowSkips, m.shadowCost, m.deferred, m.prefixBreak)
+		m.shadowRuns, m.shadowSkips, m.shadowCost, m.deferred, m.prefixBreak, m.bypass)
 	return m
 }
 
@@ -89,7 +99,7 @@ func New() *Metrics {
 func (m *Metrics) collectors() []prometheus.Collector {
 	return []prometheus.Collector{
 		m.requests, m.duration, m.ttft, m.tokens, m.cost, m.cacheHits, m.quota, m.breaker, m.halfOpen,
-		m.shadowRuns, m.shadowSkips, m.shadowCost, m.deferred, m.prefixBreak,
+		m.shadowRuns, m.shadowSkips, m.shadowCost, m.deferred, m.prefixBreak, m.bypass,
 	}
 }
 
@@ -193,4 +203,49 @@ func (m *Metrics) ObserveShadow(client, status, primaryModel, shadowModel string
 	if yuan > 0 {
 		m.shadowCost.WithLabelValues(client, shadowModel, provider).Add(yuan)
 	}
+}
+
+// AutoRouteBypassed 记录一次「客户端点名模型、绕过自动路由」。
+//
+// pinSource 为 request 时说明是客户端在请求体里点名了具体模型，
+// 这类请求不会经过复杂度评分与订阅加权，因此订阅额度不会被优先使用（§17.4）。
+func (m *Metrics) AutoRouteBypassed(client, agent, model string) {
+	if m == nil {
+		return
+	}
+	m.bypass.WithLabelValues(client, agent, model).Inc()
+}
+
+// AutoRouteBypassedTotal 返回绕过自动路由的请求总数与按模型的明细。
+//
+// 供 `llmgw status` 展示「有多少请求因为客户端点名模型而绕过了自动路由」，
+// 让订阅额度闲置这件事无需翻决策日志就能发现。
+func (m *Metrics) AutoRouteBypassedTotal() (float64, map[string]float64) {
+	if m == nil {
+		return 0, nil
+	}
+	ch := make(chan prometheus.Metric, 64)
+	go func() {
+		m.bypass.Collect(ch)
+		close(ch)
+	}()
+
+	var total float64
+	byModel := map[string]float64{}
+	for metric := range ch {
+		dto := &dto.Metric{}
+		if err := metric.Write(dto); err != nil {
+			continue
+		}
+		v := dto.GetCounter().GetValue()
+		total += v
+		model := ""
+		for _, label := range dto.GetLabel() {
+			if label.GetName() == "model" {
+				model = label.GetValue()
+			}
+		}
+		byModel[model] += v
+	}
+	return total, byModel
 }

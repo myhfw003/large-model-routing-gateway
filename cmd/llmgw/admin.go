@@ -166,6 +166,14 @@ func cmdStatus(args []string) error {
 			Mode      string `json:"mode"`
 			Plans     []any  `json:"plans"`
 		} `json:"quota"`
+		Bypass struct {
+			Available bool    `json:"available"`
+			Total     float64 `json:"total"`
+			ByModel   []struct {
+				Model string  `json:"model"`
+				Count float64 `json:"count"`
+			} `json:"by_model"`
+		} `json:"bypass"`
 	}
 	if err := json.Unmarshal(data, &st); err != nil {
 		return &exitError{Code: 1, Msg: err.Error()}
@@ -184,7 +192,32 @@ func cmdStatus(args []string) error {
 	} else {
 		fmt.Printf("额度: available=false，%s\n", st.Quota.Detail)
 	}
+	printBypass(st.Bypass)
 	return nil
+}
+
+// printBypass 提示有多少请求因客户端点名模型而绕过了自动路由（§17.4）。
+//
+// 这类请求不参与订阅额度优先，是订阅额度闲置的常见原因。
+// 只有在确实有绕过时才提示，避免每次看状态都多一行噪音。
+func printBypass(b struct {
+	Available bool    `json:"available"`
+	Total     float64 `json:"total"`
+	ByModel   []struct {
+		Model string  `json:"model"`
+		Count float64 `json:"count"`
+	} `json:"by_model"`
+}) {
+	if !b.Available || b.Total == 0 {
+		return
+	}
+	parts := make([]string, 0, len(b.ByModel))
+	for _, m := range b.ByModel {
+		parts = append(parts, fmt.Sprintf("%s=%.0f", m.Model, m.Count))
+	}
+	fmt.Printf("绕过自动路由: %.0f 个请求（客户端点名模型）%s\n",
+		b.Total, strings.Join(parts, " "))
+	fmt.Printf("  这些请求不参与订阅额度优先；若额度在空转，检查客户端的 model 设置\n")
 }
 
 func cmdConfig(args []string) error {

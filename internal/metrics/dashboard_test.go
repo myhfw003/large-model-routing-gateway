@@ -244,6 +244,7 @@ func TestDescribeMatchesGather(t *testing.T) {
 	m.ObserveShadow("c", "ok", "model-a", "model-b", 0.001, "deepseek")
 	m.DeferredTask("queued")
 	m.PrefixBreak("c", "a", "system")
+	m.AutoRouteBypassed("c", "a", "model-a")
 
 	described := describeAll(t, m)
 	gathered, err := m.reg.Gather()

@@ -19,20 +19,23 @@ import (
 	"github.com/myhfw003/large-model-routing-gateway/internal/config"
 	"github.com/myhfw003/large-model-routing-gateway/internal/health"
 	"github.com/myhfw003/large-model-routing-gateway/internal/identity"
+	"github.com/myhfw003/large-model-routing-gateway/internal/metrics"
 	"github.com/myhfw003/large-model-routing-gateway/internal/quota"
 	"github.com/myhfw003/large-model-routing-gateway/internal/telemetry"
 )
 
 // Deps 是管理 API 的依赖。
 type Deps struct {
-	Config           *config.Store
-	BasePath         string
-	OverridesPath    string
-	Version          string
-	Health           *health.Registry
-	Keys             *identity.KeyRing
-	Quota            *quota.Manager
-	Usage            UsageQuerier
+	Config        *config.Store
+	BasePath      string
+	OverridesPath string
+	Version       string
+	Health        *health.Registry
+	Keys          *identity.KeyRing
+	Quota         *quota.Manager
+	Usage         UsageQuerier
+	// Metrics 提供路由绕过计数；nil 表示指标未启用。
+	Metrics          *metrics.Metrics
 	DecisionsPath    string
 	AdminAddr        string
 	Token            string

@@ -47,7 +47,34 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"decision_log": s.deps.DecisionsPath,
 		"admin_addr":   s.deps.AdminAddr,
 		"quota":        s.quotaView(r.Context()),
+		"bypass":       s.bypassView(),
 	})
+}
+
+// bypassView 汇总「客户端点名模型、绕过自动路由」的请求数（§17.4）。
+//
+// 这是订阅额度闲置的根因：客户端发的是具体模型名而不是 auto，
+// 网关只能按固定模型处理，永远不会考虑额度更充足的订阅模型。
+// 把这个数字放在 status 里，就不必翻决策日志才能发现额度在空转。
+func (s *Server) bypassView() map[string]any {
+	if s.deps.Metrics == nil {
+		return map[string]any{"available": false, "detail": "指标未启用"}
+	}
+	total, byModel := s.deps.Metrics.AutoRouteBypassedTotal()
+	models := make([]map[string]any, 0, len(byModel))
+	for name, count := range byModel {
+		models = append(models, map[string]any{"model": name, "count": count})
+	}
+	// 按数量倒序，便于一眼看出是哪个模型在被点名。
+	sort.Slice(models, func(i, j int) bool {
+		return models[i]["count"].(float64) > models[j]["count"].(float64)
+	})
+	return map[string]any{
+		"available": true,
+		"total":     total,
+		"by_model":  models,
+		"detail":    "客户端点名模型、绕过自动路由的请求数；这类请求不参与订阅额度优先",
+	}
 }
 
 func (s *Server) handleConfigGet(w http.ResponseWriter, r *http.Request) {

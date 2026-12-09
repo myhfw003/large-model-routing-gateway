@@ -127,6 +127,14 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 	}
 	decision.PinConflict = res.PinConflict
 
+	// 客户端点名模型导致绕过自动路由时计数（§17.4）。
+	//
+	// 这类请求不会经过复杂度评分与订阅加权，因此订阅额度不会被优先使用；
+	// 计数让「额度闲置」这件事可见，避免只能靠翻决策日志才发现。
+	if decision.Mode == "pinned" && decision.PinSource == router.PinSourceRequest {
+		s.metrics.AutoRouteBypassed(clientName(r), req.AgentProfile, decision.Model)
+	}
+
 	// 稳定前缀校验：与该会话上一轮比对，结论写入决策日志（§7）。
 	prefix := s.prefix.Check(clientName(r), req.AgentProfile, req, trimmed > 0)
 	decision.PrefixState = prefix.State
