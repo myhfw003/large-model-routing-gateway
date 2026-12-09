@@ -101,8 +101,8 @@ func TestChatNonStream(t *testing.T) {
 	}
 	// 思考文本必须回传为 reasoning_content：DeepSeek / MiniMax 的 thinking 模式
 	// 在工具调用后要求上一轮 reasoning_content 原样回传，否则报 400。
-	if !strings.Contains(assistant.ReasoningContent, "历史思考") {
-		t.Errorf("assistant 的 reasoning_content 应含历史思考，实际 %q", assistant.ReasoningContent)
+	if assistant.ReasoningContent == nil || !strings.Contains(*assistant.ReasoningContent, "历史思考") {
+		t.Errorf("assistant 的 reasoning_content 应含历史思考，实际 %v", assistant.ReasoningContent)
 	}
 	// 但 Anthropic 的 signature 不得转发：非 Anthropic 上游无法验证它。
 	if strings.Contains(rawBody, "sig-from-anthropic") {
@@ -252,5 +252,59 @@ func TestRegistryKeySelection(t *testing.T) {
 	})
 	if _, err := reg.UpstreamFor(m, true); err == nil {
 		t.Error("订阅 Key 缺失时应报错")
+	}
+}
+
+// 回归用例：带 tool_calls 的 assistant 消息必须显式给出 reasoning_content。
+//
+// 客户端拿不到思考文本时（thinking 被存成加密块，或回包里的 thinking 没有
+// 可验证签名），历史里只剩下工具调用。上游在 thinking 模式下遇到字段缺失
+// 会直接 400「The `reasoning_content` in the thinking mode must be passed
+// back to the API」，把整个请求打成 502。实测空串可以通过，所以这里兜底给空串。
+func TestChatAssistantWithToolCallsAlwaysSendsReasoning(t *testing.T) {
+	var rawBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		rawBody = string(data)
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"好"},
+		  "finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+	}))
+	defer srv.Close()
+
+	req := &ir.Request{
+		Model: "auto",
+		Messages: []ir.Message{
+			{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: "查天气"}}},
+			// 只有工具调用，没有 PartThinking：模拟客户端未回传思考。
+			{Role: ir.RoleAssistant, Parts: []ir.Part{
+				{Kind: ir.PartToolUse, ToolCallID: "c9", ToolName: "get_weather", Input: json.RawMessage(`{"city":"北京"}`)},
+			}},
+			{Role: ir.RoleTool, Parts: []ir.Part{{Kind: ir.PartToolResult, ToolCallID: "c9", Output: json.RawMessage(`"晴"`)}}},
+		},
+		Tools: []ir.Tool{{Name: "get_weather", Parameters: json.RawMessage(`{"type":"object"}`)}},
+	}
+	reg := newTestRegistry(t, srv.URL)
+	up := &Upstream{Provider: "deepseek", BaseURL: srv.URL, APIKey: "sk-test", Model: "deepseek-flash"}
+	if _, err := reg.Chat(context.Background(), up, req); err != nil {
+		t.Fatalf("Chat() 报错: %v", err)
+	}
+
+	var body struct {
+		Messages []map[string]any `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(rawBody), &body); err != nil {
+		t.Fatalf("请求体不是合法 JSON: %v", err)
+	}
+	for _, m := range body.Messages {
+		if m["role"] != "assistant" {
+			continue
+		}
+		rc, ok := m["reasoning_content"]
+		if !ok {
+			t.Fatalf("带工具调用的 assistant 消息缺 reasoning_content 字段: %v", m)
+		}
+		if s, _ := rc.(string); s != "" {
+			t.Errorf("没有思考文本时应给空串，实际 %q", s)
+		}
 	}
 }

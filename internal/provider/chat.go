@@ -278,11 +278,15 @@ type upstreamMessage struct {
 	Name    string `json:"name,omitempty"`
 	// ReasoningContent 是 assistant 历史消息里的思考内容。
 	//
-	// DeepSeek / MiniMax 的 thinking 模式要求：工具调用之后续写时，
-	// 上一轮 assistant 的 reasoning_content 必须原样回传，否则报
-	// 「The `reasoning_content` in the thinking mode must be passed back to the API」。
+	// 用指针是为了区分「省略该字段」与「字段为空」：
+	//   - 带 tool_calls 的 assistant 消息必须出现该字段，哪怕值是空串。
+	//     上游在 thinking 模式下遇到字段缺失会直接 400
+	//     「The `reasoning_content` in the thinking mode must be passed back to the API」；
+	//     实测空串可以正常通过。
+	//   - 没有 tool_calls 的普通消息省略该字段，避免无意义地放大请求体。
+	//
 	// 只回传思考文本，不转发 Anthropic 的 signature——非 Anthropic 上游无法验证它。
-	ReasoningContent string             `json:"reasoning_content,omitempty"`
+	ReasoningContent *string            `json:"reasoning_content,omitempty"`
 	ToolCalls        []upstreamToolCall `json:"tool_calls,omitempty"`
 	ToolCallID       string             `json:"tool_call_id,omitempty"`
 }
@@ -430,9 +434,21 @@ func upstreamMessages(req *ir.Request) []upstreamMessage {
 				}
 			}
 			msg.Content = text.String()
-			msg.ReasoningContent = reasoning.String()
+			// 客户端有时拿不到思考文本：它可能把 thinking 存成加密的
+			// redacted_thinking，或者网关回包里的 thinking 块没有可验证的签名，
+			// 客户端于是不再原样回传。这类历史一到上游就会 400
+			// 「reasoning_content must be passed back」，把请求打成 502。
+			//
+			// 只要有工具调用，就显式给出 reasoning_content，没有文本时给空串：
+			// 上游要的是「字段存在」，空串实测可以通过。
+			if r := reasoning.String(); r != "" {
+				msg.ReasoningContent = &r
+			} else if len(msg.ToolCalls) > 0 {
+				empty := ""
+				msg.ReasoningContent = &empty
+			}
 			// 三条都为空时这条 assistant 消息没有信息量，跳过。
-			if msg.Content == "" && msg.ReasoningContent == "" && len(msg.ToolCalls) == 0 {
+			if msg.Content == "" && msg.ReasoningContent == nil && len(msg.ToolCalls) == 0 {
 				continue
 			}
 			out = append(out, msg)
