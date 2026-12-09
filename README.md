@@ -448,10 +448,14 @@ sqlite3 data/usage.db "
 不想手写 SQL 时，可以直接用内置命令查询同一份数据：
 
 ```bash
-llmgw usage --since 24h --group-by model
+llmgw usage                          # 当前自然日：今天 00:00:00 ~ 23:59:59
+llmgw usage --since 24h              # 滚动 24 小时（跨日界）
 llmgw usage --since 7d --group-by client
 llmgw usage --since 1h --group-by agent --json
 ```
+
+**不传 `--since` 时统计当前自然日**（今天 00:00:00 到 23:59:59），这是「今天花了多少」
+的口径。滚动窗口（`--since 24h`）跨了日界，早上看会含昨天的量，两者数字不一样。
 
 `--since` 支持 `90m`、`24h`、`7d`、`1w`；`--group-by` 可选 `model` / `provider` / `client` / `agent`。
 
@@ -584,7 +588,8 @@ llmgw config get routing.mode
 llmgw config diff                                        # 有效值 vs 基线差异
 llmgw agent snippet claude-code
 llmgw decision tail -n 20 --agent codex
-llmgw usage --since 24h --group-by model       # 按模型汇总调用数/token/成本
+llmgw usage                            # 当前自然日（今天 00:00:00 ~ 23:59:59）
+llmgw usage --since 24h --group-by model       # 滚动 24 小时，按模型汇总
 llmgw usage --since 7d --group-by client --json
 llmgw usage --by day                           # 按天汇总每个模型（另有 --by week / month）
 llmgw usage --by month --since 2026-06-01

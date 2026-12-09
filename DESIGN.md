@@ -1167,7 +1167,7 @@ telemetry:
 | `llmgw agent list` | Profile 列表与识别统计 |
 | `llmgw agent snippet <name>` | 输出该 Agent 的接入片段（env / config.toml / 表单字段，见 §4.12） |
 | `llmgw decision tail [-n 20] [--agent NAME] [--json]` | 查看决策日志尾部，含 pin、落选原因、成本 |
-| `llmgw usage [--since 24h] [--group-by model] [--json]` | 按模型 / 厂商 / 客户端 / Agent 汇总时间窗内的调用数、token 与成本 |
+| `llmgw usage [--since 24h] [--group-by model] [--json]` | 按模型 / 厂商 / 客户端 / Agent 汇总时间窗内的调用数、token 与成本。**不传 `--since` 时统计当前自然日**（今天 00:00:00 ~ 23:59:59）；传 `--since 24h` 则是跨日界的滚动窗口 |
 | `llmgw key list` | 虚拟 Key 名称与来源环境变量（不打印密钥值） |
 
 > `config set` 的 `<path>` 用点号路径（如 `routing.alpha`、`routing.pin.model`、`cache.l1_exact.enabled`）；`<value>` 按 YAML 标量/flow 解析。数组与多行结构建议用 `--base` 编辑基线文件，避免命令行转义问题。模型启停与 pin 有专用子命令，不需要手写路径。
@@ -1224,7 +1224,7 @@ telemetry:
 | POST | `/admin/quota/cooldown/clear` | 清除冷却 |
 | GET | `/admin/agents` | Profile 与识别统计 |
 | GET | `/admin/decisions?tail=20&agent=codex` | 决策日志尾部查询 |
-| GET | `/admin/usage/summary?since=24h&group_by=model` | 用量汇总；`group_by` 可选 `model` / `provider` / `client` / `agent` |
+| GET | `/admin/usage/summary?since=24h&group_by=model` | 用量汇总；`group_by` 可选 `model` / `provider` / `client` / `agent`。省略 `since` 时按当前自然日（今天 00:00:00 ~ 23:59:59）统计 |
 | GET | `/admin/usage/series?since=1h&bucket=1m&group_by=model` | 用量时间序列；`bucket` 默认按时间窗自动选择 |
 
 ```bash

@@ -256,8 +256,16 @@ func (s *Store) Available() bool {
 }
 
 // Summary 按维度汇总时间窗内的用量。
-func (s *Store) Summary(ctx context.Context, since time.Time, groupBy string) (SummaryResult, error) {
-	res := SummaryResult{Since: since, Until: time.Now(), GroupBy: groupBy, Rows: []SummaryRow{}}
+//
+// since 与 until 共同界定时间窗：until 为零值时取当前时间。
+// 传 until 是为了支持「自然日」这种日历边界窗口
+// （今天 00:00:00 到 23:59:59.999），只靠 since 表达不了。
+func (s *Store) Summary(ctx context.Context, since time.Time, groupBy string, until ...time.Time) (SummaryResult, error) {
+	end := time.Now()
+	if len(until) > 0 && !until[0].IsZero() {
+		end = until[0]
+	}
+	res := SummaryResult{Since: since, Until: end, GroupBy: groupBy, Rows: []SummaryRow{}}
 	if s == nil || s.roDB == nil {
 		return res, ErrUnavailable
 	}
@@ -267,10 +275,10 @@ func (s *Store) Summary(ctx context.Context, since time.Time, groupBy string) (S
 	}
 
 	query := fmt.Sprintf(`SELECT %s AS k, %s
-		FROM usage_records WHERE ts >= ?
+		FROM usage_records WHERE ts >= ? AND ts <= ?
 		GROUP BY k ORDER BY calls DESC, k ASC`, col, summaryAggregates)
 
-	rows, err := s.roDB.QueryContext(ctx, query, since.UnixMilli())
+	rows, err := s.roDB.QueryContext(ctx, query, since.UnixMilli(), end.UnixMilli())
 	if err != nil {
 		return res, fmt.Errorf("查询用量汇总: %w", err)
 	}
@@ -290,7 +298,7 @@ func (s *Store) Summary(ctx context.Context, since time.Time, groupBy string) (S
 		return res, fmt.Errorf("查询用量汇总: %w", err)
 	}
 
-	total, err := s.totalSince(ctx, since)
+	total, err := s.totalRange(ctx, since, end)
 	if err != nil {
 		return res, err
 	}
@@ -298,11 +306,30 @@ func (s *Store) Summary(ctx context.Context, since time.Time, groupBy string) (S
 	return res, nil
 }
 
-// totalSince 汇总 since 之后的全部用量，不分维度。
+// totalSince 汇总 since 之后（含）的全部用量，不分维度。
+//
+// 不设上界：周期汇总的窗口是「从 since 到现在」，
+// 给它加上界会让未来时间戳的记录（时钟漂移、补录）被漏掉。
 func (s *Store) totalSince(ctx context.Context, since time.Time) (SummaryRow, error) {
 	var total SummaryRow
 	query := fmt.Sprintf(`SELECT %s FROM usage_records WHERE ts >= ?`, summaryAggregates)
 	if err := s.roDB.QueryRowContext(ctx, query, since.UnixMilli()).Scan(
+		&total.Calls, &total.OK, &total.Errors, &total.Cancelled, &total.CacheHits,
+		&total.InputTokens, &total.OutputTokens, &total.CacheReadTokens, &total.TotalTokens,
+		&total.Cost, &total.AvgTTFTMs, &total.AvgDurationMs,
+	); err != nil && err != sql.ErrNoRows {
+		return total, fmt.Errorf("查询用量合计: %w", err)
+	}
+	return total, nil
+}
+
+// totalRange 汇总 [since, until] 闭区间内的全部用量，不分维度。
+//
+// 用于自然日这类两端都有明确边界的窗口。
+func (s *Store) totalRange(ctx context.Context, since, until time.Time) (SummaryRow, error) {
+	var total SummaryRow
+	query := fmt.Sprintf(`SELECT %s FROM usage_records WHERE ts >= ? AND ts <= ?`, summaryAggregates)
+	if err := s.roDB.QueryRowContext(ctx, query, since.UnixMilli(), until.UnixMilli()).Scan(
 		&total.Calls, &total.OK, &total.Errors, &total.Cancelled, &total.CacheHits,
 		&total.InputTokens, &total.OutputTokens, &total.CacheReadTokens, &total.TotalTokens,
 		&total.Cost, &total.AvgTTFTMs, &total.AvgDurationMs,

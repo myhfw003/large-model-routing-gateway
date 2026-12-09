@@ -788,6 +788,14 @@ type usageRow struct {
 	AvgDurationMs   float64 `json:"avg_duration_ms"`
 }
 
+// isNaturalDay 判断时间窗是否是「某个自然日的 00:00:00 ~ 23:59:59」。
+func isNaturalDay(since, until time.Time) bool {
+	s, u := since.Local(), until.Local()
+	return s.Hour() == 0 && s.Minute() == 0 && s.Second() == 0 &&
+		u.Hour() == 23 && u.Minute() == 59 && u.Second() == 59 &&
+		s.Year() == u.Year() && s.YearDay() == u.YearDay()
+}
+
 func cmdUsage(args []string) error {
 	c, err := newAdminClient()
 	if err != nil {
@@ -806,10 +814,13 @@ func cmdUsage(args []string) error {
 			path += "&since=" + url.QueryEscape(since)
 		}
 	} else {
-		if since == "" {
-			since = "24h"
+		// 不传 --since 时不拼 since 参数，由服务端按「当前自然日」处理
+		// （今天 00:00:00 ~ 23:59:59）。CLI 不再自己塞 24h，
+		// 否则会把日历日口径覆盖回滚动窗口。
+		path = "/admin/usage/summary?group_by=" + url.QueryEscape(groupBy)
+		if since != "" {
+			path += "&since=" + url.QueryEscape(since)
 		}
-		path = "/admin/usage/summary?since=" + url.QueryEscape(since) + "&group_by=" + url.QueryEscape(groupBy)
 	}
 	data, err := c.do(http.MethodGet, path, nil)
 	if err != nil {
@@ -836,15 +847,19 @@ func cmdUsage(args []string) error {
 		return &exitError{Code: 1, Msg: "用量库不可用: " + resp.Detail}
 	}
 	window := fmt.Sprintf("%s ~ %s",
-		resp.Since.Local().Format("2006-01-02 15:04"),
-		resp.Until.Local().Format("2006-01-02 15:04"))
-	if resp.Period != "" {
+		resp.Since.Local().Format("2006-01-02 15:04:05"),
+		resp.Until.Local().Format("2006-01-02 15:04:05"))
+	switch {
+	case resp.Period != "":
 		note := ""
 		if resp.Period == "week" {
 			note = "，周一为起点"
 		}
 		fmt.Printf("时间窗: %s（按 %s 汇总%s，按 %s 分组）\n", window, resp.Period, note, resp.GroupBy)
-	} else {
+	case isNaturalDay(resp.Since, resp.Until):
+		// 自然日窗口：明确标出是「今天」，避免被误读成滚动窗口。
+		fmt.Printf("时间窗: %s（当前自然日，按 %s 分组）\n", window, resp.GroupBy)
+	default:
 		fmt.Printf("时间窗: %s（按 %s 分组）\n", window, resp.GroupBy)
 	}
 	if len(resp.Rows) == 0 {

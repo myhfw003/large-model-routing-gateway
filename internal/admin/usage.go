@@ -13,7 +13,8 @@ import (
 // UsageQuerier 是管理面需要的用量查询能力。
 type UsageQuerier interface {
 	Available() bool
-	Summary(ctx context.Context, since time.Time, groupBy string) (usage.SummaryResult, error)
+	// Summary 汇总 [since, until] 区间内的用量；until 省略时取当前时间。
+	Summary(ctx context.Context, since time.Time, groupBy string, until ...time.Time) (usage.SummaryResult, error)
 	Series(ctx context.Context, since time.Time, bucket time.Duration, groupBy string) (usage.SeriesResult, error)
 	Period(ctx context.Context, since time.Time, period, groupBy string) (usage.PeriodResult, error)
 }
@@ -26,16 +27,36 @@ const (
 )
 
 // handleUsageSummary 返回按模型/厂商/客户端/Agent 聚合的用量。
+//
+// 不传 since 时默认统计**当前自然日**：今天 00:00:00 到今天 23:59:59.999。
+// 这是「今天花了多少」的口径，与按日历周期切分保持一致；
+// 滚动窗口（默认 24 小时）跨了日界，看到的数会含昨天的量。
+//
+// 传 since 时按该时间点往前推（--since 24h 这类），行为与旧版一致。
 func (s *Server) handleUsageSummary(w http.ResponseWriter, r *http.Request) {
 	if !s.usageReady(w) {
 		return
 	}
-	window, err := parseUsageWindow(r, defaultUsageSince)
-	if err != nil {
-		writeAdminError(w, http.StatusBadRequest, err.Error())
-		return
+	now := time.Now()
+	since := usage.PeriodStart(usage.PeriodDay, now)
+	until := endOfDay(since)
+
+	if raw := r.URL.Query().Get("since"); raw != "" {
+		window, err := usage.ParseWindow(raw)
+		if err != nil {
+			writeAdminError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if window < time.Minute || window > maxUsageSince {
+			writeAdminError(w, http.StatusBadRequest,
+				"since 必须在 1m 到 365d 之间")
+			return
+		}
+		// 显式指定时用滚动窗口，until 取当前时间。
+		since = now.Add(-window)
+		until = now
 	}
-	since := time.Now().Add(-window)
+
 	groupBy := r.URL.Query().Get("group_by")
 	if groupBy == "" {
 		groupBy = usage.GroupByModel
@@ -48,7 +69,7 @@ func (s *Server) handleUsageSummary(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	res, err := s.deps.Usage.Summary(ctx, since, groupBy)
+	res, err := s.deps.Usage.Summary(ctx, since, groupBy, until)
 	if errors.Is(err, usage.ErrUnavailable) {
 		writeUsageUnavailable(w)
 		return
@@ -65,6 +86,11 @@ func (s *Server) handleUsageSummary(w http.ResponseWriter, r *http.Request) {
 		"rows":      res.Rows,
 		"total":     res.Total,
 	})
+}
+
+// endOfDay 返回该自然日的最后一刻（23:59:59.999）。
+func endOfDay(dayStart time.Time) time.Time {
+	return dayStart.AddDate(0, 0, 1).Add(-time.Millisecond)
 }
 
 // handleUsagePeriod 返回按天/周/月汇总的用量，每个周期每个分组一行。
