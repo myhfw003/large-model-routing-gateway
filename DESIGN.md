@@ -806,8 +806,8 @@ type QuotaSnapshot struct {
 
 判定规则：
 
-1. 同步新鲜（`now - synced_at < stale_after`，默认 2 分钟）：`pct_remaining - inflight_pct - safety_pct >= est_pct` 才放行，默认 `safety_pct = 3`。
-2. 同步过期：`safety_pct` 提高到 10；超过 10 分钟未同步则不再放行订阅模型，回落 DeepSeek。
+1. 同步新鲜（`now - synced_at < stale_after`，默认 2 分钟）：`pct_remaining - inflight_pct - safety_pct >= est_pct` 才放行。自用场景把余量设为 0，订阅额度要全部用完。
+2. 同步过期：同样不留余量（`stale_safety_pct = 0`）；超过 10 分钟未同步则不再放行订阅模型，回落 DeepSeek。
 3. 接口认证失败或返回「无有效套餐」：告警并停止放行订阅模型，不盲目放行。
 4. 订阅费已沉没，额度内 `EffectiveCost=0`；闸门不过则硬过滤，路由自动切 DeepSeek，无需人工干预。
 
@@ -1043,8 +1043,8 @@ plans:
     window:                     # 文本模型共用的「通用」5 小时窗口，接口只给剩余百分比
       name: general_5h
       api_model_name: general   # remains 响应里 model_remains[].model_name
-      safety_pct: 3             # 同步新鲜时的安全余量
-      stale_safety_pct: 10      # 同步过期时的安全余量
+      safety_pct: 0             # 不留余量：订阅额度要全部用完，不用就浪费
+      stale_safety_pct: 0       # 同步过期时也不留余量；仍受 hard_stop_after 兜底
       hard_stop_after: 10m      # 超过这个时长未同步则不再放行订阅模型
     week: unlimited             # 控制台显示「无限制」
     ignore: [video]             # 视频额度与网关无关
