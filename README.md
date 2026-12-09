@@ -548,10 +548,31 @@ telemetry:
 1. 先让 Prometheus 抓取网关的 `telemetry.metrics_addr`（默认 `:9090`）的 `/metrics`。
 2. Grafana → Dashboards → New → Import → 上传该 JSON，选择 Prometheus 数据源。
 
-看板含 6 组共 31 个面板：概览、流量分布、延迟、Token 与成本、额度与健康（含前缀变化）、
-影子流量与分时段调度；顶部可按虚拟 Key / Agent / 模型过滤。`internal/metrics` 的测试会校验
-看板引用的每个指标名与标签都在代码中注册，且每个已注册指标都出现在看板里，新增指标漏改
-看板时 `go test` 会失败。
+看板含 7 组共 28 个面板：概览、流量分布、延迟、Token 与成本、额度与健康（含前缀变化）、
+影子流量与分时段调度、路由绕过（订阅额度闲置的根因）；顶部可按虚拟 Key / Agent / 模型过滤。
+`internal/metrics` 的测试会校验看板引用的每个指标名与标签都在代码中注册，且每个已注册
+指标都出现在看板里，新增指标漏改看板时 `go test` 会失败。
+
+## Web 看板（只读）
+
+浏览器里看用量、额度、模型池与最近活动，不需要敲命令。
+
+- 地址：`http://127.0.0.1:10010`（`ui.addr` 可改；绑 `0.0.0.0` 时同网段可用手机访问）。
+- 登录：填管理令牌，即 `GW_ADMIN_TOKEN` 的值，或 `~/.llmgw/admin-token` 文件里的内容
+  （服务首次启动未设环境变量时自动生成）。令牌只在本机校验，不下发浏览器。
+- 内容：默认按**自然日**统计（今天 00:00 至 23:59，与 `llmgw usage` 同口径），可切到昨天、
+  最近 1 小时、7 天、30 天。看板上可看调用数、错误率、token、成本、缓存命中率，订阅额度余量
+  与重置时间，模型池状态与熔断情况，最近 30 条请求记录。
+- 数字用**万分位**分组，每四位一组（总 token 显示 2,4574,8637，输出 138,5097）；鼠标停在图表
+  上会显示该时间桶各模型的数值与合计。
+- **只读**：网页里不能改配置。改配置仍走 `llmgw config set` / `llmgw model enable` 等 CLI。
+- 数据源是 SQLite 用量库（明细到单条请求），不是 Prometheus；长期趋势与告警用上面的
+  Grafana 看板。
+
+```bash
+# 确认服务在跑
+curl -s http://127.0.0.1:10010/ | head -5
+```
 
 ## 质量回归脚本
 
@@ -788,6 +809,7 @@ internal/metrics/      Prometheus 指标
 internal/agent/        Agent Profile 识别
 internal/server/       业务 HTTP 面与请求生命周期
 internal/admin/        loopback 管理 API 与审计
+internal/webui/        Web 只读看板（会话鉴权、看板接口、内联静态资源）
 internal/telemetry/    决策日志、影子对比日志、JSONL 写入
 internal/rotate/       日志按大小轮转与按保留期清理
 internal/usage/        SQLite 用量明细（异步批量写入与保留期清理）
