@@ -268,7 +268,8 @@ func TestPrefixGoldenMessages(t *testing.T) {
 	}
 
 	first := up.last(t)
-	// system 数组逐项保留；thinking 剥离；tool_result 转为 tool 消息；顺序不变。
+	// system 数组逐项保留；thinking 转为 reasoning_content；
+	// tool_result 转为 tool 消息；顺序不变。
 	want := []wantMsg{
 		{role: "system", text: "系统提示 A"},
 		{role: "system", text: "系统提示 B"},
@@ -279,8 +280,14 @@ func TestPrefixGoldenMessages(t *testing.T) {
 	}
 	assertMessages(t, first.Messages, want)
 	assertTools(t, first.Tools, []string{"read", "write"})
-	if strings.Contains(up.raw[len(up.raw)-1], "内部思考") || strings.Contains(up.raw[len(up.raw)-1], "cache_control") {
-		t.Error("thinking 与 cache_control 不应转发上游")
+	raw := up.raw[len(up.raw)-1]
+	// 思考文本作为 reasoning_content 转发上游（thinking 模式要求回传）。
+	if !strings.Contains(raw, "reasoning_content") || !strings.Contains(raw, "内部思考") {
+		t.Error("thinking 应回传为 reasoning_content")
+	}
+	// signature 与 cache_control 不转发。
+	if strings.Contains(raw, `"signature"`) || strings.Contains(raw, "cache_control") {
+		t.Error("signature 与 cache_control 不应转发上游")
 	}
 
 	turn2 := `{"model":"auto","max_tokens":128,

@@ -650,7 +650,8 @@ llmgw quota cooldown clear               # 清除额度耗尽冷却
 - Claude Code 字段吸收：`cache_control`（IR 保真、不转发）、`thinking.adaptive`、
   `output_config.effort`、`context_management`、`tool_reference`、`advisor` 工具、
   `tool.strict` / `tool.defer_loading`、中段 `role: system` 转 user 前缀、
-  历史 `thinking` / `redacted_thinking` 剥离
+  历史 `thinking` 的文本回传为 `reasoning_content`、签名不转发（DeepSeek / MiniMax 的
+  thinking 模式要求工具调用后回传上一轮思考，否则报 400）；`redacted_thinking` 是加密块，仍丢弃
 - Anthropic 错误体形状、`anthropic-version` 校验、`retry-after` 整数秒
 - 统一 IR + Chat Completions 编解码（文本 / 图像 / 工具调用 / tool_result / reasoning_content）
 - 上游适配：DeepSeek 与 MiniMax 的 OpenAI 兼容端点；订阅 Key 与按量 Key 分离
@@ -772,7 +773,9 @@ internal/usage/        SQLite 用量明细（异步批量写入与保留期清�
 - 前缀校验用「虚拟 Key + Agent + 首条 user 消息」区分会话：首条消息相同的两个对话会被
   当成同一个，偶发一次误报；首轮请求记为 `first`，没有结论。
 - Anthropic `tool_choice` 与 server-side tool 在网关侧吸收并记入 `Absorbed`，不转发上游。
-- thinking 块回写时不带真实签名（非 Anthropic 上游无法生成），仅在流式事件中转发文本。
+- thinking 块只回传文本、不带真实签名（非 Anthropic 上游无法生成）。
+  历史 thinking 的文本会作为 `reasoning_content` 发回上游：DeepSeek / MiniMax 的
+  thinking 模式在工具调用后要求上一轮思考原样回传，剥离会直接导致 400。
 - Responses 的 reasoning 事件只转发 summary 文本；custom tool 的流式输入在网关侧缓冲后在完成时一次输出。
 - Responses 会话状态按 client 隔离；内存实现重启即丢，`previous_response_id` 会明确报错而不是静默重开。
 - L1 缓存只缓存非流式成功响应；流式请求不写缓存。缓存命中仍受 RPM/TPM 限流约束。

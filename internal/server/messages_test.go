@@ -267,8 +267,14 @@ func TestMessagesCacheControlAndThinkingNotForwarded(t *testing.T) {
 	if strings.Contains(rawBody, "cache_control") {
 		t.Error("cache_control 不得转发上游")
 	}
-	if strings.Contains(rawBody, "历史思考") {
-		t.Error("历史 thinking 不得转发上游")
+	// 思考文本必须回传为 reasoning_content：DeepSeek / MiniMax 的 thinking 模式
+	// 在工具调用后要求上一轮 reasoning_content 原样回传，否则报 400。
+	if !strings.Contains(rawBody, "reasoning_content") || !strings.Contains(rawBody, "历史思考") {
+		t.Errorf("历史 thinking 应回传为 reasoning_content: %s", rawBody)
+	}
+	// 但 signature 不得转发：非 Anthropic 上游无法验证它。
+	if strings.Contains(rawBody, "signature") {
+		t.Error("thinking 的 signature 不得转发上游")
 	}
 	if !strings.Contains(rawBody, `"reasoning_effort":"high"`) {
 		t.Errorf("output_config.effort 应映射为 reasoning_effort: %s", rawBody)

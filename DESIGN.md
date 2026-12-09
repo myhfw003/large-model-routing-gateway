@@ -246,7 +246,7 @@ type Part struct {
     ToolName   string
     Input      json.RawMessage
     Output     json.RawMessage
-    Signature  string        // thinking 块的签名；转 Chat Completions 时整块剥离（§4.11）
+    Signature  string        // thinking 块的签名；转 Chat Completions 时不转发（上游无法验证）。思考文本作为 reasoning_content 回传（§4.11）
     CacheControl *CacheControl // Anthropic prompt caching 标记：IR 保真并记日志；上游为自动前缀缓存，不转发（§4.11）
 }
 
@@ -483,7 +483,8 @@ Agent 会发送它自己认定的模型名，网关**不能**返回 404。解析
 | messages 中的 `role: "system"` | Claude Code 的提醒与附件文本 | 转为 user 消息前缀（不并入最前面的 system，避免破坏前缀稳定） |
 | 工具字段 `strict` / `defer_loading`、`tool_reference` blocks | Claude Code（beta） | 剥离；tool search 在网关后不可用 |
 | advisor 工具类型 | Claude Code（beta） | 剥离该工具条目 |
-| 历史中的 `thinking` / `redacted_thinking` blocks | Claude Code 回传 | 整块剥离（签名无法由非 Anthropic 上游验证） |
+| 历史中的 `thinking` blocks | Claude Code 回传 | **文本作为 `reasoning_content` 回传上游，签名不转发**。DeepSeek / MiniMax 的 thinking 模式在工具调用后要求上一轮思考原样回传，整块剥离会导致上游 400（2026-12-09 修正） |
+| 历史中的 `redacted_thinking` blocks | Claude Code 回传 | 仍是加密块，无法解密也无法回传，丢弃并记 `Absorbed` |
 | `anthropic-beta` / `anthropic-version` | Claude Code | 校验并记录，**不转发**到 Chat Completions 上游；建议客户端设 `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` |
 | 错误响应体 | 官方要求原样转发 | 网关自产错误用 Anthropic 错误形状；上游错误保留原 body |
 | `retry-after` / `x-should-retry` / `anthropic-ratelimit-unified-*` | 官方要求 | `retry-after` 用整数秒；其余透传或按规则生成 |

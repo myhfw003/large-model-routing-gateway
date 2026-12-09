@@ -40,7 +40,7 @@ func sampleRequest() *ir.Request {
 		Messages: []ir.Message{
 			{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: "你好"}}},
 			{Role: ir.RoleAssistant, Parts: []ir.Part{
-				{Kind: ir.PartThinking, Text: "历史思考应被剥离"},
+				{Kind: ir.PartThinking, Text: "历史思考要回传", Signature: "sig-from-anthropic"},
 				{Kind: ir.PartToolUse, ToolCallID: "c1", ToolName: "read", Input: json.RawMessage(`{"p":"a"}`)},
 			}},
 			{Role: ir.RoleTool, Parts: []ir.Part{{Kind: ir.PartToolResult, ToolCallID: "c1", Output: json.RawMessage(`"内容"`)}}},
@@ -52,6 +52,7 @@ func sampleRequest() *ir.Request {
 
 func TestChatNonStream(t *testing.T) {
 	var gotBody upstreamRequest
+	var rawBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/chat/completions" {
 			t.Errorf("请求路径 = %q", r.URL.Path)
@@ -63,6 +64,7 @@ func TestChatNonStream(t *testing.T) {
 			t.Errorf("网关控制头不得转发上游，实际 %q", got)
 		}
 		data, _ := io.ReadAll(r.Body)
+		rawBody = string(data)
 		if err := json.Unmarshal(data, &gotBody); err != nil {
 			t.Errorf("请求体不是合法 JSON: %v", err)
 		}
@@ -97,8 +99,14 @@ func TestChatNonStream(t *testing.T) {
 	if assistant.Role != "assistant" || len(assistant.ToolCalls) != 1 {
 		t.Errorf("assistant 转换错误: %+v", assistant)
 	}
-	if strings.Contains(fmt.Sprint(assistant), "历史思考") {
-		t.Error("历史 thinking 不得回写上游")
+	// 思考文本必须回传为 reasoning_content：DeepSeek / MiniMax 的 thinking 模式
+	// 在工具调用后要求上一轮 reasoning_content 原样回传，否则报 400。
+	if !strings.Contains(assistant.ReasoningContent, "历史思考") {
+		t.Errorf("assistant 的 reasoning_content 应含历史思考，实际 %q", assistant.ReasoningContent)
+	}
+	// 但 Anthropic 的 signature 不得转发：非 Anthropic 上游无法验证它。
+	if strings.Contains(rawBody, "sig-from-anthropic") {
+		t.Error("Anthropic thinking 的 signature 不得转发上游")
 	}
 	if tool := gotBody.Messages[4]; tool.Role != "tool" || tool.ToolCallID != "c1" || tool.Content != "内容" {
 		t.Errorf("tool 消息转换错误: %+v", tool)

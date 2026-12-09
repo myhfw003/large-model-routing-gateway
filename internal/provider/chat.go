@@ -272,11 +272,19 @@ type streamOptions struct {
 }
 
 type upstreamMessage struct {
-	Role       string             `json:"role"`
-	Content    any                `json:"content,omitempty"`
-	Name       string             `json:"name,omitempty"`
-	ToolCalls  []upstreamToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string             `json:"tool_call_id,omitempty"`
+	Role string `json:"role"`
+	// Content 为 nil 时不输出该字段（assistant 只调工具时 content 可以为空）。
+	Content any    `json:"content,omitempty"`
+	Name    string `json:"name,omitempty"`
+	// ReasoningContent 是 assistant 历史消息里的思考内容。
+	//
+	// DeepSeek / MiniMax 的 thinking 模式要求：工具调用之后续写时，
+	// 上一轮 assistant 的 reasoning_content 必须原样回传，否则报
+	// 「The `reasoning_content` in the thinking mode must be passed back to the API」。
+	// 只回传思考文本，不转发 Anthropic 的 signature——非 Anthropic 上游无法验证它。
+	ReasoningContent string             `json:"reasoning_content,omitempty"`
+	ToolCalls        []upstreamToolCall `json:"tool_calls,omitempty"`
+	ToolCallID       string             `json:"tool_call_id,omitempty"`
 }
 
 type upstreamToolCall struct {
@@ -401,13 +409,17 @@ func upstreamMessages(req *ir.Request) []upstreamMessage {
 			})
 		case ir.RoleAssistant:
 			msg := upstreamMessage{Role: "assistant", Name: m.Name}
-			var text strings.Builder
+			var text, reasoning strings.Builder
 			for _, p := range m.Parts {
 				switch p.Kind {
 				case ir.PartText:
 					text.WriteString(p.Text)
 				case ir.PartThinking:
-					// 历史 thinking 整块剥离：签名无法由非 Anthropic 上游验证（§4.11）。
+					// 思考文本回传为 reasoning_content：DeepSeek / MiniMax 的
+					// thinking 模式在工具调用后要求上一轮 reasoning_content 原样回传，
+					// 否则报 400「must be passed back to the API」。
+					// 只回传文本，不转发 signature——非 Anthropic 上游无法验证它。
+					reasoning.WriteString(p.Text)
 				case ir.PartToolUse:
 					var tc upstreamToolCall
 					tc.ID = p.ToolCallID
@@ -418,7 +430,9 @@ func upstreamMessages(req *ir.Request) []upstreamMessage {
 				}
 			}
 			msg.Content = text.String()
-			if msg.Content == "" && len(msg.ToolCalls) == 0 {
+			msg.ReasoningContent = reasoning.String()
+			// 三条都为空时这条 assistant 消息没有信息量，跳过。
+			if msg.Content == "" && msg.ReasoningContent == "" && len(msg.ToolCalls) == 0 {
 				continue
 			}
 			out = append(out, msg)

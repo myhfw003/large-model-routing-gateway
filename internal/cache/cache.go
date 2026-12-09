@@ -35,8 +35,9 @@ func Key(clientID, agent string, req *ir.Request) string {
 
 // PrefixHash 计算上游实际看到的前缀哈希，用于验证稳定前缀（§7）。
 //
-// 只包含 system + tools + messages，不含生成参数；thinking 与 cache_control
-// 不会转发上游，因此不计入。
+// 只包含 system + tools + messages，不含生成参数。thinking 会作为
+// reasoning_content 转发上游（DeepSeek / MiniMax 的 thinking 模式要求回传），
+// 所以计入哈希；cache_control 不转发，不计入；signature 不转发，也不计入。
 func PrefixHash(req *ir.Request) string {
 	data := canonicalRequest("", "", req, false, false)
 	sum := sha256.Sum256(data)
@@ -115,9 +116,8 @@ func canonicalRequest(clientID, agent string, req *ir.Request, withParams, withI
 	for _, m := range req.Messages {
 		msg := canonicalMessage{Role: string(m.Role), Name: m.Name}
 		for _, p := range m.Parts {
-			if p.Kind == ir.PartThinking {
-				continue
-			}
+			// thinking 的文本会作为 reasoning_content 转发上游，
+			// 所以必须计入缓存键与前缀哈希；signature 不转发，canonPart 不包含它。
 			msg.Parts = append(msg.Parts, canonPart(p))
 		}
 		out.Messages = append(out.Messages, msg)

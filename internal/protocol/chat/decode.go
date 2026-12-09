@@ -37,6 +37,12 @@ type messageJSON struct {
 	Name       string          `json:"name"`
 	ToolCalls  []toolCallJSON  `json:"tool_calls"`
 	ToolCallID string          `json:"tool_call_id"`
+	// ReasoningContent 是 assistant 历史消息里的思考内容。
+	//
+	// DeepSeek / MiniMax 的 thinking 模式要求工具调用后把上一轮
+	// reasoning_content 原样回传，否则上游报 400。
+	// 客户端用 Chat Completions 协议发请求时该字段就在这里。
+	ReasoningContent string `json:"reasoning_content"`
 }
 
 type toolCallJSON struct {
@@ -144,6 +150,11 @@ func appendMessage(req *ir.Request, m messageJSON) error {
 		return nil
 	case "assistant":
 		var parts []ir.Part
+		// 思考内容放在最前面：语义上先思考、再回答、再调工具（§4.11）。
+		// 不回传会让 DeepSeek / MiniMax 的 thinking 模式报 400。
+		if m.ReasoningContent != "" {
+			parts = append(parts, ir.Part{Kind: ir.PartThinking, Text: m.ReasoningContent})
+		}
 		content, err := decodeContent(m.Content)
 		if err != nil {
 			return err
