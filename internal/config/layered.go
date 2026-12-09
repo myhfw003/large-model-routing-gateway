@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -117,13 +118,21 @@ func WriteOverrides(path string, m map[string]any) error {
 }
 
 // SetPath 按点号路径写入 YAML 风格的值。
+//
+// 路径可以带数组下标，如 models.0.quality 指向 models 列表的第 0 项。
+// 下标用 strconv.Atoi 解析，非数字的段一律当对象键处理。
+//
+// 走到数组节点时只允许继续带下标：把整个数组替换成对象会破坏配置结构
+// （例如把 models 列表写成 {0: {...}}，解析时直接报类型不匹配），
+// 所以这里显式拒绝并报错。
 func SetPath(m map[string]any, path string, value any) error {
 	segs, err := splitPath(path)
 	if err != nil {
 		return err
 	}
 	cur := m
-	for _, seg := range segs[:len(segs)-1] {
+	for i := 0; i < len(segs)-1; i++ {
+		seg := segs[i]
 		next, ok := cur[seg]
 		if !ok || next == nil {
 			child := map[string]any{}
@@ -131,13 +140,35 @@ func SetPath(m map[string]any, path string, value any) error {
 			cur = child
 			continue
 		}
-		child, ok := next.(map[string]any)
-		if !ok {
+		switch node := next.(type) {
+		case map[string]any:
+			cur = node
+		case []any:
+			// 数组节点：下一段必须是下标。
+			idx, err := strconv.Atoi(segs[i+1])
+			if err != nil {
+				return fmt.Errorf("路径 %q 的 %q 是数组，下一段必须是下标", path, seg)
+			}
+			if idx < 0 || idx >= len(node) {
+				return fmt.Errorf("路径 %q 的下标 %d 越界（数组长度 %d）", path, idx, len(node))
+			}
+			elem, ok := node[idx].(map[string]any)
+			if !ok {
+				return fmt.Errorf("路径 %q 的第 %d 项不是对象", path, idx)
+			}
+			cur = elem
+			// 已消费的下标段，跳过它。
+			i++
+		default:
 			return fmt.Errorf("路径 %q 的 %q 不是对象", path, seg)
 		}
-		cur = child
 	}
-	cur[segs[len(segs)-1]] = value
+	last := segs[len(segs)-1]
+	// 最后一段落在数组上时不能整体赋值。
+	if _, ok := cur[last].([]any); ok {
+		return fmt.Errorf("路径 %q 的 %q 是数组，不能整体赋值；请用下标定位元素", path, last)
+	}
+	cur[last] = value
 	return nil
 }
 
