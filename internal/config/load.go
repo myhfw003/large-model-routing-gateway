@@ -96,6 +96,14 @@ func (c *Config) applyDefaults() {
 		a.MaxBodyBytes = 1 << 20
 	}
 
+	u := &c.UI
+	if u.Addr == "" {
+		u.Addr = "127.0.0.1:10010"
+	}
+	if u.SessionTTL == 0 {
+		u.SessionTTL = Duration(12 * time.Hour)
+	}
+
 	if c.Protocols.AnthropicMessages.Version == "" {
 		c.Protocols.AnthropicMessages.Version = "2023-06-01"
 	}

@@ -27,6 +27,12 @@ admin:                       # 管理面：CLI 与 loopback 管理 API，见 §1
   max_body_bytes: 1048576
   # allow_non_loopback: false             # 默认禁止
 
+ui:                           # Web 看板：浏览器里看用量、额度、模型池，见 §10.8
+  enabled: true
+  addr: "127.0.0.1:10010"    # 绑 0.0.0.0 可在局域网用手机访问；须用管理令牌登录
+  session_ttl: 12h
+  read_only: true            # 只读看板；暂不开放配置写接口
+
 isolation:                   # 多 Agent 并发共存，见 §4.14
   cache_key_include_client: true
   response_state_namespace: client   # previous_response_id 按 client 隔离

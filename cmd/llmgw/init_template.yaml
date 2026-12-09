@@ -23,6 +23,12 @@ admin:
   audit_log: "logs/admin-audit.jsonl"
   max_body_bytes: 1048576
 
+ui:
+  enabled: true
+  addr: "127.0.0.1:10010"
+  session_ttl: 12h
+  read_only: true
+
 isolation:
   cache_key_include_client: true
   response_state_namespace: client

@@ -92,6 +92,39 @@ func (c *Config) Validate() error {
 		add("admin.token_file 不能为空")
 	}
 
+	if c.UI.UIEnabled() {
+		uiAddr := strings.TrimSpace(c.UI.Addr)
+		if uiAddr == "" {
+			add("ui.addr 不能为空")
+		} else {
+			host, port, err := net.SplitHostPort(uiAddr)
+			if err != nil {
+				add("ui.addr 必须是 host:port 形式，当前为 %q", uiAddr)
+			} else {
+				if port == "" {
+					add("ui.addr 缺少端口")
+				}
+				// 看板与业务面、管理面必须分端口，否则会互相顶掉。
+				for _, other := range []struct{ name, addr string }{
+					{"server.addr", c.Server.Addr},
+					{"admin.addr", c.Admin.Addr},
+				} {
+					_, otherPort, err := net.SplitHostPort(strings.TrimSpace(other.addr))
+					if err != nil {
+						continue
+					}
+					if otherPort == port {
+						add("ui.addr 的端口 %s 与 %s 冲突", port, other.name)
+					}
+				}
+				_ = host
+			}
+		}
+		if c.UI.SessionTTL.Std() <= 0 {
+			add("ui.session_ttl 必须大于 0")
+		}
+	}
+
 	if len(c.Models) == 0 {
 		add("models 不能为空")
 	}

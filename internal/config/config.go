@@ -36,6 +36,7 @@ func (d *Duration) UnmarshalYAML(node *yaml.Node) error {
 type Config struct {
 	Server       ServerConfig              `yaml:"server"`
 	Admin        AdminConfig               `yaml:"admin"`
+	UI           UIConfig                  `yaml:"ui"`
 	Isolation    IsolationConfig           `yaml:"isolation"`
 	Redis        RedisConfig               `yaml:"redis"`
 	Health       HealthConfig              `yaml:"health"`
@@ -85,6 +86,24 @@ type AdminConfig struct {
 
 // AdminEnabled 判断管理面是否显式启用（默认启用）。
 func (a AdminConfig) AdminEnabled() bool { return a.Enabled == nil || *a.Enabled }
+
+// UIConfig 是 Web 看板的监听与鉴权参数。
+//
+// 与管理 API 的分工：管理 API 是 CLI 的后端，只绑回环、只认 Bearer token；
+// 看板是给人看的页面，浏览器要能登录，所以自带会话 cookie。
+// 看板默认只读，不暴露配置写接口。
+type UIConfig struct {
+	Enabled    *bool    `yaml:"enabled"`     // 省略视为启用
+	Addr       string   `yaml:"addr"`        // 监听地址；绑非回环地址时启动会打高危告警
+	SessionTTL Duration `yaml:"session_ttl"` // 登录会话有效期
+	ReadOnly   *bool    `yaml:"read_only"`   // 省略视为只读；关闭后开放配置写接口
+}
+
+// UIEnabled 判断看板是否显式启用（默认启用）。
+func (u UIConfig) UIEnabled() bool { return u.Enabled == nil || *u.Enabled }
+
+// UIReadOnly 判断看板是否只读（默认只读）。
+func (u UIConfig) UIReadOnly() bool { return u.ReadOnly == nil || *u.ReadOnly }
 
 // IsolationConfig 是多 Agent 并发共存相关的隔离参数（§4.14）。
 type IsolationConfig struct {
