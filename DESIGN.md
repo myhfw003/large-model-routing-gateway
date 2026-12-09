@@ -1418,7 +1418,7 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 | Claude Code 流式被判定为连接丢弃 | 完整事件序列直到 `message_stop`；`ping` 透传；禁止缓冲 |
 | Codex 的 custom tool 与 reasoning `encrypted_content` 无法由非 OpenAI 上游复现 | §4.6 的映射与丢弃策略；M3 抓包核对 |
 | failover 绕过质量下限，把 C2 任务降到 light 档 | fallback 链经过 §5.3 同一套硬过滤 |
-| 质量分是占位值，硬过滤形同虚设 | 默认 `complexity` 模式但 C0/C1 档有质量下限（`min_quality.c0/c1`）；C2 强制 strong 档兜底；影子流量与回归集持续校准 |
+| 质量分曾是占位值，硬过滤形同虚设 | **2026-12-09 已校准**：用锚点法（`scripts/quality_calibrate.py`）在 32 条分层回归集上盲评出各模型相对锚点的胜率，映射成有测量依据的 quality 分。C0/C1 档仍有质量下限（`min_quality.c0/c1`）；C2 强制 strong 档兜底；后续用影子流量持续复核 |
 | Agent 硬编码模型名返回 404 / 不在 `/v1/models` 目录 | 完整模型名解析链（固定形式 / 别名 / auto / 未知兜底）+ 未知名按 `auto` 路由 + 目录包含别名（§4.9） |
 | base_url 形状错误（root vs `/v1`） | 接入矩阵明确标注、启动自检打印两种示例地址、`/admin/agents` 生成接入片段 |
 | Agent 自带重试与网关 failover 叠加放大调用量 | 响应头 `X-GW-Attempt`、按 `request_id` 去重、文档建议客户端 `request_max_retries=0` 调试期 |
@@ -1530,7 +1530,7 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 
 25. 协议扩展：embeddings、rerank、images、audio、batch。当前只有 chat / messages / responses。——待定。
 26. 厂商扩展：Anthropic 原生、Gemini 原生、Azure OpenAI、Bedrock、Vertex、Ollama / vLLM。——待定：教学演示是否需要本地模型。
-27. 价格与质量目录：内置版本化价格目录 + `llmgw models sync`；`quality` 目前是占位值（`configs/config.example.yaml:137` 自注）。——待定。
+27. 价格与质量目录：内置版本化价格目录 + `llmgw models sync`。**quality 的校准方法已定**（锚点法，`scripts/quality_calibrate.py`，见 §17.6），占位值已替换成实测分；「版本化价格目录 + 自动同步」本身仍待定。
 28. 预算治理：每 Key 每日/每月成本上限与超限动作（拒绝/降级/告警）。当前只有 rpm/tpm/concurrent。——待定。
 29. 流量治理：按比例 canary 分流与 A/B（可复用影子链路）。——待定。
 30. P2 既有项：L2 语义缓存、分类器路由、级联升级。——维持待定。
@@ -1657,6 +1657,59 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 
 **差异化重点**（对照 LiteLLM / New API 的「厂商数量 + Web 后台」）：
 订阅额度预扣与在线校准、峰谷调度与影子流量 + 质量回归、Claude Code 一等公民。
+
+---
+
+### 17.6 质量校准方法（2026-12-09 定稿）
+
+**要解决的问题**：路由的效用打分里 quality 占 0.45，是权重最大的一项（§5.4），
+但配置里的 quality 全是占位值（`0.92` / `0.78` / `0.95` / `0.80`）。
+占位值直接决定选模结果，而硬过滤的下限 `min_quality.c0/c1/c2` 又是拿这些占位值
+当门槛的——门槛形同虚设（§15 风险表）。
+
+**方法：锚点法（anchor method）**
+
+1. **回归集**：`regression/cases.jsonl`，32 条用例，按复杂度分 C0（12 条）、
+   C1（12 条）、C2（8 条）三档，覆盖真实的编程 Agent 任务形态
+   （解释题 → 单文件编码 → 架构设计）。分档是为了看清质量分的区分度——
+   C0 上所有模型都该打平，C2 上才该分出高下。
+2. **独立作答**：每个模型对每条用例独立作答一次。参数固定：
+   `temperature=0`、`reasoning_effort=low`、`max_tokens=8192`、`X-GW-Cache: off`。
+3. **锚点参照**：选一个锚点模型（默认 `deepseek-v4-pro`，strong 档质量最高），
+   所有模型都与它比，而不是两两互比。
+4. **盲评**：每个模型的输出与锚点输出交给评审模型做盲评。A/B 位置按
+   `case_id` 的 SHA-256 哈希决定是否交换，消除位置偏置且可复现
+   （复用 `scripts/gwjudge.py` 的评审提示词与 JSON 解析）。
+5. **胜率**：keep =（胜 + 0.5 × 平）/ 已评审数，附自助法 95% 置信区间。
+6. **映射**：锚点固定 1.00（刻度上界），其余按
+   `anchor_floor + keep × (1.00 - anchor_floor)`，`anchor_floor` 默认 0.50。
+
+**为什么不用两两比较 + Bradley-Terry**：BT 需要模型数 ≥ 3 且比较图连通才有唯一解。
+4 个模型两两比较是 6 组、12 次评审，是锚点法的 3 倍成本。锚点法只做
+「每个模型 vs 锚点」共 3 组，用一个参照系换成本。代价是失去模型之间的直接
+可比性，只保证「都跟锚点比过」。校准集变大后可以换 BT，脚本届时再扩展。
+
+**踩过的两个坑**（都写进脚本了）：
+
+- **上游的 `max_tokens` 覆盖「输出 + 思维链」**。实测 MiniMax-M4 在
+  `max_tokens=8192` 时思维链吃掉 37738 字符、`content` 为空、
+  `finish_reason=length`；不统一推理档位的话，比的是推理风格而不是能力。
+  四个模型的默认推理强度差别很大（M4 常开且很长，Flash 几乎不推理），
+  所以统一压到 `reasoning_effort=low` 并给足 token 预算。
+- **评审失败率要设门槛**。脚本在失败率超过 20% 时退出码为 1，那轮数据
+  不可用于改配置——否则是把「网络抖动」写成了「模型质量差」。
+
+**这套方法的局限**（写明以免过度解读）：
+
+- 回归集是我构造的 32 条用例，不是真实流量。任务分布会影响结论。
+- 锚点法保证的是「都跟锚点比过」，不是模型之间的绝对可比。
+- 评审模型本身有偏好，且 `auto:strong` 会路由到当时的强档模型——
+  评审基准会随配置漂移。
+- 结论是**当前时点**的快照，不是永久属性。模型更新后需要重跑。
+
+**后续**：用影子流量（`logs/shadow.jsonl`）持续复核——影子流量是真实流量，
+跑一段时间后与校准集的结果对照，如果方向一致，说明校准集有代表性；
+如果不一致，要么扩充校准集，要么重跑。
 
 ---
 

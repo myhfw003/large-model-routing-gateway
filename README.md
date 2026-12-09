@@ -517,7 +517,7 @@ telemetry:
 
 ## 质量回归脚本
 
-`scripts/` 下三个 Python 脚本只依赖标准库，通过网关自身的 `/v1/chat/completions` 调用，
+`scripts/` 下四个 Python 脚本只依赖标准库，通过网关自身的 `/v1/chat/completions` 调用，
 因此只需要一个网关虚拟 Key，不需要任何上游密钥。
 
 ```bash
@@ -530,6 +530,10 @@ python3 scripts/shadow_report.py --log logs/shadow.jsonl --min-quality-keep 0.95
 
 # 2. 回归集：逐条跑 auto 与 auto:strong，盲评后出同口径报表
 python3 scripts/regression.py --cases regression/cases.jsonl --decision-log logs/decision.jsonl
+
+# 3. 质量校准：用锚点法给各模型打绝对质量分，替换配置里的占位值
+python3 scripts/quality_calibrate.py --cases regression/cases.jsonl --dry-run
+python3 scripts/quality_calibrate.py --cases regression/cases.jsonl --output calibration.jsonl
 ```
 
 回归集是 JSON Lines，每行一条：
@@ -543,6 +547,28 @@ python3 scripts/regression.py --cases regression/cases.jsonl --decision-log logs
 A/B 位置按用例 ID 决定是否交换，消除位置偏置且可复现。评审调用本身走网关并可命中
 L1 缓存，重复跑同一批日志不会重复计费。订阅额度内模型的按量成本记 0，所以报表同时
 给出「窗口消耗削减率」。退出码：0 正常，1 未达门槛，2 输入或配置错误。
+
+### 质量校准（`quality_calibrate.py`）
+
+路由的效用打分里 quality 占 0.45，是权重最大的一项，但配置里的 quality 原本
+全是占位值。校准脚本用**锚点法**给出有测量依据的质量分：
+
+1. 每条用例，每个模型独立作答（`temperature=0`、`reasoning_effort=low`、
+   关闭 L1 缓存）；
+2. 选一个锚点模型（默认 `deepseek-v4-pro`）作为参照系；
+3. 每个模型的输出与锚点输出做**盲评**（位置按用例 ID 哈希交换，消除位置偏置）；
+4. 得到每个模型相对锚点的胜率：keep =（胜 + 0.5 × 平）/ 已评审数；
+5. 映射成 quality 分：锚点固定 1.00，其余按
+   `anchor_floor + keep × (1.00 - anchor_floor)`，`anchor_floor` 默认 0.50。
+
+两个必须知道的坑：
+
+- **上游的 `max_tokens` 覆盖「输出 + 思维链」**。实测 MiniMax-M4 在
+  `max_tokens=8192` 时思维链吃掉 37738 字符、`content` 为空、`finish_reason=length`。
+  脚本因此给足预算并统一压低推理档位，否则比的是推理风格而不是能力。
+- **评审失败率超过 20% 时退出码为 1**，那轮数据不可用于改配置。
+
+退出码：0 正常，1 评审失败率过高，2 输入或配置错误。
 
 ## CLI 管理
 

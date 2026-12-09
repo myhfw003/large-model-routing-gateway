@@ -59,6 +59,7 @@ class Gateway:
         tools: list[dict[str, Any]] | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
         headers: dict[str, str] | None = None,
         request_id: str | None = None,
     ) -> tuple[dict[str, Any], dict[str, str]]:
@@ -70,6 +71,8 @@ class Gateway:
             payload["temperature"] = temperature
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
+        if reasoning_effort is not None:
+            payload["reasoning_effort"] = reasoning_effort
 
         req_headers = {
             "Content-Type": "application/json",

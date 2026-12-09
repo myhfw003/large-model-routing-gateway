@@ -13,6 +13,8 @@
 *.out
 .idea/
 .vscode/
+__pycache__/
+*.pyc
 
 # 本地实际配置（由 llmgw init 生成）
 /configs/config.yaml
