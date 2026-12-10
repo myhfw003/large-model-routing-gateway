@@ -137,7 +137,7 @@ if [[ "${FROM_SOURCE}" -eq 1 ]]; then
   exit 0
 fi
 
-FETCH="$(fetch_script)" || die "找不到 llmgw-fetch（与本脚本同目录或 /usr/local/bin）"
+FETCH="$(fetch_script)" || die "找不到 llmgw-fetch（与本脚本同目录或 /usr/local/bin）。llmgw-update 从 v0.7.3 起把下载逻辑拆到了 llmgw-fetch，两个脚本要一起装；手动装过的话补一个：sudo install -m 0755 llmgw-fetch /usr/local/bin/llmgw-fetch，或直接跑 deploy/debian/install.sh 补齐"
 info "使用源：${SOURCE}"
 args=(--source "${SOURCE}" --dest "${WORK}/llmgw.new")
 [[ -n "${VERSION}" ]] && args+=(--version "${VERSION}")
