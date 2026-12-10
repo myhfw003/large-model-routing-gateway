@@ -235,11 +235,13 @@ fi
 info "系统级服务已启动"
 
 # --- 6. 更新客户端配置里的端口 ---------------------------------------------
-SETTINGS="${OLD_HOME}/.claude/settings.json"
-if [[ -f "${SETTINGS}" ]]; then
+# 业务口从 10008 变成 10007，客户端里的 base_url 要跟着改。
+# 涉及两处：~/.claude/settings.json 与 cc-switch 的 ~/.claude/profiles/*.json
+for SETTINGS in "${OLD_HOME}/.claude/settings.json" "${OLD_HOME}/.claude/profiles/"*.json; do
+  [[ -f "${SETTINGS}" ]] || continue
   info "更新 ${SETTINGS} 里的网关地址端口"
   python3 - "$SETTINGS" <<'PYEOF'
-import json, sys, re
+import json, sys
 
 path = sys.argv[1]
 with open(path, encoding="utf-8") as f:
@@ -249,17 +251,31 @@ with open(path, encoding="utf-8") as f:
         print(f"  解析失败，未改动: {e}")
         sys.exit(0)
 
-env = data.get("env")
-if isinstance(env, dict):
-    for k in ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_URL"):
-        v = env.get(k)
-        if isinstance(v, str) and ":10008" in v:
-            env[k] = v.replace(":10008", ":10007")
-            print(f"  {k}: {v} -> {env[k]}")
+changed = False
+
+
+def fix(obj):
+    """递归替换 :10008 -> :10007。"""
+    global changed
+    if isinstance(obj, dict):
+        for k, v in list(obj.items()):
+            if isinstance(v, str) and ":10008" in v:
+                obj[k] = v.replace(":10008", ":10007")
+                print(f"  {k}: {v} -> {obj[k]}")
+                changed = True
+            else:
+                fix(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            fix(item)
+
+
+fix(data)
+if changed:
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
 PYEOF
-fi
+done
 
 cat <<EOF
 
