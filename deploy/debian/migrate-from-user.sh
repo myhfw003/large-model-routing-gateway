@@ -216,6 +216,12 @@ if [[ -f "${OLD_UNIT}" ]]; then
   mv "${OLD_UNIT}" "${OLD_UNIT}.migrated"
   info "原用户级单元已改名：${OLD_UNIT}.migrated"
 fi
+# 用户级二进制留着会和 /usr/bin 的版本漂移（老问题：命令行跑旧版、服务跑新版）。
+OLD_BIN="${OLD_HOME}/.local/bin/llmgw"
+if [[ -f "${OLD_BIN}" ]]; then
+  info "备份并移走用户级二进制 ${OLD_BIN}（统一用 /usr/bin/llmgw）"
+  mv "${OLD_BIN}" "${BACKUP}/llmgw.user.bin"
+fi
 sudo -u "${OLD_USER}" env XDG_RUNTIME_DIR="/run/user/$(id -u "${OLD_USER}")" \
   systemctl --user daemon-reload 2>/dev/null || true
 
