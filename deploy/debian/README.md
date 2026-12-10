@@ -13,7 +13,8 @@
 | 密钥 | `/etc/llmgw/llmgw.env`（0600 root:root，systemd 以 root 读后注入环境变量） |
 | 状态 | `/var/lib/llmgw/`（用量库、管理覆盖、管理令牌） |
 | 日志 | `/var/log/llmgw/`（决策日志、影子日志、审计日志） |
-| 更新脚本 | `/usr/local/bin/llmgw-update`（一条命令更新，见第 7 节） |
+| 更新脚本 | `/usr/local/bin/llmgw-update`（一条命令更新，见第 6 节） |
+| 下载器 | `/usr/local/bin/llmgw-fetch`（查版本、下载、校验，安装与更新脚本共用） |
 | 服务 | `llmgw.service`，以专用系统用户 `llmgw` 运行 |
 
 全部在系统路径下，没有任何东西落在家目录里。
@@ -33,63 +34,68 @@
 | 10009 | Web 看板 | 0.0.0.0 | 浏览器看用量、额度、模型池，需管理令牌登录 |
 | 9090 | Prometheus 指标 | 127.0.0.1 | 只绑回环 |
 
-## 1. 准备二进制
+## 1. 安装
 
-**先说版本**：Gitee 上的 v0.6.1 发行版落后仓库 HEAD 23 个提交，它的配置解析是严格的，
-不认 `ui` 与 `telemetry.log_rotation` 两段（实测报 `field ui not found in type config.Config`），
-而本目录的配置用到了这两段。GitHub 上一个发行版都没有（`/releases` 返回空列表）。
-所以要装 **HEAD 构建的二进制**。
-
-### 方式 A：在本机交叉编译后拷过去（推荐，新机器不用装 Go）
-
-本机 Go 在 `~/sdk/go1.27.4/go/bin`，纯 Go 无 CGO：
+把 `deploy/debian/` 下的文件拷到新机器，然后一条命令：
 
 ```bash
-export PATH="$HOME/sdk/go1.27.4/go/bin:$PATH"
-cd /path/to/large-model-routing-gateway
-
-TARGET=linux/amd64     # Debian 12/13 常见是 amd64；ARM 机器用 linux/arm64
-os=${TARGET%/*}; arch=${TARGET#*/}
-CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags "-s -w" -o llmgw-$os-$arch ./cmd/llmgw
-
-scp llmgw-$os-$arch 新机器:/tmp/llmgw
+cd deploy/debian
+sudo ./install.sh
 ```
 
-### 方式 B：在新机器上从源码构建
+脚本会从发行版下载对应的二进制（自动选源：国内 Gitee、国外 GitHub），
+下载后校验 sha256，再做四件事，幂等，重复执行只补齐缺的东西：
 
-`go.mod` 要求 Go 1.27.4，Debian 12/13 自带的 `golang-go` 包都低于这个版本，
-得先装官方 Go：
+1. 建系统用户 `llmgw`，建 `/etc/llmgw`、`/var/lib/llmgw`、`/var/log/llmgw`
+2. 把二进制装到 `/usr/bin/llmgw`，配置铺到 `/etc/llmgw/config.yaml`
+   与 `/etc/llmgw/upstream.yaml`
+3. 生成密钥文件 `/etc/llmgw/llmgw.env`：所有 `change-me-` 占位值换成随机值，
+   包括网关虚拟 Key 与管理令牌，末尾打印出来
+4. 装 systemd 单元与更新脚本，`enable --now llmgw`
+
+### 安装脚本的其它用法
+
+```bash
+sudo ./install.sh --source gitee               # 指定下载源
+sudo ./install.sh --version 0.7.0              # 指定版本
+sudo ./install.sh --upstream /path/to/up.yaml  # 用指定的上游配置（默认用包内的）
+sudo ./install.sh /path/to/llmgw               # 用现成的二进制，跳过下载
+sudo ./install.sh --from-source /path/to/repo  # 在本机从源码构建
+```
+
+### 没有发行版时的两条路
+
+发行版还没发布到这个源时，脚本会明确报错，这时有两条路：
+
+**从源码构建**（需要 Go 1.27.4 及以上；Debian 12/13 自带的 `golang-go` 版本都偏低，
+得先装官方 Go）：
 
 ```bash
 curl -LO https://go.dev/dl/go1.27.4.linux-amd64.tar.gz
 sudo rm -rf /usr/local/go && sudo tar -C /usr/local -xzf go1.27.4.linux-amd64.tar.gz
 export PATH=/usr/local/go/bin:$PATH
 
-git clone https://github.com/myhfw003/large-model-routing-gateway.git
-cd large-model-routing-gateway
-go build -trimpath -ldflags "-s -w" -o /tmp/llmgw ./cmd/llmgw
+git clone https://gitee.com/myhfw003/large-model-routing-gateway.git
+cd large-model-routing-gateway/deploy/debian
+sudo ./install.sh --from-source ../..
 ```
 
-## 2. 安装
-
-把 `deploy/debian/` 下的文件拷到新机器，然后：
+**交叉编译后拷过去**（新机器不用装 Go）：
 
 ```bash
-cd deploy/debian
+export PATH="$HOME/sdk/go1.27.4/go/bin:$PATH"
+cd large-model-routing-gateway
+
+TARGET=linux/amd64     # Debian 12/13 常见是 amd64；ARM 机器用 linux/arm64
+os=${TARGET%/*}; arch=${TARGET#*/}
+CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags "-s -w" -o llmgw-$os-$arch ./cmd/llmgw
+
+scp llmgw-$os-$arch 新机器:/tmp/llmgw
+# 新机器上：
 sudo ./install.sh /tmp/llmgw
 ```
 
-脚本做四件事，幂等，重复执行只补齐缺的东西：
-
-1. 建系统用户 `llmgw`，建 `/etc/llmgw`、`/var/lib/llmgw`、`/var/log/llmgw`
-2. 把二进制装到 `/usr/bin/llmgw`，配置铺到 `/etc/llmgw/config.yaml`
-3. 生成密钥文件 `/etc/llmgw/llmgw.env`：所有 `change-me-` 占位值换成随机值，
-   包括网关虚拟 Key 与管理令牌，末尾打印出来
-4. 装 systemd 单元，`enable --now llmgw`
-
-也可以让脚本直接在本机构建：`sudo ./install.sh --from-source /path/to/repo`。
-
-## 3. 填上游密钥
+## 2. 填上游密钥
 
 脚本生成的是随机虚拟 Key，**上游厂商密钥是空的**，要去注册后填：
 
@@ -115,7 +121,7 @@ sudo llmgw doctor -c /etc/llmgw/config.yaml --upstream /etc/llmgw/upstream.yaml
 
 自检全 OK 才算就绪。
 
-## 4. 局域网接入
+## 3. 局域网接入
 
 假设新机器地址是 `192.168.1.50`。
 
@@ -187,7 +193,7 @@ sudo ufw allow 10009/tcp   # 看板
 # 10008 与 9090 不要放行
 ```
 
-## 5. 管理 CLI
+## 4. 管理 CLI
 
 `/usr/bin/llmgw` 对所有用户可执行，任意目录都能跑。管理面在 127.0.0.1:10008，
 CLI 默认就连这个地址，唯一要补的是管理令牌：
@@ -205,7 +211,7 @@ llmgw config get routing.mode
 CLI 只在设置了 `GW_ADMIN_TOKEN`、或当前目录里有 `configs/config.yaml` 时才知道连哪个管理地址，
 默认地址本身就是 127.0.0.1:10008，所以不存在路径问题，只是令牌要备好。
 
-## 6. 上线前要核实的三件事
+## 5. 上线前要核实的三件事
 
 免费模型的能力必须如实声明，否则要么被网关硬过滤掉，要么在上游报 400：
 
@@ -221,7 +227,7 @@ CLI 只在设置了 `GW_ADMIN_TOKEN`、或当前目录里有 `configs/config.yam
 配置里 `models` 段只放了三个按官方价格页核过存在性的免费模型。
 Groq 与 OpenRouter 的免费模型要等 key 到位后补进 `models` 与 `pricing` 两段。
 
-## 7. 更新版本
+## 6. 更新版本
 
 一条命令搞定，源自动选：国内走 Gitee，国外走 GitHub。
 
@@ -230,7 +236,7 @@ sudo llmgw-update                    # 自动选源
 sudo llmgw-update --source gitee     # 强制 Gitee
 sudo llmgw-update --source github    # 强制 GitHub
 sudo llmgw-update --from-source      # 从源码拉最新提交重新构建（需要 Go）
-sudo llmgw-update --version 0.6.1    # 指定版本
+sudo llmgw-update --version 0.7.0    # 指定版本
 ```
 
 脚本做的事：查最新发行版 → 下载 → 校验 sha256 → 备份旧二进制 →
@@ -242,7 +248,7 @@ GitHub 目前没有发布发行版（`/releases` 返回空列表），所以在 
 
 源码路径要求机器上有 Go 1.27.4 及以上，仓库会克隆到 `/opt/llmgw-src`。
 
-## 8. 免费额度与限速
+## 7. 免费额度与限速
 
 | 厂商 | 免费形式 | 每日刷新 | 备注 |
 |---|---|---|---|
@@ -256,14 +262,14 @@ GitHub 目前没有发布发行版（`/releases` 返回空列表），所以在 
 不含网关识别的额度关键词，所以不会被当成「额度耗尽」，而是计入熔断
 （连续 5 次失败冷却 30 秒）并自动换模型。这是期望行为，决策日志里会看到大量重试。
 
-## 9. 安全边界
+## 8. 安全边界
 
 - 网关不做 TLS，局域网内是明文 HTTP。**不要**做端口转发到公网。
 - 虚拟 Key 一人一把，泄露了就在 `server.api_keys` 里换掉；管理令牌同样。
 - 管理面 10008 与指标 9090 只绑回环，不要改配置暴露出去。
 - 局域网之外要用，走 SSH 隧道或 WireGuard。
 
-## 10. 注册入口
+## 9. 注册入口
 
 - 硅基流动 <https://cloud.siliconflow.cn/> —— 手机号注册
 - 智谱开放平台 <https://open.bigmodel.cn/> —— 手机号加实名

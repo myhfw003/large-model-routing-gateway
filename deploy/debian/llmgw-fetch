@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# llmgw 发行版下载器：查版本、下载、校验。
+#
+# install.sh 与 llmgw-update 都用它，避免两处各写一套下载逻辑。
+#
+# 用法：
+#   llmgw-fetch version [--source auto|gitee|github]
+#   llmgw-fetch download --dest <输出路径> [--source auto|gitee|github] [--version <版本>]
+#
+# 环境变量：
+#   LLMGW_REPO_GITHUB  默认 https://github.com/myhfw003/large-model-routing-gateway
+#   LLMGW_REPO_GITEE   默认 https://gitee.com/myhfw003/large-model-routing-gateway
+
+set -euo pipefail
+
+REPO_GITHUB="${LLMGW_REPO_GITHUB:-https://github.com/myhfw003/large-model-routing-gateway}"
+REPO_GITEE="${LLMGW_REPO_GITEE:-https://gitee.com/myhfw003/large-model-routing-gateway}"
+
+die() { echo "错误: $*" >&2; exit 1; }
+
+detect_platform() {
+  local os arch
+  os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+  case "${os}" in
+    linux) os=linux ;;
+    darwin) os=darwin ;;
+    *) die "不支持的系统 ${os}" ;;
+  esac
+  arch="$(uname -m)"
+  case "${arch}" in
+    x86_64|amd64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) die "不支持的架构 ${arch}" ;;
+  esac
+  echo "${os}_${arch}"
+}
+
+# probe_url 测一个地址的响应耗时，失败返回 999。
+probe_url() {
+  curl -s -o /dev/null -m 6 -w "%{time_total}" "$1" 2>/dev/null || echo "999"
+}
+
+# pick_source 选源：auto 时谁快用谁。国内访问 GitHub 慢或不通，会自动落到 Gitee。
+pick_source() {
+  local want="${1:-auto}"
+  if [[ "${want}" != "auto" ]]; then
+    echo "${want}"
+    return
+  fi
+  local t_gh t_gitee
+  t_gh="$(probe_url "https://api.github.com/repos/${REPO_GITHUB#https://github.com/}/releases/latest")"
+  t_gitee="$(probe_url "https://gitee.com/api/v5/repos/${REPO_GITEE#https://gitee.com/}/releases/latest")"
+  if [[ "${t_gh}" != "999" && "${t_gitee}" != "999" ]]; then
+    if [[ "$(printf '%s\n%s\n' "${t_gh}" "${t_gitee}" | sort -g | head -1)" == "${t_gh}" ]]; then
+      echo "github"
+    else
+      echo "gitee"
+    fi
+  elif [[ "${t_gh}" != "999" ]]; then
+    echo "github"
+  else
+    echo "gitee"
+  fi
+}
+
+latest_version() {
+  local src="$1"
+  case "${src}" in
+    github)
+      curl -fsS -m 15 "https://api.github.com/repos/${REPO_GITHUB#https://github.com/}/releases/latest" \
+        | python3 -I -c 'import json,sys
+try:
+    d=json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+v=d.get("tag_name") if isinstance(d,dict) else None
+print(v.lstrip("v") if isinstance(v,str) else "")' 2>/dev/null || true
+      ;;
+    gitee)
+      curl -fsS -m 15 "https://gitee.com/api/v5/repos/${REPO_GITEE#https://gitee.com/}/releases/latest" \
+        | python3 -I -c 'import json,sys
+try:
+    d=json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+v=d.get("tag_name") if isinstance(d,dict) else None
+print(v.lstrip("v") if isinstance(v,str) else "")' 2>/dev/null || true
+      ;;
+  esac
+}
+
+base_url() {
+  case "$1" in
+    github) echo "https://github.com/${REPO_GITHUB#https://github.com/}" ;;
+    gitee)  echo "https://gitee.com/${REPO_GITEE#https://gitee.com/}" ;;
+    *) die "未知源 $1" ;;
+  esac
+}
+
+# download_release 下载并校验某个源的发行版，产物放到 --dest。
+download_release() {
+  local src="$1" ver="$2" dest="$3" platform="$4"
+  local base url sums asset work
+  base="$(base_url "${src}")"
+  url="${base}/releases/download/v${ver}/llmgw_${ver}_${platform}.tar.gz"
+  sums="${base}/releases/download/v${ver}/llmgw_${ver}_checksums.txt"
+
+  work="$(mktemp -d)"
+  trap 'rm -rf "${work}"' RETURN
+
+  # 文件名必须与 checksums.txt 里记录的一致，sha256sum -c 才对得上。
+  asset="${work}/llmgw_${ver}_${platform}.tar.gz"
+
+  echo "==> 从 ${src} 下载 ${ver}（${platform}）" >&2
+  curl -fL --retry 2 -m 300 --progress-bar -o "${asset}" "${url}" || return 1
+  curl -fsSL -m 60 -o "${work}/checksums.txt" "${sums}" || return 1
+
+  echo "==> 校验 sha256" >&2
+  ( cd "${work}" && grep "llmgw_${ver}_${platform}.tar.gz" checksums.txt | sha256sum -c - ) || return 1
+
+  tar -xzf "${asset}" -C "${work}" || return 1
+  local bin="${work}/llmgw_${ver}_${platform}/llmgw"
+  [[ -x "${bin}" ]] || return 1
+  install -m 0755 "${bin}" "${dest}"
+  return 0
+}
+
+# --- 命令 -------------------------------------------------------------------
+cmd="${1:-}"
+shift || true
+
+SOURCE="auto"
+VERSION=""
+DEST=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --source) SOURCE="${2:-}"; shift 2 ;;
+    --version) VERSION="${2:-}"; shift 2 ;;
+    --dest) DEST="${2:-}"; shift 2 ;;
+    *) die "未知参数 $1" ;;
+  esac
+done
+
+case "${cmd}" in
+  version)
+    src="$(pick_source "${SOURCE}")"
+    ver="$(latest_version "${src}")"
+    if [[ -z "${ver}" ]]; then
+      # 这个源上没有发行版，换另一个源再试。
+      other="$([[ "${src}" == "gitee" ]] && echo github || echo gitee)"
+      ver="$(latest_version "${other}")"
+      [[ -n "${ver}" ]] || exit 1
+      src="${other}"
+    fi
+    echo "${ver}"
+    ;;
+  download)
+    [[ -n "${DEST}" ]] || die "download 需要 --dest"
+    platform="$(detect_platform)"
+    src="$(pick_source "${SOURCE}")"
+    ver="${VERSION}"
+    if [[ -z "${ver}" ]]; then
+      ver="$(latest_version "${src}")"
+      if [[ -z "${ver}" ]]; then
+        other="$([[ "${src}" == "gitee" ]] && echo github || echo gitee)"
+        ver="$(latest_version "${other}")"
+        if [[ -z "${ver}" ]]; then
+          die "两个源都没有可用发行版"
+        fi
+        src="${other}"
+      fi
+    fi
+    if ! download_release "${src}" "${ver}" "${DEST}" "${platform}"; then
+      other="$([[ "${src}" == "gitee" ]] && echo github || echo gitee)"
+      [[ "${other}" != "${src}" ]] || exit 1
+      echo "==> ${src} 下载失败，改试 ${other}" >&2
+      download_release "${other}" "${ver}" "${DEST}" "${platform}" || exit 1
+    fi
+    ;;
+  *)
+    die "用法: llmgw-fetch version|download [选项]"
+    ;;
+esac

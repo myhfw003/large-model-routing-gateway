@@ -255,11 +255,15 @@ make deploy    # make install + systemctl --user restart，并打印新版本号
 状态在 `/var/lib/llmgw`，日志在 `/var/log/llmgw`，没有任何东西落在家目录里。
 
 Debian 12/13 有一键安装脚本（[`deploy/debian/install.sh`](deploy/debian/install.sh)），
-做四件事：建系统用户与目录、装二进制、铺配置与密钥、注册 systemd 服务：
+一条命令就能装上：从发行版下载二进制（自动选源：国内 Gitee、国外 GitHub），
+校验 sha256，然后建系统用户与目录、装二进制、铺配置与密钥、注册 systemd 服务：
 
 ```bash
-sudo ./deploy/debian/install.sh /path/to/llmgw      # 二进制从本机交叉编译或下载而来
-sudo ./deploy/debian/install.sh --from-source .     # 或者在本机从源码构建
+sudo ./deploy/debian/install.sh                          # 从发行版下载安装
+sudo ./deploy/debian/install.sh --source gitee           # 指定下载源
+sudo ./deploy/debian/install.sh --version 0.7.0          # 指定版本
+sudo ./deploy/debian/install.sh /path/to/llmgw           # 用现成的二进制
+sudo ./deploy/debian/install.sh --from-source .          # 在本机从源码构建
 ```
 
 装完的目录：

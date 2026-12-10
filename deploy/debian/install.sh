@@ -5,8 +5,12 @@
 # 幂等：重复执行只补齐缺的东西，不覆盖已有的配置与密钥。
 #
 # 用法：
-#   sudo ./install.sh /path/to/llmgw              # 二进制从本机交叉编译或下载而来
+#   sudo ./install.sh                              # 从发行版下载安装（自动选源：国内 Gitee、国外 GitHub）
+#   sudo ./install.sh --source gitee               # 指定下载源
+#   sudo ./install.sh --version 0.7.0              # 指定版本
+#   sudo ./install.sh /path/to/llmgw               # 用现成的二进制
 #   sudo ./install.sh --from-source /path/to/repo  # 在本机从源码构建
+#   sudo ./install.sh --upstream /path/to/up.yaml  # 用指定的上游配置（默认用包内的）
 #
 # 装完：
 #   systemctl status llmgw
@@ -38,6 +42,23 @@ gen_secret() {
   fi
 }
 
+# --- 0. 参数 ---------------------------------------------------------------
+SRC_BIN=""
+FROM_SOURCE=""
+SOURCE="auto"
+VERSION=""
+UPSTREAM_SRC=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --from-source) FROM_SOURCE="${2:-}"; shift 2 ;;
+    --source) SOURCE="${2:-}"; shift 2 ;;
+    --version) VERSION="${2:-}"; shift 2 ;;
+    --upstream) UPSTREAM_SRC="${2:-}"; shift 2 ;;
+    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+    *) SRC_BIN="$1"; shift ;;
+  esac
+done
+
 [[ $EUID -eq 0 ]] || die "需要 root 权限，请用 sudo 运行"
 
 # --- 1. 环境检查 -----------------------------------------------------------
@@ -64,16 +85,7 @@ install -d -m 0750 -o "${RUN_USER}" -g "${RUN_USER}" "${STATE_DIR}"
 install -d -m 0750 -o "${RUN_USER}" -g "${RUN_USER}" "${LOG_DIR}"
 
 # --- 3. 二进制 -------------------------------------------------------------
-SRC_BIN=""
-FROM_SOURCE=""
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --from-source) FROM_SOURCE="${2:-}"; shift 2 ;;
-    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
-    *) SRC_BIN="$1"; shift ;;
-  esac
-done
-
+# 参数在文件开头已解析完（--from-source / --source / --version / --upstream / 二进制路径）。
 if [[ -n "${FROM_SOURCE}" ]]; then
   info "从源码构建（${FROM_SOURCE}）"
   GO_BIN="$(command -v go || true)"
@@ -86,9 +98,17 @@ if [[ -n "${FROM_SOURCE}" ]]; then
   command -v git >/dev/null 2>&1 || die "从源码构建需要 git"
   ( cd "${FROM_SOURCE}" && CGO_ENABLED=0 "${GO_BIN}" build -trimpath -ldflags "-s -w" -o /tmp/llmgw-install ./cmd/llmgw )
   SRC_BIN="/tmp/llmgw-install"
+elif [[ -z "${SRC_BIN}" ]]; then
+  # 默认从发行版下载：自动选源（国内 Gitee、国外 GitHub），下载后校验 sha256。
+  info "从发行版下载安装（源：${SOURCE}）"
+  FETCH="${SCRIPT_DIR}/llmgw-fetch"
+  [[ -x "${FETCH}" ]] || die "缺少 ${FETCH}，无法下载安装"
+  fetch_args=(--source "${SOURCE}" --dest /tmp/llmgw-install)
+  [[ -n "${VERSION}" ]] && fetch_args+=(--version "${VERSION}")
+  "${FETCH}" download "${fetch_args[@]}" || die "下载发行版失败"
+  SRC_BIN="/tmp/llmgw-install"
 fi
 
-[[ -n "${SRC_BIN}" ]] || die "请给出 llmgw 二进制路径，或用 --from-source 指定源码仓库目录"
 [[ -f "${SRC_BIN}" ]] || die "找不到二进制 ${SRC_BIN}"
 
 if [[ "${SRC_BIN}" != "${BIN_DEST}" ]]; then
@@ -108,8 +128,14 @@ fi
 if [[ -f "${UPSTREAM_FILE}" ]]; then
   info "上游配置已存在，保留不覆盖：${UPSTREAM_FILE}"
 else
-  info "写入上游配置 ${UPSTREAM_FILE}"
-  install -m 0644 -o root -g root "${SCRIPT_DIR}/upstream.yaml" "${UPSTREAM_FILE}"
+  if [[ -n "${UPSTREAM_SRC}" ]]; then
+    [[ -f "${UPSTREAM_SRC}" ]] || die "找不到上游配置 ${UPSTREAM_SRC}"
+    info "写入上游配置 ${UPSTREAM_FILE}（来自 ${UPSTREAM_SRC}）"
+    install -m 0644 -o root -g root "${UPSTREAM_SRC}" "${UPSTREAM_FILE}"
+  else
+    info "写入上游配置 ${UPSTREAM_FILE}"
+    install -m 0644 -o root -g root "${SCRIPT_DIR}/upstream.yaml" "${UPSTREAM_FILE}"
+  fi
 fi
 
 if [[ -f "${ENV_FILE}" ]]; then
@@ -136,6 +162,7 @@ fi
 info "安装 systemd 单元"
 install -m 0644 -o root -g root "${SCRIPT_DIR}/llmgw.service" "${UNIT_FILE}"
 install -m 0755 -o root -g root "${SCRIPT_DIR}/llmgw-update" /usr/local/bin/llmgw-update
+install -m 0755 -o root -g root "${SCRIPT_DIR}/llmgw-fetch" /usr/local/bin/llmgw-fetch
 systemctl daemon-reload
 systemctl enable llmgw >/dev/null
 systemctl restart llmgw

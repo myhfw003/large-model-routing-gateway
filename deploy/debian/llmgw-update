@@ -6,7 +6,7 @@
 #   llmgw-update --source gitee     强制走 Gitee
 #   llmgw-update --source github    强制走 GitHub
 #   llmgw-update --from-source      从源码仓库拉最新提交重新构建（需要 Go）
-#   llmgw-update --version 0.6.1    指定版本（发行版路径）
+#   llmgw-update --version 0.7.0    指定版本（发行版路径）
 #   llmgw-update --ref v0.7.0       指定分支或 tag（源码路径）
 #
 # 流程：下载发行版（或源码构建）→ 校验 → 备份旧二进制 → 安装 → 重启服务 →
@@ -42,7 +42,7 @@ while [[ $# -gt 0 ]]; do
     --version) VERSION="${2:-}"; shift 2 ;;
     --ref) REF="${2:-}"; shift 2 ;;
     --from-source) FROM_SOURCE=1; shift ;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
     *) die "未知参数 $1" ;;
   esac
 done
@@ -52,94 +52,12 @@ done
 WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK}"' EXIT
 
-# --- 平台与产物名 ----------------------------------------------------------
-detect_platform() {
-  local os arch
-  os="$(uname -s | tr '[:upper:]' '[:lower:]')"
-  case "${os}" in
-    linux) os=linux ;;
-    darwin) os=darwin ;;
-    *) die "不支持的系统 ${os}，请用源码构建" ;;
-  esac
-  arch="$(uname -m)"
-  case "${arch}" in
-    x86_64|amd64) arch=amd64 ;;
-    aarch64|arm64) arch=arm64 ;;
-    *) die "不支持的架构 ${arch}，请用源码构建" ;;
-  esac
-  echo "${os}_${arch}"
-}
-
-# --- 源探测 ----------------------------------------------------------------
-# GitHub 在国内常常连不上或者很慢，所以按「谁快用谁」的思路自动选源。
-probe_url() {
-  curl -s -o /dev/null -m 6 -w "%{time_total}" "$1" 2>/dev/null || echo "999"
-}
-
-pick_source() {
-  if [[ "${SOURCE}" != "auto" ]]; then
-    echo "${SOURCE}"
-    return
-  fi
-  local t_gh t_gitee
-  t_gh="$(probe_url "https://api.github.com/repos/${REPO_GITHUB#https://github.com/}/releases/latest")"
-  t_gitee="$(probe_url "https://gitee.com/api/v5/repos/${REPO_GITEE#https://gitee.com/}/releases/latest")"
-  info "探测结果：GitHub ${t_gh}s，Gitee ${t_gitee}s"
-  if [[ "${t_gh}" != "999" && ("${t_gitee}" == "999" || "$(printf '%s\n%s\n' "${t_gh}" "${t_gitee}" | sort -g | head -1)" == "${t_gh}") ]]; then
-    echo "github"
-  else
-    echo "gitee"
-  fi
-}
-
-# --- 版本查询 --------------------------------------------------------------
-latest_version_from_github() {
-  curl -fsS -m 15 "https://api.github.com/repos/${REPO_GITHUB#https://github.com/}/releases/latest" \
-    | python3 -I -c 'import json,sys
-try:
-    d=json.load(sys.stdin)
-except Exception:
-    sys.exit(0)
-v=d.get("tag_name") if isinstance(d,dict) else None
-print(v.lstrip("v") if isinstance(v,str) else "")' 2>/dev/null || true
-}
-
-latest_version_from_gitee() {
-  curl -fsS -m 15 "https://gitee.com/api/v5/repos/${REPO_GITEE#https://gitee.com/}/releases/latest" \
-    | python3 -I -c 'import json,sys
-try:
-    d=json.load(sys.stdin)
-except Exception:
-    sys.exit(0)
-v=d.get("tag_name") if isinstance(d,dict) else None
-print(v.lstrip("v") if isinstance(v,str) else "")' 2>/dev/null || true
-}
-
-# --- 下载与校验 ------------------------------------------------------------
-download_release() {
-  local src="$1" ver="$2"
-  local base url asset sums
-  case "${src}" in
-    github) base="https://github.com/${REPO_GITHUB#https://github.com/}" ;;
-    gitee)  base="https://gitee.com/${REPO_GITEE#https://gitee.com/}" ;;
-    *) die "未知源 ${src}" ;;
-  esac
-  url="${base}/releases/download/v${ver}/llmgw_${ver}_${PLATFORM}.tar.gz"
-  sums="${base}/releases/download/v${ver}/llmgw_${ver}_checksums.txt"
-  asset="${WORK}/llmgw_${ver}_${PLATFORM}.tar.gz"
-
-  info "下载 ${url}"
-  curl -fL --retry 2 -m 300 -o "${asset}" "${url}" || return 1
-  curl -fsSL -m 60 -o "${WORK}/checksums.txt" "${sums}" || return 1
-
-  info "校验 sha256"
-  ( cd "${WORK}" && grep "llmgw_${ver}_${PLATFORM}.tar.gz" checksums.txt | sha256sum -c - ) || return 1
-
-  tar -xzf "${asset}" -C "${WORK}" || return 1
-  local bin="${WORK}/llmgw_${ver}_${PLATFORM}/llmgw"
-  [[ -x "${bin}" ]] || return 1
-  cp "${bin}" "${WORK}/llmgw.new"
-  return 0
+# 下载器：与 install.sh 共用同一套「查版本、下载、校验」逻辑。
+fetch_script() {
+  for c in /usr/local/bin/llmgw-fetch "$(dirname "${BASH_SOURCE[0]}")/llmgw-fetch"; do
+    [[ -x "$c" ]] && { echo "$c"; return 0; }
+  done
+  return 1
 }
 
 # --- 从源码构建 ------------------------------------------------------------
@@ -173,15 +91,14 @@ build_from_source() {
 
 # --- 安装、重启、健康检查、回滚 --------------------------------------------
 health_check() {
-  local i port host
+  local i port
   systemctl is-active --quiet "${SERVICE}" || return 1
   # 端口从配置文件里取，取不到就只看进程状态。
   port="$(grep -E '^[[:space:]]*addr:' "${CONFIG}" 2>/dev/null | head -1 | sed -E 's/.*"([^"]+)".*/\1/' | awk -F: '{print $NF}')"
   [[ -n "${port}" ]] || return 0
-  host="127.0.0.1"
   for i in 1 2 3 4 5 6 7 8 9 10; do
     # 401/403 也算活着——说明服务在监听，只是没带对凭据。
-    code="$(curl -s -o /dev/null -m 3 -w '%{http_code}' "http://${host}:${port}/v1/models" 2>/dev/null || echo 000)"
+    code="$(curl -s -o /dev/null -m 3 -w '%{http_code}' "http://127.0.0.1:${port}/v1/models" 2>/dev/null || echo 000)"
     if [[ "${code}" != "000" && "${code}" != "500" && "${code}" != "502" && "${code}" != "503" ]]; then
       return 0
     fi
@@ -213,32 +130,17 @@ install_and_restart() {
 }
 
 # --- 主流程 ----------------------------------------------------------------
-PLATFORM="$(detect_platform)"
-
 if [[ "${FROM_SOURCE}" -eq 1 ]]; then
   build_from_source
   install_and_restart
   exit 0
 fi
 
-src="$(pick_source)"
-info "使用源：${src}"
-
-ver="${VERSION}"
-if [[ -z "${ver}" ]]; then
-  case "${src}" in
-    github) ver="$(latest_version_from_github)" ;;
-    gitee)  ver="$(latest_version_from_gitee)" ;;
-  esac
-  if [[ -z "${ver}" ]]; then
-    echo "该源上没有可用的发行版（GitHub 目前尚未发布发行版，Gitee 上有）。" >&2
-    echo "可以改用源码更新：llmgw-update --from-source" >&2
-    exit 1
-  fi
-fi
-info "目标版本：${ver}"
-
-if ! download_release "${src}" "${ver}"; then
+FETCH="$(fetch_script)" || die "找不到 llmgw-fetch（与本脚本同目录或 /usr/local/bin）"
+info "使用源：${SOURCE}"
+args=(--source "${SOURCE}" --dest "${WORK}/llmgw.new")
+[[ -n "${VERSION}" ]] && args+=(--version "${VERSION}")
+if ! "${FETCH}" download "${args[@]}"; then
   echo "发行版下载失败，改用源码构建" >&2
   build_from_source
 fi
