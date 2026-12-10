@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -625,7 +626,9 @@ func printSnippet(c *adminClient, name string) error {
 	if err != nil {
 		return err
 	}
-	origin := "http://" + addr
+	// 监听地址可能是 0.0.0.0（绑所有网卡），那不是能拿去访问的地址。
+	// 片段是给本机客户端用的，换成 127.0.0.1；局域网里的其它机器换成实际 IP。
+	origin := "http://" + clientReachableAddr(addr)
 	switch name {
 	case "claude-code":
 		fmt.Printf(`export ANTHROPIC_BASE_URL=%s
@@ -1027,4 +1030,20 @@ func orNone(s string) string {
 		return "-"
 	}
 	return s
+}
+
+// clientReachableAddr 把监听地址换成客户端能用的地址。
+//
+// 绑 0.0.0.0 或空 host 时表示「所有网卡」，但把 0.0.0.0 写进客户端配置是不行的
+// （连过去没有意义），所以换成 127.0.0.1。
+func clientReachableAddr(addr string) string {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return addr
+	}
+	switch strings.ToLower(host) {
+	case "", "0.0.0.0", "::", "[::]":
+		return net.JoinHostPort("127.0.0.1", port)
+	}
+	return addr
 }
