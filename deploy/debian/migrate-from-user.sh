@@ -209,44 +209,16 @@ info "系统级服务已启动"
 # --- 6. 更新客户端配置里的端口 ---------------------------------------------
 # 业务口从 10008 变成 10007，客户端里的 base_url 要跟着改。
 # 涉及两处：~/.claude/settings.json 与 cc-switch 的 ~/.claude/profiles/*.json
+#
+# 用 sed 而不是 python3：root 环境未必装了 python3，而这里只需要把 URL 里的
+# 端口号换掉，sed 一行就够，也不用管 JSON 格式。
 for SETTINGS in "${OLD_HOME}/.claude/settings.json" "${OLD_HOME}/.claude/profiles/"*.json; do
   [[ -f "${SETTINGS}" ]] || continue
-  info "更新 ${SETTINGS} 里的网关地址端口"
-  python3 - "$SETTINGS" <<'PYEOF'
-import json, sys
-
-path = sys.argv[1]
-with open(path, encoding="utf-8") as f:
-    try:
-        data = json.load(f)
-    except Exception as e:
-        print(f"  解析失败，未改动: {e}")
-        sys.exit(0)
-
-changed = False
-
-
-def fix(obj):
-    """递归替换 :10008 -> :10007。"""
-    global changed
-    if isinstance(obj, dict):
-        for k, v in list(obj.items()):
-            if isinstance(v, str) and ":10008" in v:
-                obj[k] = v.replace(":10008", ":10007")
-                print(f"  {k}: {v} -> {obj[k]}")
-                changed = True
-            else:
-                fix(v)
-    elif isinstance(obj, list):
-        for item in obj:
-            fix(item)
-
-
-fix(data)
-if changed:
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-PYEOF
+  if grep -q ':10008' "${SETTINGS}"; then
+    info "更新 ${SETTINGS} 里的网关地址端口（10008 -> 10007）"
+    sed -i 's/:10008/:10007/g' "${SETTINGS}"
+    grep -o '"ANTHROPIC_BASE_URL": "[^"]*"' "${SETTINGS}" 2>/dev/null | sed 's/^/  /' || true
+  fi
 done
 
 cat <<EOF
