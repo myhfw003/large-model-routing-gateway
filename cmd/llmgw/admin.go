@@ -147,6 +147,7 @@ func cmdStatus(args []string) error {
 	var st struct {
 		Version       string  `json:"version"`
 		UptimeSeconds int     `json:"uptime_seconds"`
+		UsageDropped  int64   `json:"usage_dropped"`
 		RoutingMode   string  `json:"routing_mode"`
 		Alpha         float64 `json:"alpha"`
 		Models        struct {
@@ -191,6 +192,11 @@ func cmdStatus(args []string) error {
 		fmt.Printf("额度: mode=%s，%d 个套餐（详情用 llmgw quota status）\n", st.Quota.Mode, len(st.Quota.Plans))
 	} else {
 		fmt.Printf("额度: available=false，%s\n", st.Quota.Detail)
+	}
+	// 用量明细丢了才提示：数字不为 0 说明写入跟不上请求量，
+	// 看板上的调用数与 token 数都会偏小，需要人介入。
+	if st.UsageDropped > 0 {
+		fmt.Printf("用量明细: 队列满已丢弃 %d 条记录（写入跟不上请求量，看板数据会偏小）\n", st.UsageDropped)
 	}
 	printBypass(st.Bypass)
 	return nil
@@ -677,6 +683,10 @@ export ANTHROPIC_DEFAULT_OPUS_MODEL=auto
 export ANTHROPIC_DEFAULT_HAIKU_MODEL=auto:cheap
 `, origin)
 	case "codex":
+		// env_key 要与 server.api_keys 里 codex 那一项的 env 一致：
+		// 多 Key 配置下写死 GATEWAY_API_KEY 会让 Codex 的流量归到别的 Key 上
+		// （限流与归因错位），只设了 GW_KEY_CODEX 时还会直接 401。
+		envKey := keyEnvFor(c, "codex", "GATEWAY_API_KEY")
 		fmt.Printf(`# ~/.codex/config.toml（顶层字段必须写在所有 [表] 之前）
 model = "auto"
 model_provider = "gateway"
@@ -684,9 +694,9 @@ model_provider = "gateway"
 [model_providers.gateway]
 name = "llmgw"
 base_url = "%s/v1"
-env_key = "GATEWAY_API_KEY"
+env_key = "%s"
 wire_api = "responses"
-`, origin)
+`, origin, envKey)
 	case "workbuddy":
 		fmt.Printf(`WorkBuddy「添加模型」→ 自定义供应商（仅支持 OpenAI 兼容）:
   base_url: %s/v1
@@ -701,6 +711,30 @@ wire_api = "responses"
 `, origin)
 	}
 	return nil
+}
+
+// keyEnvFor 返回 server.api_keys 里指定名字那把虚拟 Key 的环境变量名。
+// 查不到（或管理面不可达）时退回 fallback，保证片段仍然可用。
+func keyEnvFor(c *adminClient, name, fallback string) string {
+	data, err := c.do(http.MethodGet, "/admin/keys", nil)
+	if err != nil {
+		return fallback
+	}
+	var resp struct {
+		Keys []struct {
+			Name string `json:"name"`
+			Env  string `json:"env"`
+		} `json:"keys"`
+	}
+	if json.Unmarshal(data, &resp) != nil {
+		return fallback
+	}
+	for _, k := range resp.Keys {
+		if k.Name == name && k.Env != "" {
+			return k.Env
+		}
+	}
+	return fallback
 }
 
 func getConfigValue(c *adminClient, path string) (string, error) {
@@ -763,16 +797,30 @@ func cmdDecision(args []string) error {
 		return &exitError{Code: 1, Msg: err.Error()}
 	}
 	for _, d := range resp.Decisions {
-		line := fmt.Sprintf("%s %-12s %-10s %s→%s/%s status=%s in=%d out=%d cost=%.4f",
+		line := fmt.Sprintf("%s %-12s %-9s %s→%s/%s in=%d out=%d cost=%.4f",
 			d.TS.Format("15:04:05"), orNone(d.Agent), d.Status,
 			d.RequestedModel, d.Decision.Provider, d.Decision.Model,
-			d.Status, d.InputTokens, d.OutputTokens, d.Cost)
+			d.InputTokens, d.OutputTokens, d.Cost)
 		if d.Error != "" {
 			line += " err=" + d.Error
 		}
 		fmt.Println(line)
+		// 选型原因才是用户看这条日志最想知道的东西（为什么给我这个模型），
+		// 默认视图要给出，不能藏在 --json 里。缩进一行，避免挤掉主行。
+		if d.Decision.Reason != "" {
+			fmt.Println("    " + shortenRunes(d.Decision.Reason, 100))
+		}
 	}
 	return nil
+}
+
+// shortenRunes 按字符数截断，避免把中文截成半个字。
+func shortenRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "…"
 }
 
 // usagePeriodRow 是周期汇总的一行：周期 + 与汇总视图相同的指标列。

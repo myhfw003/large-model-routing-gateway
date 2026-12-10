@@ -3,7 +3,9 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/rand"
 	_ "embed"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -47,6 +49,18 @@ type initOptions struct {
 }
 
 var namePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
+
+// genGatewayKey 生成随机虚拟 Key（16 字节，十六进制 32 位）。
+//
+// 与 install.sh 生成网关虚拟 Key 的做法一致：它是客户端访问网关用的凭据，
+// 不对应任何上游平台账号，自己随机一把最省事。
+func genGatewayKey() (string, error) {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
 
 func cmdInit(args []string) error {
 	return runInit(args, os.Stdin, os.Stdout)
@@ -328,6 +342,15 @@ func printInitSummary(out io.Writer, opt *initOptions, cfg *config.Config, path 
 		state := "未设置"
 		if os.Getenv(e.name) != "" {
 			state = "已设置"
+		}
+		// 网关虚拟 Key 由网关自己生成并打印出来：它不是上游厂商的凭据，
+		// 不需要用户去任何平台注册。没有它服务起不来（server.allow_anonymous 默认 false），
+		// 让人自己编一个反而是多余的步骤。
+		if e.name == opt.GatewayKeyEnv && os.Getenv(e.name) == "" {
+			if key, err := genGatewayKey(); err == nil {
+				fmt.Fprintf(out, "  export %s=%s    # 已生成，直接用这串\n", e.name, key)
+				continue
+			}
 		}
 		fmt.Fprintf(out, "  export %s=<%s>    # %s\n", e.name, e.desc, state)
 	}

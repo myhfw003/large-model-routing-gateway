@@ -212,3 +212,43 @@ func min(a, b int) int {
 	}
 	return b
 }
+
+// init 生成的输出里要直接给出一把可用的网关虚拟 Key：
+// 它不是上游凭据，是网关自己发的，让用户自己编一把纯属多余步骤。
+func TestInitPrintsGeneratedGatewayKey(t *testing.T) {
+	t.Setenv("GATEWAY_API_KEY", "")
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	out, err := runInitForTest(t, "--no-input", "--provider", "deepseek", "-o", path)
+	if err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	line := ""
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Contains(l, "export GATEWAY_API_KEY=") {
+			line = l
+			break
+		}
+	}
+	if line == "" {
+		t.Fatalf("输出里没有 GATEWAY_API_KEY 行:\n%s", out)
+	}
+	key := strings.TrimSpace(strings.SplitN(strings.SplitN(line, "GATEWAY_API_KEY=", 2)[1], " ", 2)[0])
+	if len(key) != 32 {
+		t.Fatalf("生成的虚拟 Key 长度 = %d，期望 32（%q）", len(key), line)
+	}
+	if strings.Contains(key, "<") {
+		t.Fatalf("仍是占位符而不是真 Key: %q", line)
+	}
+
+	// 用户已显式设置时不能覆盖成随机值，否则会把现有客户端凭据弄丢。
+	t.Setenv("GATEWAY_API_KEY", "user-provided-key")
+	out2, err := runInitForTest(t, "--no-input", "--provider", "deepseek", "-o", filepath.Join(t.TempDir(), "c2.yaml"))
+	if err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	for _, l := range strings.Split(out2, "\n") {
+		if strings.Contains(l, "export GATEWAY_API_KEY=") && strings.Contains(l, "已生成") {
+			t.Fatalf("用户已设置 Key 时不应再生成一把:\n%s", l)
+		}
+	}
+}

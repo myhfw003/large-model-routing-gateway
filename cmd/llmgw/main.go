@@ -200,7 +200,7 @@ func cmdServe(args []string) error {
 	prom := metrics.New()
 	startMetricsServer(ctx, cfg.Telemetry.MetricsAddr, prom, quotaManager, breaker)
 	var responseStore responses.Store = responses.NewMemoryStore()
-	var l1Cache cache.Cache = cache.NewMemory()
+	var l1Cache cache.Cache = cache.NewMemory(cfg.Cache.L1Exact.MaxEntries, cfg.Cache.L1Exact.MaxBytes)
 	// 延迟任务队列与额度后端共用 Redis；未配置 Redis 时退回进程内存储，
 	// 重启会丢失排队任务（与额度在途预扣同样的限制，§12）。
 	var taskStore tasks.Store = tasks.NewMemoryStore()
@@ -249,6 +249,9 @@ func cmdServe(args []string) error {
 	}
 
 	for _, w := range append(keyWarnings, providerWarnings...) {
+		log.Printf("告警: %s", w)
+	}
+	for _, w := range inertConfigWarnings(cfg) {
 		log.Printf("告警: %s", w)
 	}
 	logStartup(cfg, keys, *cfgPath)
@@ -493,6 +496,9 @@ func cmdDoctor(args []string) error {
 	cfg, err := loadConfig(*cfgPath)
 	if err != nil {
 		add("配置", false, err.Error())
+	} else if len(cfg.Models) == 0 && len(*upstreamPaths) > 0 {
+		// 两文件部署下模型池在上游配置里，基线 0 个模型是正常的。
+		add("配置", true, "已加载主配置（模型池在上游配置里，见合并配置）")
 	} else {
 		add("配置", true, fmt.Sprintf("已加载 %d 个模型", len(cfg.Models)))
 	}
@@ -514,6 +520,10 @@ func cmdDoctor(args []string) error {
 		// 合并后的模型数才是真实生效的模型池。
 		if full, ferr := loadFullConfig(*cfgPath, *upstreamPaths); ferr == nil {
 			add("合并配置", true, fmt.Sprintf("主配置 ⊕ 上游配置共 %d 个模型", len(full.Models)))
+			// 虚拟 Key 与上游密钥都定义在主配置里，但厂商与模型在上游文件里，
+			// 后面必须按合并后的配置检查——只看基线会在两文件部署下给出假 OK
+			// （基线没有 providers，逐项检查自然无告警）。
+			cfg = full
 		} else {
 			add("合并配置", false, ferr.Error())
 		}
@@ -651,4 +661,29 @@ func (p *pathList) String() string { return strings.Join(*p, ",") }
 func (p *pathList) Set(v string) error {
 	*p = append(*p, v)
 	return nil
+}
+
+// inertConfigWarnings 对「配置里有、代码里没接」的字段给出告警。
+//
+// 这几项在结构体、默认值、示例配置里都存在，用户改了却没有任何效果，
+// 属于最难自查的一类问题（看起来配了，行为不变）。在接入实现之前，
+// 至少要在启动时说清楚，别让人以为是调参没到火候。
+func inertConfigWarnings(cfg *config.Config) []string {
+	var out []string
+	if cfg.Server.MaxConcurrentStreams != 64 {
+		out = append(out, "server.max_concurrent_streams 当前未生效（实际并发上限由 isolation.limits.global.concurrent 控制）")
+	}
+	if !cfg.Isolation.CacheKeyIncludeClient {
+		out = append(out, "isolation.cache_key_include_client 当前未生效（缓存键始终包含客户端标识）")
+	}
+	if cfg.Isolation.ResponseStateNamespace != "" && cfg.Isolation.ResponseStateNamespace != "client" {
+		out = append(out, fmt.Sprintf("isolation.response_state_namespace=%q 当前未生效（会话状态始终按客户端隔离）", cfg.Isolation.ResponseStateNamespace))
+	}
+	if !cfg.Cache.StablePrefix {
+		out = append(out, "cache.stable_prefix 当前未生效（稳定前缀校验始终开启）")
+	}
+	if cfg.UI.UIEnabled() && !cfg.UI.UIReadOnly() {
+		out = append(out, "ui.read_only=false 当前未生效（看板只提供只读接口，暂不支持配置写入）")
+	}
+	return out
 }
