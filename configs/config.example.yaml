@@ -191,7 +191,10 @@ routing:
                                      # payg 要求厂商配置 payg_key_env，且订阅模型在 pricing 下有按量价格
 
 cache:
-  l1_exact: { enabled: true, ttl: 24h }
+  # max_entries / max_bytes 给进程内缓存兜上界：缓存键按整条请求生成，
+  # 低命中率时几乎每个请求都是新键，不设上限进程长跑内存只涨不降。
+  # 走 Redis 后端时这两项不生效。
+  l1_exact: { enabled: true, ttl: 24h, max_entries: 1024, max_bytes: 268435456 }
   l2_semantic: { enabled: false, threshold: 0.90 }   # P2 开启
   stable_prefix: true                                 # 禁止重排 / 注入随机前缀
 
@@ -213,7 +216,7 @@ telemetry:
   shadow_store_content: true                          # false 时只记元数据与 prompt_hash，不落原文
   shadow_max_concurrent: 2                            # 并发影子调用上限，防止挤占上游配额
   shadow_timeout: 120s                                # 单次影子调用与等待主请求结果的超时
-  metrics_addr: ":9090"
+  metrics_addr: "127.0.0.1:9090"
   usage_db: "data/usage.db"                          # SQLite 用量明细；留空则关闭
   usage_retention: 0                                 # 保留期，如 720h；0 = 永久保留
   # 日志轮转与保留：作用于决策日志、影子日志、管理审计日志三处 JSONL。

@@ -18,28 +18,53 @@ type Upstream struct {
 	BaseURL  string
 	APIKey   string
 	Model    string
+	// Timeout 是 providers.<name>.timeout，非流式调用整次受它约束；
+	// 流式调用只在「等响应头」阶段受约束，长连接本身不设上限。
+	// 0 表示不设超时（保持旧行为）。
+	Timeout time.Duration
 }
+
+// 连接与响应头超时。上游黑洞（TCP 连上但不回响应头）会永久占住并发槽，
+// 必须有一层兜底；这些值只影响「还没开始传数据」的阶段，不影响长连接。
+const (
+	streamHeaderWait = 60 * time.Second // 流式：等响应头的上限
+	maxResponseBytes = 32 << 20         // 非流式响应体上限 32 MiB
+)
 
 // Registry 持有厂商配置与密钥解析器。密钥只在内存中，不落盘、不写日志。
 // 配置快照可整体替换，支持 SIGHUP 热加载。
 type Registry struct {
-	cfg    atomic.Pointer[config.Config]
-	getenv func(string) string
-	client *http.Client
+	cfg          atomic.Pointer[config.Config]
+	getenv       func(string) string
+	client       *http.Client
+	streamClient *http.Client
+}
+
+// newBaseTransport 基于 DefaultTransport 复制一份，保留它自带的拨号超时
+// （30s）与 TLS 握手超时（10s）。零值 Transport 这两个超时都是 0（永不超时）。
+func newBaseTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	// 保持 HTTP/1.1：原实现是自定义 Transport，未开启 h2 升级，不引入行为变化。
+	t.ForceAttemptHTTP2 = false
+	t.MaxIdleConns = 128
+	// 与 isolation.limits.global.concurrent 同量级：空闲连接槽少于并发上限时，
+	// 超出部分的请求每次都要重新 TCP+TLS 握手。
+	t.MaxIdleConnsPerHost = 64
+	t.IdleConnTimeout = 90 * time.Second
+	return t
 }
 
 // NewRegistry 按配置创建注册表，并返回密钥缺失之类的启动告警。
 func NewRegistry(cfg *config.Config, getenv func(string) string) (*Registry, []string) {
+	base := newBaseTransport()
+	stream := base.Clone()
+	// 流式只在响应头阶段设上限：拿到响应头即开始推送，长连接不受影响。
+	stream.ResponseHeaderTimeout = streamHeaderWait
 	r := &Registry{
 		getenv: getenv,
-		client: &http.Client{
-			// 不设全局超时：SSE 长连接需要由 context 控制。
-			Transport: &http.Transport{
-				MaxIdleConns:        100,
-				MaxIdleConnsPerHost: 20,
-				IdleConnTimeout:     90 * time.Second,
-			},
-		},
+		// 不设 Client.Timeout：SSE 长连接需要由 context 控制。
+		client:       &http.Client{Transport: base},
+		streamClient: &http.Client{Transport: stream},
 	}
 	r.cfg.Store(cfg)
 	return r, warningsFor(cfg, getenv)
@@ -79,6 +104,7 @@ func (r *Registry) UpstreamFor(m config.ModelConfig, preferSubscription bool) (*
 		BaseURL:  strings.TrimRight(p.BaseURL, "/"),
 		APIKey:   key,
 		Model:    m.ID,
+		Timeout:  p.Timeout.Std(),
 	}, nil
 }
 

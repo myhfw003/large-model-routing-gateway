@@ -70,9 +70,15 @@ func (r *Registry) Chat(ctx context.Context, up *Upstream, req *ir.Request) (*ir
 	}
 	defer body.Close()
 
+	// 上游异常或被劫持时可能回一个超大响应体，不设上限会把内存打爆。
+	// 多读 1 字节用于判断是否真的超限（Json 解码正常结束时不会读到上限）。
+	limited := &io.LimitedReader{R: body, N: maxResponseBytes + 1}
 	var out responseJSON
-	if err := json.NewDecoder(body).Decode(&out); err != nil {
+	if err := json.NewDecoder(limited).Decode(&out); err != nil {
 		return nil, fmt.Errorf("解析上游响应: %w", err)
+	}
+	if limited.N <= 0 {
+		return nil, fmt.Errorf("上游响应超过 %d MiB 上限", maxResponseBytes>>20)
 	}
 	if len(out.Choices) == 0 {
 		return nil, fmt.Errorf("上游响应没有 choices")
@@ -111,6 +117,10 @@ func (r *Registry) ChatStream(ctx context.Context, up *Upstream, req *ir.Request
 
 		var data strings.Builder
 		finish := ""
+		// sawDone 记录是否收到过 [DONE]：上一上游在传输中途「正常」关闭连接
+		// （HTTP 完整但 SSE 没有结束标记）时，EOF 与正常结束无法区分，
+		// 不检查就会把截断的回复当成功交给客户端。
+		sawDone := false
 
 		dispatch := func(payload string) bool {
 			payload = strings.TrimSpace(payload)
@@ -118,6 +128,7 @@ func (r *Registry) ChatStream(ctx context.Context, up *Upstream, req *ir.Request
 				return true
 			}
 			if payload == "[DONE]" {
+				sawDone = true
 				return false
 			}
 			var chunk streamResponseJSON
@@ -193,6 +204,12 @@ func (r *Registry) ChatStream(ctx context.Context, up *Upstream, req *ir.Request
 			return
 		}
 	finished:
+		// 既没有结束标记也没有 finish_reason，说明流被上游/代理掐断了，
+		// 补一个 stop 会把它伪装成完整回复。客户端主动取消时不算异常。
+		if !sawDone && finish == "" && ctx.Err() == nil {
+			send(ir.Event{Kind: ir.EventError, Err: errors.New("上游流在结束标记 [DONE] 之前中断，回复可能被截断")})
+			return
+		}
 		if finish == "" {
 			finish = ir.FinishStop
 		}
@@ -207,8 +224,23 @@ func (r *Registry) post(ctx context.Context, up *Upstream, req *ir.Request, stre
 	if err != nil {
 		return nil, err
 	}
+
+	// 非流式调用整次受 providers.<name>.timeout 约束：这个配置项一直存在，
+	// 但此前没有任何代码使用它，上游不回包时请求会一直挂着。
+	// 流式的长连接不能设整体超时，只靠 streamClient 的响应头超时兜底。
+	var cancel context.CancelFunc
+	if !stream && up.Timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, up.Timeout)
+	}
+	release := func() {
+		if cancel != nil {
+			cancel()
+		}
+	}
+
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, up.BaseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
+		release()
 		return nil, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
@@ -216,12 +248,18 @@ func (r *Registry) post(ctx context.Context, up *Upstream, req *ir.Request, stre
 	httpReq.Header.Set("Accept", "text/event-stream, application/json")
 	// 注意：X-GW-* 是网关控制头，绝不转发上游（§5.7）。
 
-	resp, err := r.client.Do(httpReq)
+	client := r.client
+	if stream {
+		client = r.streamClient
+	}
+	resp, err := client.Do(httpReq)
 	if err != nil {
+		release()
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()
+		defer release()
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		return nil, &UpstreamError{
 			Status:     resp.StatusCode,
@@ -229,7 +267,23 @@ func (r *Registry) post(ctx context.Context, up *Upstream, req *ir.Request, stre
 			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
 		}
 	}
+	if cancel != nil {
+		// 超时要覆盖到响应体的读取结束（Chat 边读边解），所以把 cancel 挂在 Close 上。
+		return &cancelOnClose{ReadCloser: resp.Body, cancel: cancel}, nil
+	}
 	return resp.Body, nil
+}
+
+// cancelOnClose 在 Close 时释放上层 context，避免超时计时器泄漏。
+type cancelOnClose struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnClose) Close() error {
+	err := c.ReadCloser.Close()
+	c.cancel()
+	return err
 }
 
 func parseRetryAfter(v string) time.Duration {

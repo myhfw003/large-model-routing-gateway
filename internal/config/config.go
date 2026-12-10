@@ -354,9 +354,15 @@ type CacheConfig struct {
 }
 
 // L1Config 是精确缓存参数。
+//
+// MaxEntries / MaxBytes 给进程内缓存兜上界。缓存键包含整条规范化请求，
+// 几乎每个不同 prompt 都是新键，不设上限时低命中率场景下内存只增不减。
+// 走 Redis 后端时这两项不生效。
 type L1Config struct {
-	Enabled bool     `yaml:"enabled"`
-	TTL     Duration `yaml:"ttl"`
+	Enabled    bool     `yaml:"enabled"`
+	TTL        Duration `yaml:"ttl"`
+	MaxEntries int      `yaml:"max_entries"` // 条目数上限；0 = 默认 1024
+	MaxBytes   int64    `yaml:"max_bytes"`   // 响应体总字节上限；0 = 默认 256 MiB
 }
 
 // L2Config 是语义缓存参数。

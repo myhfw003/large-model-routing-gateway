@@ -136,6 +136,16 @@ func (c *Config) applyDefaults() {
 		c.Protocols.AnthropicMessages.Version = "2023-06-01"
 	}
 
+	if c.Cache.L1Exact.TTL == 0 {
+		c.Cache.L1Exact.TTL = Duration(24 * time.Hour)
+	}
+	if c.Cache.L1Exact.MaxEntries == 0 {
+		c.Cache.L1Exact.MaxEntries = 1024
+	}
+	if c.Cache.L1Exact.MaxBytes == 0 {
+		c.Cache.L1Exact.MaxBytes = 256 << 20 // 256 MiB
+	}
+
 	h := &c.Health
 	if h.FailureThreshold == 0 {
 		h.FailureThreshold = 5

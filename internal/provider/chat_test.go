@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/myhfw003/large-model-routing-gateway/internal/config"
 	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
@@ -306,5 +308,85 @@ func TestChatAssistantWithToolCallsAlwaysSendsReasoning(t *testing.T) {
 		if s, _ := rc.(string); s != "" {
 			t.Errorf("没有思考文本时应给空串，实际 %q", s)
 		}
+	}
+}
+
+// providers.<name>.timeout 必须真正生效：上游收下请求却不回包时，
+// 非流式调用要能按时放弃，而不是把并发槽和 goroutine 一直占着。
+func TestChatHonorsProviderTimeout(t *testing.T) {
+	block := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-block // 收到请求但一直不回包
+	}))
+	defer srv.Close()
+	defer close(block)
+
+	reg := newTestRegistry(t, srv.URL)
+	up, err := reg.UpstreamFor(config.ModelConfig{ID: "m", Provider: "deepseek"}, true)
+	if err != nil {
+		t.Fatalf("UpstreamFor: %v", err)
+	}
+	up.Timeout = 100 * time.Millisecond
+
+	start := time.Now()
+	_, err = reg.Chat(context.Background(), up, sampleRequest())
+	if err == nil {
+		t.Fatal("上游不回包时应当超时失败")
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("超时未生效，耗时 %s", d)
+	}
+}
+
+// 设了超时也不能误伤正常响应。
+func TestChatNormalResponseWithTimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"`))
+		w.Write(bytes.Repeat([]byte("a"), 64<<10))
+		w.Write([]byte(`"}}]}`))
+	}))
+	defer srv.Close()
+
+	reg := newTestRegistry(t, srv.URL)
+	up, err := reg.UpstreamFor(config.ModelConfig{ID: "m", Provider: "deepseek"}, true)
+	if err != nil {
+		t.Fatalf("UpstreamFor: %v", err)
+	}
+	up.Timeout = 5 * time.Second
+	if _, err := reg.Chat(context.Background(), up, sampleRequest()); err != nil {
+		t.Fatalf("64 KiB 响应不应被拒绝: %v", err)
+	}
+}
+
+// 上游在 [DONE] 之前断开时，不能把截断的回复当成功返回。
+func TestChatStreamTruncatedWithoutDone(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		// 只发一个增量就关连接，既没有 [DONE] 也没有 finish_reason。
+		io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"半句\"}}]}\n\n")
+	}))
+	defer srv.Close()
+
+	reg := newTestRegistry(t, srv.URL)
+	up, err := reg.UpstreamFor(config.ModelConfig{ID: "m", Provider: "deepseek"}, true)
+	if err != nil {
+		t.Fatalf("UpstreamFor: %v", err)
+	}
+	ch, err := reg.ChatStream(context.Background(), up, sampleRequest())
+	if err != nil {
+		t.Fatalf("ChatStream: %v", err)
+	}
+	var sawErr bool
+	for ev := range ch {
+		if ev.Kind == ir.EventError && ev.Err != nil && strings.Contains(ev.Err.Error(), "截断") {
+			sawErr = true
+		}
+		if ev.Kind == ir.EventDone {
+			t.Fatal("截断的流不应发出 EventDone")
+		}
+	}
+	if !sawErr {
+		t.Error("应当收到「回复可能被截断」的错误事件")
 	}
 }
