@@ -57,10 +57,11 @@ cp -a "${OLD_CFG}" "${BACKUP}/config.yaml.orig"
 
 # --- 1.1 二进制版本检查 ----------------------------------------------------
 # 新的系统服务要用 --upstream 加载上游配置，老二进制不认这个参数。
+# 注意 Go 的 flag 包把 flag 名显示成单横线的 "-upstream"，grep 时别写成双横线。
 if [[ ! -x /usr/bin/llmgw ]]; then
   die "找不到 /usr/bin/llmgw。请先执行 make install-system 把新版本装上再迁移"
 fi
-if ! /usr/bin/llmgw serve --help 2>&1 | grep -q -- "--upstream"; then
+if ! /usr/bin/llmgw serve --help 2>&1 | grep -q -- "-upstream"; then
   die "/usr/bin/llmgw 版本太旧（不支持 --upstream）。请先执行 make install-system 更新二进制再迁移"
 fi
 
