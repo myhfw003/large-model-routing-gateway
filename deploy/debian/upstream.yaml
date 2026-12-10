@@ -1,0 +1,83 @@
+# llmgw 的上游厂商配置。
+#
+# 这个文件只放「谁家的模型、什么能力、多少钱」，
+# 网关自身怎么跑（监听、路由权重、缓存、遥测）在同目录的 config.yaml。
+#
+# 由 `llmgw serve --upstream /etc/llmgw/upstream.yaml` 加载。
+# 允许出现的顶层段只有这五个，写别的段会直接报错：
+#   providers      厂商接入：base_url 与密钥环境变量名
+#   models         模型池：档位、质量、能力、上下文
+#   pricing        定价（单位 元/百万 token）；免费模型写 0
+#   plans          订阅套餐与额度窗口；免费池不需要
+#   model_aliases  客户端硬编码模型名 → 内部模型/档位
+#
+# 合并规则：上游段覆盖主配置里的同名段；models 按 id 合并，
+# 上游同 id 的模型整体覆盖主配置那条，主配置独有的模型保留。
+#
+# 密钥只从环境变量读取，本文件不保存任何密钥。
+
+providers:
+  # 上游只走 OpenAI 兼容的 /chat/completions + Bearer 认证，
+  # 所以 base_url 写到 /v1 这一层即可，网关会自己拼 /chat/completions。
+  siliconflow:
+    base_url: "https://api.siliconflow.cn/v1"
+    api_key_env: SILICONFLOW_API_KEY
+    timeout: 120s
+  zhipu:
+    base_url: "https://open.bigmodel.cn/api/paas/v4"
+    api_key_env: ZHIPU_API_KEY
+    timeout: 120s
+  groq:
+    base_url: "https://api.groq.com/openai/v1"
+    api_key_env: GROQ_API_KEY
+    timeout: 120s
+  openrouter:
+    base_url: "https://openrouter.ai/api/v1"
+    api_key_env: OPENROUTER_API_KEY
+    timeout: 120s
+
+pricing:
+  peak_hours: "Mon-Fri 09:00-12:00,14:00-18:00 Asia/Shanghai"
+  holidays: []
+  # 免费模型定价一律 0：pricing 里的价格允许为 0（只禁负数），
+  # 校验又要求无 plan 的模型必须在 pricing 下有定价，所以这一段不能省。
+  models:
+    GLM-Z1-9B-0414: { peak: { in: 0, out: 0, cache_hit: 0 }, off: { in: 0, out: 0, cache_hit: 0 } }
+    glm-4-flash:    { peak: { in: 0, out: 0, cache_hit: 0 }, off: { in: 0, out: 0, cache_hit: 0 } }
+    Hunyuan-MT-7B:  { peak: { in: 0, out: 0, cache_hit: 0 }, off: { in: 0, out: 0, cache_hit: 0 } }
+    # Groq 与 OpenRouter 的免费模型 ID 拿到 key 后用 /v1/models 核对再补。
+    # OpenRouter 的免费模型 ID 结尾必须带 :free。
+
+models:
+  # tier 只有 strong / light 两档，且被配置校验强制（§9 models.tier）。
+  # 复杂度分档里 C2 桶会强制 tier=strong，纯免费池必须至少有一个 strong 档模型，
+  # 否则复杂请求会以「没有满足约束的候选模型」失败。
+  - id: glm-4-flash
+    provider: zhipu
+    tier: strong
+    quality: 0.82
+    capabilities: [tools, json]     # 上下文与最大输出拿到 key 后实测再改
+    context_limit: 131072
+  - id: GLM-Z1-9B-0414
+    provider: siliconflow
+    tier: light
+    quality: 0.76
+    capabilities: [tools, json]
+    context_limit: 32768
+  - id: Hunyuan-MT-7B
+    provider: siliconflow
+    tier: light
+    quality: 0.70
+    capabilities: [json]            # 翻译专用，不声明 tools
+    context_limit: 32768
+
+# 纯免费池没有 strong 档模型的情况不存在（glm-4-flash 是 strong），
+# 但客户端硬编码的模型名仍要映射，否则会走 agents.unknown_model: route。
+# 映射到 auto，交给复杂度分档去选。
+model_aliases:
+  claude-sonnet-4-6: auto
+  claude-opus-4-1: auto
+  claude-haiku-4-5: auto
+  gpt-5-codex: auto
+  gpt-5.1: auto
+  qwen3.7-max: auto

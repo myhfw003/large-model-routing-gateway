@@ -19,6 +19,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DEST="/usr/bin/llmgw"
 CONF_DIR="/etc/llmgw"
 CONF_FILE="${CONF_DIR}/config.yaml"
+UPSTREAM_FILE="${CONF_DIR}/upstream.yaml"
 ENV_FILE="${CONF_DIR}/llmgw.env"
 UNIT_FILE="/etc/systemd/system/llmgw.service"
 STATE_DIR="/var/lib/llmgw"
@@ -104,6 +105,13 @@ else
   install -m 0644 -o root -g root "${SCRIPT_DIR}/config.yaml" "${CONF_FILE}"
 fi
 
+if [[ -f "${UPSTREAM_FILE}" ]]; then
+  info "上游配置已存在，保留不覆盖：${UPSTREAM_FILE}"
+else
+  info "写入上游配置 ${UPSTREAM_FILE}"
+  install -m 0644 -o root -g root "${SCRIPT_DIR}/upstream.yaml" "${UPSTREAM_FILE}"
+fi
+
 if [[ -f "${ENV_FILE}" ]]; then
   info "密钥文件已存在，保留不覆盖：${ENV_FILE}"
   info "请确认里面的 change-me- 占位值都已替换成真值"
@@ -127,6 +135,7 @@ fi
 # --- 5. systemd -------------------------------------------------------------
 info "安装 systemd 单元"
 install -m 0644 -o root -g root "${SCRIPT_DIR}/llmgw.service" "${UNIT_FILE}"
+install -m 0755 -o root -g root "${SCRIPT_DIR}/llmgw-update" /usr/local/bin/llmgw-update
 systemctl daemon-reload
 systemctl enable llmgw >/dev/null
 systemctl restart llmgw
@@ -150,13 +159,14 @@ cat <<EOF
 
   二进制      ${BIN_DEST}（任意目录可执行 llmgw）
   配置        ${CONF_FILE}
+  上游配置    ${UPSTREAM_FILE}
   密钥        ${ENV_FILE}（0600 root:root，记得把 change-me- 都换成真值后重启）
   状态目录    ${STATE_DIR}
   日志目录    ${LOG_DIR}
 
-  业务面      http://${LAN_IP}:10008      局域网客户端接这里
-  Web 看板    http://${LAN_IP}:10010      需管理令牌登录
-  管理面      127.0.0.1:10007            只绑回环，局域网外不可达
+  业务面      http://${LAN_IP}:10007      局域网客户端接这里
+  Web 看板    http://${LAN_IP}:10009      需管理令牌登录
+  管理面      127.0.0.1:10008            只绑回环，局域网外不可达
 
 虚拟 Key（分发给客户端用）：
 
@@ -167,7 +177,13 @@ $(grep -E '^(GATEWAY_API_KEY|GW_KEY_[A-Z0-9_]+)=' "${ENV_FILE}" | sed 's/^/  /')
   export GW_ADMIN_TOKEN=\$(sudo grep '^GW_ADMIN_TOKEN=' ${ENV_FILE} | cut -d= -f2)
 
 CLI 只有在设置了 GW_ADMIN_TOKEN 或环境里有 configs/config.yaml 时才知道连哪个管理地址，
-默认就是 127.0.0.1:10007，所以在任意目录执行都没问题。
+默认就是 127.0.0.1:10008，所以在任意目录执行都没问题。
+
+更新版本：
+
+  llmgw-update                  自动选源（国内 Gitee、国外 GitHub）
+  llmgw-update --source gitee   强制走 Gitee
+  llmgw-update --from-source    从源码拉最新提交重新构建
 
 常用命令：
 
@@ -175,6 +191,6 @@ CLI 只有在设置了 GW_ADMIN_TOKEN 或环境里有 configs/config.yaml 时才
   journalctl -u llmgw -f
   llmgw status
   llmgw usage
-  llmgw doctor -c ${CONF_FILE}
+  llmgw doctor -c ${CONF_FILE} --upstream ${UPSTREAM_FILE}
 
 EOF

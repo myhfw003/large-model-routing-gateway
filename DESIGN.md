@@ -5,7 +5,7 @@
 | 状态 | v0.5 已按补充确认修订；待 M0 事实校准后进入实现 |
 | 版本 | v0.5 / 2026-12-07 |
 | 技术栈 | Go 1.23+ / Redis / YAML 配置 / 单进程部署 |
-| 已确认决策 | ① 先落设计文档再编码 ② 单进程 + Redis + YAML ③ 第一阶段兼容 OpenAI Chat Completions、Anthropic Messages、OpenAI Responses API 三套协议 ④ 额度改为「官方余量百分比闸门 + 在途估算 + 在线校准」三层 ⑤ P0 阶段 `auto` 默认等价 `auto:strong`（`auto:cheap` 例外，走 light 档），影子数据达标后再放开复杂度路由 ⑥ Agent 落地优先级：Claude Code > Codex > WorkBuddy > 其他 ⑦ 不做 Web UI，全部设置为单二进制 `llmgw` 的 CLI 子命令，经 loopback 管理 API 生效 ⑧ 支持 `provider/model` 形式固定指定某个厂商的某个模型，可按请求、按 Agent、按虚拟 Key 或全局锁定 ⑨ 固定模型额度耗尽默认 fail，切回 auto 或 unpin 后才由路由改选仍有额度的模型 ⑩ 全局 pin 默认不接管 `auto:cheap`，后台小任务保留 light 档 ⑪ 管理 API 默认监听 `127.0.0.1:10007` ⑫ 不做 admin token 轮换命令，token 优先读 `GW_ADMIN_TOKEN`，其次读 `~/.llmgw/admin-token`（serve 首次启动自动生成并落盘），更换时删文件或改环境变量并重启 |
+| 已确认决策 | ① 先落设计文档再编码 ② 单进程 + Redis + YAML ③ 第一阶段兼容 OpenAI Chat Completions、Anthropic Messages、OpenAI Responses API 三套协议 ④ 额度改为「官方余量百分比闸门 + 在途估算 + 在线校准」三层 ⑤ P0 阶段 `auto` 默认等价 `auto:strong`（`auto:cheap` 例外，走 light 档），影子数据达标后再放开复杂度路由 ⑥ Agent 落地优先级：Claude Code > Codex > WorkBuddy > 其他 ⑦ 不做 Web UI，全部设置为单二进制 `llmgw` 的 CLI 子命令，经 loopback 管理 API 生效 ⑧ 支持 `provider/model` 形式固定指定某个厂商的某个模型，可按请求、按 Agent、按虚拟 Key 或全局锁定 ⑨ 固定模型额度耗尽默认 fail，切回 auto 或 unpin 后才由路由改选仍有额度的模型 ⑩ 全局 pin 默认不接管 `auto:cheap`，后台小任务保留 light 档 ⑪ 管理 API 默认监听 `127.0.0.1:10008` ⑫ 不做 admin token 轮换命令，token 优先读 `GW_ADMIN_TOKEN`，其次读 `~/.llmgw/admin-token`（serve 首次启动自动生成并落盘），更换时删文件或改环境变量并重启 |
 
 ---
 
@@ -216,11 +216,11 @@ flowchart TB
 | `/healthz` | GET | 公开 | JSON | 存活与上游健康摘要 |
 | `/api/hello` | HEAD | 内部 | 空响应 | Claude Code 的连接预热探测（best-effort），直接返回 200，不参与认证与限流 |
 
-> **监听面分离**：`/v1/*` 与 `/api/hello` 在 `server.addr` 上对外服务；`/admin/*` 只注册在 `admin.addr`（默认 `127.0.0.1:10007`），必须绑定回环并校验 admin token，**不**出现在业务端口。管理 API 的完整契约与 CLI 命令见 §10。
+> **监听面分离**：`/v1/*` 与 `/api/hello` 在 `server.addr` 上对外服务；`/admin/*` 只注册在 `admin.addr`（默认 `127.0.0.1:10008`），必须绑定回环并校验 admin token，**不**出现在业务端口。管理 API 的完整契约与 CLI 命令见 §10。
 
-> **base_url 形状差异（最高频的接入故障）**：Claude Code / MiniMax Code 走 Anthropic 协议，客户端会自行拼接 `/v1/messages`，因此 `ANTHROPIC_BASE_URL` 必须是**裸 origin**（如 `http://127.0.0.1:10008`）；Codex、Cline、OpenCode、WorkBuddy 等 OpenAI 兼容客户端的 base_url 必须**带 `/v1`**。网关在同一端口同时提供两类路径，不做路径重写，避免 `/v1/v1/messages` 式 404。
+> **base_url 形状差异（最高频的接入故障）**：Claude Code / MiniMax Code 走 Anthropic 协议，客户端会自行拼接 `/v1/messages`，因此 `ANTHROPIC_BASE_URL` 必须是**裸 origin**（如 `http://127.0.0.1:10007`）；Codex、Cline、OpenCode、WorkBuddy 等 OpenAI 兼容客户端的 base_url 必须**带 `/v1`**。网关在同一端口同时提供两类路径，不做路径重写，避免 `/v1/v1/messages` 式 404。
 
-> **WorkBuddy 的容错路径**：其界面明示「仅支持 OpenAI 兼容协议 API」，按 OpenAI 惯例填 `http://127.0.0.1:10008/v1`。但部分桌面客户端把 base_url 当作裸 origin、自行拼 `chat/completions`（不带 `v1`），因此网关额外注册 `POST /chat/completions` 作为 `/v1/chat/completions` 的**并列别名**——两条精确路径指向同一 handler，**不做前缀重写**，所以不会破坏 Anthropic 裸 origin 语义，也不会掩盖 `/v1/v1/...` 这类真实配置错误。启动自检同时打印两种示例地址。
+> **WorkBuddy 的容错路径**：其界面明示「仅支持 OpenAI 兼容协议 API」，按 OpenAI 惯例填 `http://127.0.0.1:10007/v1`。但部分桌面客户端把 base_url 当作裸 origin、自行拼 `chat/completions`（不带 `v1`），因此网关额外注册 `POST /chat/completions` 作为 `/v1/chat/completions` 的**并列别名**——两条精确路径指向同一 handler，**不做前缀重写**，所以不会破坏 Anthropic 裸 origin 语义，也不会掩盖 `/v1/v1/...` 这类真实配置错误。启动自检同时打印两种示例地址。
 
 > **认证头差异**：`ANTHROPIC_AUTH_TOKEN` 发 `Authorization: Bearer`，`ANTHROPIC_API_KEY` / Anthropic SDK 发 `x-api-key`，`apiKeyHelper` 两者都发。网关统一归一化（§4.10）。
 
@@ -502,16 +502,16 @@ Agent 会发送它自己认定的模型名，网关**不能**返回 404。解析
 
 | Agent | 协议 | base_url 形状 | 客户端配置要点 | 网关侧要点 |
 |---|---|---|---|---|
-| **Claude Code** | Messages | **裸 origin** | `ANTHROPIC_BASE_URL=http://127.0.0.1:10008`；`ANTHROPIC_AUTH_TOKEN=<虚拟Key>`；`ANTHROPIC_MODEL=auto`；`ANTHROPIC_DEFAULT_HAIKU_MODEL=auto:cheap`（后台小任务；旧变量 `ANTHROPIC_SMALL_FAST_MODEL` 未在官方指南中提及）；`ANTHROPIC_DEFAULT_SONNET_MODEL` / `ANTHROPIC_DEFAULT_OPUS_MODEL` 也指向 `auto`，避免内部路径去请求真实 Claude 模型；`~/.claude.json` 加 `hasCompletedOnboarding:true`；`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`；建议 `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` | 支持 `x-api-key` / Bearer、`count_tokens`（可选）、beta、`cache_control`、`thinking`；按 §4.11 吸收预发布字段；`/status` 应显示网关地址。官方声明：不支持通过网关把 Claude Code 路由到非 Claude 模型（可用但不受官方支持） |
-| **Codex CLI** | Responses | **带 `/v1`** | `~/.codex/config.toml` 顶层 `model = "auto"`、`model_provider = "gateway"`（须写在所有 `[表]` 之前）；`[model_providers.gateway]` 填 `base_url="http://127.0.0.1:10008/v1"`、`env_key="GATEWAY_API_KEY"`、`wire_api="responses"` | 自 0.95 起**只支持 `responses`**（0.94 及以前保留 `chat` 但已弃用；新版里 `wire_api="chat"` 是配置加载错误）；`/v1/models` 必须列出 `auto`；`previous_response_id` 状态；custom tool 与 reasoning item 策略见 §4.6；注意客户端自带 `request_max_retries` |
+| **Claude Code** | Messages | **裸 origin** | `ANTHROPIC_BASE_URL=http://127.0.0.1:10007`；`ANTHROPIC_AUTH_TOKEN=<虚拟Key>`；`ANTHROPIC_MODEL=auto`；`ANTHROPIC_DEFAULT_HAIKU_MODEL=auto:cheap`（后台小任务；旧变量 `ANTHROPIC_SMALL_FAST_MODEL` 未在官方指南中提及）；`ANTHROPIC_DEFAULT_SONNET_MODEL` / `ANTHROPIC_DEFAULT_OPUS_MODEL` 也指向 `auto`，避免内部路径去请求真实 Claude 模型；`~/.claude.json` 加 `hasCompletedOnboarding:true`；`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`；建议 `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` | 支持 `x-api-key` / Bearer、`count_tokens`（可选）、beta、`cache_control`、`thinking`；按 §4.11 吸收预发布字段；`/status` 应显示网关地址。官方声明：不支持通过网关把 Claude Code 路由到非 Claude 模型（可用但不受官方支持） |
+| **Codex CLI** | Responses | **带 `/v1`** | `~/.codex/config.toml` 顶层 `model = "auto"`、`model_provider = "gateway"`（须写在所有 `[表]` 之前）；`[model_providers.gateway]` 填 `base_url="http://127.0.0.1:10007/v1"`、`env_key="GATEWAY_API_KEY"`、`wire_api="responses"` | 自 0.95 起**只支持 `responses`**（0.94 及以前保留 `chat` 但已弃用；新版里 `wire_api="chat"` 是配置加载错误）；`/v1/models` 必须列出 `auto`；`previous_response_id` 状态；custom tool 与 reasoning item 策略见 §4.6；注意客户端自带 `request_max_retries` |
 | **MiniMax Code / MiniMax 系工具** | Messages（官方 `/anthropic` 兼容） | **裸 origin** | 把官方 `ANTHROPIC_BASE_URL=https://api.minimax.cn/anthropic` 换成网关 root；模型名保持 `MiniMax-M4[1m]` 或改 `auto`；官方配置常用 `ANTHROPIC_DEFAULT_SONNET/OPUS/HAIKU_MODEL` 全部指向同一模型 | 别名 `MiniMax-M4[1m]` → `MiniMax-M4`；`effort=max` 视为 C2 强信号；1M 上下文，超过 `context_limit` 时裁剪 |
-| **WorkBuddy / 桌面 Agent** | **OpenAI 兼容 Chat Completions**（界面明示「仅支持 OpenAI 兼容协议 API」） | **带 `/v1`** | 「添加模型」→ 自定义供应商：`base_url=http://127.0.0.1:10008/v1`、API Key = 网关虚拟 Key、模型 ID 填 `auto`（或 `auto:cheap` / `auto:strong` 锁档）；认证为 `Authorization: Bearer` | 走最薄的主链路：**不发** `x-api-key` / `anthropic-version` / `cache_control` / `thinking`，工具调用为 OpenAI `tool_calls` 形态；`/v1/models` 需含 `auto`；**网关须自行构造稳定前缀**（§4.11 末注记） |
-| **Cline / Cursor / OpenCode / Qwen Code / Gemini CLI / Goose / Continue / Roo** | OpenAI 兼容 Chat | 带 `/v1` | 注册自定义 OpenAI Compatible provider，`baseURL=http://127.0.0.1:10008/v1`，模型填 `auto` | 自动兼容；Cursor 的 Tab 补全与订阅模式不走自定义 API，属明确边界 |
+| **WorkBuddy / 桌面 Agent** | **OpenAI 兼容 Chat Completions**（界面明示「仅支持 OpenAI 兼容协议 API」） | **带 `/v1`** | 「添加模型」→ 自定义供应商：`base_url=http://127.0.0.1:10007/v1`、API Key = 网关虚拟 Key、模型 ID 填 `auto`（或 `auto:cheap` / `auto:strong` 锁档）；认证为 `Authorization: Bearer` | 走最薄的主链路：**不发** `x-api-key` / `anthropic-version` / `cache_control` / `thinking`，工具调用为 OpenAI `tool_calls` 形态；`/v1/models` 需含 `auto`；**网关须自行构造稳定前缀**（§4.11 末注记） |
+| **Cline / Cursor / OpenCode / Qwen Code / Gemini CLI / Goose / Continue / Roo** | OpenAI 兼容 Chat | 带 `/v1` | 注册自定义 OpenAI Compatible provider，`baseURL=http://127.0.0.1:10007/v1`，模型填 `auto` | 自动兼容；Cursor 的 Tab 补全与订阅模式不走自定义 API，属明确边界 |
 
 每个 Agent 的冒烟用例（以 Claude Code 为例）：
 
 ```bash
-curl -sS -X POST http://127.0.0.1:10008/v1/messages \
+curl -sS -X POST http://127.0.0.1:10007/v1/messages \
   -H "x-api-key: $GATEWAY_API_KEY" -H "anthropic-version: 2023-06-01" \
   -H 'content-type: application/json' \
   -d '{"model":"auto","max_tokens":64,"messages":[{"role":"user","content":"只回复 OK"}]}'
@@ -520,7 +520,7 @@ curl -sS -X POST http://127.0.0.1:10008/v1/messages \
 WorkBuddy（OpenAI 兼容）冒烟用例：
 
 ```bash
-curl -sS -X POST http://127.0.0.1:10008/v1/chat/completions \
+curl -sS -X POST http://127.0.0.1:10007/v1/chat/completions \
   -H "Authorization: Bearer $GATEWAY_API_KEY" \
   -H 'content-type: application/json' \
   -d '{"model":"auto","stream":false,"max_tokens":64,"messages":[{"role":"user","content":"只回复 OK"}]}'
@@ -542,7 +542,7 @@ curl -sS -X POST http://127.0.0.1:10008/v1/chat/completions \
 
 ### 4.14 多 Agent 并发共存（同一主机同时接入）
 
-**目标形态**：一个网关进程、一个监听端口（本机 `127.0.0.1:10008`），Claude Code、Codex、WorkBuddy、MiniMax Code、Cline 等**同时连接、并发请求**，互不干扰；共享同一份 MiniMax 订阅额度、模型健康状态与缓存，但成本与决策按 Agent / 虚拟 Key 归因。
+**目标形态**：一个网关进程、一个监听端口（本机 `127.0.0.1:10007`），Claude Code、Codex、WorkBuddy、MiniMax Code、Cline 等**同时连接、并发请求**，互不干扰；共享同一份 MiniMax 订阅额度、模型健康状态与缓存，但成本与决策按 Agent / 虚拟 Key 归因。
 
 **请求级隔离**：链路全程无共享可变状态——
 
@@ -571,7 +571,7 @@ HTTP 请求 → Identify(Profile) → Auth(ClientIdentity) → 独立 IR Request
 
 ```yaml
 server:
-  addr: "127.0.0.1:10008"
+  addr: "127.0.0.1:10007"
   max_concurrent_streams: 64
   api_keys:                       # 可选：每 Agent 一个虚拟 Key，便于隔离与归因
     - { name: claude-code, env: GW_KEY_CLAUDE }
@@ -722,12 +722,12 @@ type Decision struct {
 
 ```bash
 # 单次请求固定到 DeepSeek 的 pro 模型
-curl -sS http://127.0.0.1:10008/v1/chat/completions \
+curl -sS http://127.0.0.1:10007/v1/chat/completions \
   -H "Authorization: Bearer $GATEWAY_API_KEY" -H 'content-type: application/json' \
   -d '{"model":"deepseek/deepseek-v4-pro","messages":[{"role":"user","content":"只回复 OK"}]}'
 
 # Agent 写死的模型名不方便改时，用头覆盖
-curl -sS http://127.0.0.1:10008/v1/messages \
+curl -sS http://127.0.0.1:10007/v1/messages \
   -H "x-api-key: $GATEWAY_API_KEY" -H "anthropic-version: 2023-06-01" \
   -H "X-GW-Model: minimax/MiniMax-M4" -H 'content-type: application/json' \
   -d '{"model":"auto","max_tokens":64,"messages":[{"role":"user","content":"只回复 OK"}]}'
@@ -926,9 +926,35 @@ func EffectiveCost(m ModelSpec, u Usage, now time.Time, hitRatio float64) float6
 
 ## 9. 配置规范（config.yaml）
 
+### 9.0 两层配置：网关自身与上游厂商
+
+配置分两层，可以放在两个文件里：
+
+| 层 | 文件 | 内容 |
+|---|---|---|
+| 网关自身 | `config.yaml` | server / admin / ui / isolation / health / redis / protocols / agents / routing / cache / scheduling / telemetry |
+| 上游厂商 | `upstream.yaml` | providers / models / pricing / plans / model_aliases |
+
+`llmgw serve -c <主配置> --upstream <上游配置>`（`--upstream` 可给多次，按顺序叠加）。
+
+上游文件只允许那五个顶层段，写别的段直接报错——避免「以为改了上游、其实改的是网关」。
+段内字段与主配置同一标准严格校验。合并规则：
+
+- providers / pricing / plans / model_aliases 是映射，深度合并：同名条目上游覆盖基线，基线独有的保留；
+- models 是列表，**按 id 合并**而非整体替换——整体替换会让基线里 `routing.fallback` 引用的模型凭空消失，校验直接失败；
+- 运行时覆盖文件（`data/overrides.yaml`）优先级最高。
+
+依赖模型池的校验（模型池非空、fallback 与固定模型引用的模型存在）必须等合并之后再做，
+所以单独校验主配置时跳过这一组检查（`config.LoadBase`）。
+
+CLI 的 `config set --base` 按路径自动归属：上游段的路径写上游文件，其余写主配置；
+`--upstream` 可显式指定。
+
+### 9.1 主配置字段
+
 ```yaml
 server:
-  addr: "127.0.0.1:10008"    # 本机 Agent 场景默认只监听 loopback
+  addr: "127.0.0.1:10007"    # 本机 Agent 场景默认只监听 loopback
   read_timeout: 30s
   write_timeout: 0s          # SSE 长连接，不设全局写超时
   first_byte_timeout: 30s
@@ -944,7 +970,7 @@ server:
 
 admin:                       # 管理面：CLI 与 loopback 管理 API，见 §10
   enabled: true
-  addr: "127.0.0.1:10007"     # 必须回环；不要暴露到 0.0.0.0
+  addr: "127.0.0.1:10008"     # 必须回环；不要暴露到 0.0.0.0
   token_env: GW_ADMIN_TOKEN  # 未设置时读 token_file，仍无则 serve 自动生成并落盘
   token_file: "~/.llmgw/admin-token"
   overrides_file: "data/overrides.yaml"   # CLI config set 的持久化覆盖
@@ -954,7 +980,7 @@ admin:                       # 管理面：CLI 与 loopback 管理 API，见 §1
 
 ui:                           # Web 只读看板，见 §10.8
   enabled: true
-  addr: "127.0.0.1:10010"    # 绑 0.0.0.0 可在局域网用手机访问；须用管理令牌登录
+  addr: "127.0.0.1:10009"    # 绑 0.0.0.0 可在局域网用手机访问；须用管理令牌登录
   session_ttl: 12h
   read_only: true            # 只读看板；不开放配置写接口
 
@@ -1153,7 +1179,7 @@ telemetry:
 - 单二进制 `llmgw`：`llmgw serve` 启动网关，其余子命令是管理客户端。不另做 `gatewayctl`，避免版本漂移。
 - **运行时设置仍全部走 CLI → loopback 管理 API**；CLI 不直接改运行进程内存，也不与 `SIGHUP` 并发写同一个文件。
 - **看板只读，不承担设置职责**（§10.8）：面向人的查询在浏览器里看，改配置仍在 CLI 完成，避免一个网页就能改掉网关配置。
-- 管理 API 独立监听 `admin.addr`（默认 `127.0.0.1:10007`），与业务端口分离，**必须绑定回环地址**。
+- 管理 API 独立监听 `admin.addr`（默认 `127.0.0.1:10008`），与业务端口分离，**必须绑定回环地址**。
 - 管理 token 优先读 `admin.token_env`（默认 `GW_ADMIN_TOKEN`），未设置则读 `admin.token_file`（默认 `~/.llmgw/admin-token`）；`llmgw serve` 首次启动发现两者都没有时自动生成随机 token 并落盘，仍失败（如目录不可写）才不启动管理 API（fail-safe）。
 - 每次变更走同一条链路：**全量校验 → 写临时文件并原子 rename → `atomic.Pointer[Config]` 整体替换 → 写审计日志**。校验失败不落盘、不生效；持久化失败不切换内存配置。
 - CLI 输出默认人类可读，`--json` 输出机器可读；退出码：0 成功、1 参数/校验错误、2 服务不可达、3 未授权。
@@ -1246,12 +1272,12 @@ telemetry:
 
 ```bash
 # 把 Codex 固定到 DeepSeek pro，并立即生效
-curl -sS -X PUT http://127.0.0.1:10007/admin/pin \
+curl -sS -X PUT http://127.0.0.1:10008/admin/pin \
   -H "Authorization: Bearer $GW_ADMIN_TOKEN" -H 'content-type: application/json' \
   -d '{"scope":"agent:codex","model":"deepseek/deepseek-v4-pro"}'
 
 # 热切换到复杂度路由
-curl -sS -X PUT http://127.0.0.1:10007/admin/config \
+curl -sS -X PUT http://127.0.0.1:10008/admin/config \
   -H "Authorization: Bearer $GW_ADMIN_TOKEN" -H 'content-type: application/json' \
   -d '{"path":"routing.mode","value":"complexity","persist":"override"}'
 ```
@@ -1279,7 +1305,7 @@ curl -sS -X PUT http://127.0.0.1:10007/admin/config \
 **形态**
 
 - 随二进制交付：`internal/webui` 用 `go:embed` 内联静态资源，不引外部 CDN（网关常跑在内网或无外网环境，拉不到外部脚本就白屏）。
-- 独立监听 `ui.addr`（默认 `127.0.0.1:10010`），与业务面、管理面分端口。绑 `0.0.0.0` 时同网段可用手机访问，启动日志打高危告警。
+- 独立监听 `ui.addr`（默认 `127.0.0.1:10009`），与业务面、管理面分端口。绑 `0.0.0.0` 时同网段可用手机访问，启动日志打高危告警。
 - 数据源是 **SQLite 用量库**（`usage_records`），不是 Prometheus：汇总接口只有聚合数，SQLite 能到单条请求，排查「刚才那几条失败在哪」要看明细。Prometheus 那条线留给 Grafana 做长期趋势与告警。
 
 **口径与交互**
@@ -1512,7 +1538,7 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 13. **新增**：Claude Code 与 Codex 的实际版本号；Codex 的 `store` / `include` 行为。
 14. **新增**：打开复杂度路由的门槛（质量保持率与成本削减率的具体数值），待回归集数据后定。
 15. ✅ **已确认（2026-12-07）**：固定到订阅模型且额度耗尽时默认 `fail`（明确报 429）；请求级切回 `model=auto` 或执行 `llmgw model unpin` 后，自动路由按额度闸门过滤掉已耗尽模型，改选仍有额度的模型。`fallback` 保留为可选配置。
-16. ✅ **已确认（2026-12-07，2026-12-08 修订）**：管理 API 默认 `127.0.0.1:10007`；不做 admin token 轮换命令。token 优先读 `GW_ADMIN_TOKEN`，未设置则读 `~/.llmgw/admin-token`；`llmgw serve` 首次启动发现两者都没有时自动生成随机 token 并落盘（权限 0600），CLI 自动读取同一来源，无需手动 export。
+16. ✅ **已确认（2026-12-07，2026-12-08 修订）**：管理 API 默认 `127.0.0.1:10008`；不做 admin token 轮换命令。token 优先读 `GW_ADMIN_TOKEN`，未设置则读 `~/.llmgw/admin-token`；`llmgw serve` 首次启动发现两者都没有时自动生成随机 token 并落盘（权限 0600），CLI 自动读取同一来源，无需手动 export。
 17. **新增（v0.3）**：是否需要更多 pin 作用域（如按模型别名组、按时间段）；当前支持请求级 / Agent / 虚拟 Key / 全局四级（别名归属请求级）。
 18. ✅ **已确认（2026-12-07）**：影子流量的质量保持率用 **LLM 盲评**判定，并在独立日志中留存 prompt 与两份输出（§8）；这是「不记录完整 prompt」的例外，靠 `shadow_store_content` 开关与保留期控制。回归脚本见 `scripts/`。
 19. ✅ **已确认并实现（2026-12-07 确认，2026-12-08 实现）**：分时段调度采用 **排队 + 202 + 轮询**——高峰期收到 `X-GW-Deferrable` 请求先入持久队列，立即返回 202 与任务 ID，客户端轮询 `GET /v1/tasks/{id}`，空闲时段执行（§7.2）。

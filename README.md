@@ -109,6 +109,19 @@ llmgw version
 一般不需要重新 `llmgw init`；升级后先跑一次 `llmgw doctor -c configs/config.yaml`，
 按提示处理配置字段变化。出问题时可以用旧版本二进制回退。
 
+系统级部署有一条命令的更新脚本（`deploy/debian/llmgw-update`，安装到
+`/usr/local/bin/llmgw-update`）：自动选源（国内 Gitee、国外 GitHub），
+下载后校验 sha256、备份旧二进制、重启服务、探活，探活不过自动回滚：
+
+```bash
+sudo llmgw-update                    # 自动选源
+sudo llmgw-update --source gitee     # 强制 Gitee
+sudo llmgw-update --source github    # 强制 GitHub
+sudo llmgw-update --from-source      # 从源码拉最新提交重新构建（需要 Go）
+```
+
+从源码仓库更新时用 `make deploy`：编译 → 装到 `/usr/bin/llmgw` → 重启 systemd 服务。
+
 ## 快速上手
 
 ### 1. 生成配置
@@ -131,6 +144,18 @@ llmgw init --provider custom \
 `configs/config.example.yaml` 是包含全部字段的参考示例；生成的配置比它更短，只包含
 你选择的厂商和模型。已有配置时 `init` 会先备份为 `.bak-时间戳` 再覆盖；日常微调用
 `llmgw config set` 或直接编辑，不要重复生成。
+
+**上游厂商配置可以单独放一个文件。** 厂商、模型池、定价这些「谁家的模型、多少钱」
+的内容，用 `--upstream` 指向一个独立文件，与网关自身的配置分开：
+
+```bash
+llmgw serve -c /etc/llmgw/config.yaml --upstream /etc/llmgw/upstream.yaml
+```
+
+上游文件只允许 `providers`、`models`、`pricing`、`plans`、`model_aliases` 五个顶层段，
+写错段名或字段名会在启动时报错，不会被静默忽略。合并规则：上游段覆盖主配置里的同名段，
+`models` 按 id 合并（上游同 id 的模型整体覆盖主配置那条，主配置独有的模型保留），
+运行时覆盖文件优先级最高。完整示例见 [`deploy/debian/upstream.yaml`](deploy/debian/upstream.yaml)。
 
 ### 2. 设置密钥
 
@@ -163,8 +188,8 @@ llmgw serve -c configs/config.yaml     # 启动网关
 
 | 用途 | 地址 |
 |---|---|
-| 业务 API | `127.0.0.1:10008` |
-| 管理 API | `127.0.0.1:10007` |
+| 业务 API | `127.0.0.1:10007` |
+| 管理 API | `127.0.0.1:10008` |
 | Prometheus 指标 | `:9090`，访问 `http://127.0.0.1:9090/metrics` |
 
 端口都大于 1024，普通用户无需 root 或 `CAP_NET_BIND_SERVICE`。未设置任何虚拟 Key
@@ -175,7 +200,7 @@ llmgw serve -c configs/config.yaml     # 启动网关
 网关启动后，用 curl 验证（`GATEWAY_API_KEY` 为上一步设置的值）：
 
 ```bash
-curl -sS http://127.0.0.1:10008/v1/chat/completions \
+curl -sS http://127.0.0.1:10007/v1/chat/completions \
   -H "Authorization: Bearer $GATEWAY_API_KEY" -H 'content-type: application/json' \
   -d '{"model":"auto","stream":false,"max_tokens":64,
        "messages":[{"role":"user","content":"只回复 OK"}]}'
@@ -184,7 +209,7 @@ curl -sS http://127.0.0.1:10008/v1/chat/completions \
 `model` 填 `auto` 即由网关自动选模；也可以单次固定模型：
 
 ```bash
-curl -sS http://127.0.0.1:10008/v1/chat/completions \
+curl -sS http://127.0.0.1:10007/v1/chat/completions \
   -H "Authorization: Bearer $GATEWAY_API_KEY" \
   -H "X-GW-Model: deepseek/deepseek-v4-pro" -H 'content-type: application/json' \
   -d '{"model":"auto","max_tokens":64,
@@ -226,22 +251,57 @@ make deploy    # make install + systemctl --user restart，并打印新版本号
 
 ### 正式部署（系统级单元）
 
+二进制装在 `/usr/bin/llmgw`，任意用户任意目录都能执行；配置在 `/etc/llmgw`，
+状态在 `/var/lib/llmgw`，日志在 `/var/log/llmgw`，没有任何东西落在家目录里。
+
+Debian 12/13 有一键安装脚本（[`deploy/debian/install.sh`](deploy/debian/install.sh)），
+做四件事：建系统用户与目录、装二进制、铺配置与密钥、注册 systemd 服务：
+
 ```bash
-# 1. 编译安装
-make install BINDIR=/usr/local/bin
+sudo ./deploy/debian/install.sh /path/to/llmgw      # 二进制从本机交叉编译或下载而来
+sudo ./deploy/debian/install.sh --from-source .     # 或者在本机从源码构建
+```
+
+装完的目录：
+
+| 位置 | 内容 |
+|---|---|
+| `/usr/bin/llmgw` | 二进制 |
+| `/etc/llmgw/config.yaml` | 网关自身配置（监听、路由权重、缓存、遥测） |
+| `/etc/llmgw/upstream.yaml` | 上游厂商配置（厂商、模型池、定价） |
+| `/etc/llmgw/llmgw.env` | 密钥（0600 root:root，systemd 以 root 读后注入环境变量） |
+| `/var/lib/llmgw/` | 用量库、管理覆盖、管理令牌 |
+| `/var/log/llmgw/` | 决策日志、影子日志、审计日志 |
+
+手工部署的话：
+
+```bash
+# 1. 编译安装到 /usr/bin
+make install-system
 
 # 2. 准备配置与密钥
-sudo mkdir -p /etc/llmgw /var/lib/llmgw
+sudo mkdir -p /etc/llmgw /var/lib/llmgw /var/log/llmgw
 sudo cp configs/config.example.yaml /etc/llmgw/config.yaml
+sudo cp deploy/debian/upstream.yaml  /etc/llmgw/upstream.yaml
 sudo cp deploy/systemd/llmgw.env /etc/llmgw/llmgw.env
 sudo chmod 600 /etc/llmgw/llmgw.env
 sudo vi /etc/llmgw/llmgw.env   # 填入密钥
 
 # 3. 启用服务
-sudo cp deploy/systemd/llmgw.service /etc/systemd/system/
+sudo cp deploy/debian/llmgw.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now llmgw
 systemctl status llmgw
+```
+
+服务单元带 `--upstream /etc/llmgw/upstream.yaml`，所以上游配置单独放一个文件，
+改厂商与模型不用碰网关自身的配置。
+
+已经跑着用户级单元的机器要转成系统级，用迁移脚本（它会拆配置、改端口、
+迁数据、装系统服务）：
+
+```bash
+sudo ./deploy/debian/migrate-from-user.sh
 ```
 
 **关于 Redis。** 三种模式的差别是持久性，不是可用性：
@@ -318,7 +378,7 @@ MiniMax 订阅模型的费用体现为套餐窗口百分比，不走 `pricing`�
 Anthropic 系客户端（Claude Code / MiniMax Code）使用裸 origin：
 
 ```bash
-curl -sS http://127.0.0.1:10008/v1/messages \
+curl -sS http://127.0.0.1:10007/v1/messages \
   -H "x-api-key: $GATEWAY_API_KEY" -H "anthropic-version: 2023-06-01" \
   -H 'content-type: application/json' \
   -d '{"model":"auto","max_tokens":64,
@@ -328,7 +388,7 @@ curl -sS http://127.0.0.1:10008/v1/messages \
 Claude Code 的典型环境变量：
 
 ```bash
-export ANTHROPIC_BASE_URL=http://127.0.0.1:10008
+export ANTHROPIC_BASE_URL=http://127.0.0.1:10007
 export ANTHROPIC_AUTH_TOKEN=<网关虚拟 Key>
 export ANTHROPIC_MODEL=auto
 export ANTHROPIC_DEFAULT_SONNET_MODEL=auto
@@ -351,7 +411,7 @@ export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
   "description": "本地大模型路由网关",
   "config": {
     "env": {
-      "ANTHROPIC_BASE_URL": "http://127.0.0.1:10008",
+      "ANTHROPIC_BASE_URL": "http://127.0.0.1:10007",
       "ANTHROPIC_AUTH_TOKEN": "<网关虚拟 Key>",
       "ANTHROPIC_MODEL": "auto",
       "ANTHROPIC_DEFAULT_SONNET_MODEL": "auto",
@@ -368,7 +428,7 @@ export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 
 三个要点：
 
-- `ANTHROPIC_BASE_URL` 填裸 origin `http://127.0.0.1:10008`，不要加 `/v1`；
+- `ANTHROPIC_BASE_URL` 填裸 origin `http://127.0.0.1:10007`，不要加 `/v1`；
   Claude Code 会自己拼 `/v1/messages`，加了会变成 `/v1/v1/messages`。
 - `ANTHROPIC_AUTH_TOKEN` 必须与网关 `server.api_keys` 引用的环境变量值一致。
   每个 Agent 用一个独立虚拟 Key，还能在 `llmgw usage --group-by client` 里分开统计。
@@ -382,7 +442,7 @@ export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 WorkBuddy / Cline / OpenCode / Qwen Code 等客户端：
 
 ```bash
-curl -sS http://127.0.0.1:10008/v1/chat/completions \
+curl -sS http://127.0.0.1:10007/v1/chat/completions \
   -H "Authorization: Bearer $GATEWAY_API_KEY" -H 'content-type: application/json' \
   -d '{"model":"auto","stream":false,"max_tokens":64,
        "messages":[{"role":"user","content":"只回复 OK"}]}'
@@ -404,7 +464,7 @@ model_provider = "gateway"
 
 [model_providers.gateway]
 name = "llmgw"
-base_url = "http://127.0.0.1:10008/v1"
+base_url = "http://127.0.0.1:10007/v1"
 env_key = "GATEWAY_API_KEY"
 wire_api = "responses"
 ```
@@ -440,13 +500,13 @@ pricing:
 
 ```bash
 # 高峰期提交：返回 202 与任务 ID
-curl -sS -D - http://127.0.0.1:10008/v1/chat/completions \
+curl -sS -D - http://127.0.0.1:10007/v1/chat/completions \
   -H "Authorization: Bearer $GATEWAY_API_KEY" -H "X-GW-Deferrable: true" \
   -H 'content-type: application/json' \
   -d '{"model":"auto","messages":[{"role":"user","content":"整理这份日志"}]}'
 
 # 轮询：排队中返回 202，完成后回放原协议响应
-curl -sS http://127.0.0.1:10008/v1/tasks/task_xxx \
+curl -sS http://127.0.0.1:10007/v1/tasks/task_xxx \
   -H "Authorization: Bearer $GATEWAY_API_KEY"
 ```
 
@@ -557,7 +617,7 @@ telemetry:
 
 浏览器里看用量、额度、模型池与最近活动，不需要敲命令。
 
-- 地址：`http://127.0.0.1:10010`（`ui.addr` 可改；绑 `0.0.0.0` 时同网段可用手机访问）。
+- 地址：`http://127.0.0.1:10009`（`ui.addr` 可改；绑 `0.0.0.0` 时同网段可用手机访问）。
 - 登录：填管理令牌，即 `GW_ADMIN_TOKEN` 的值，或 `~/.llmgw/admin-token` 文件里的内容
   （服务首次启动未设环境变量时自动生成）。令牌只在本机校验，不下发浏览器。
 - 内容：默认按**自然日**统计（今天 00:00 至 23:59，与 `llmgw usage` 同口径），可切到昨天、
@@ -571,7 +631,7 @@ telemetry:
 
 ```bash
 # 确认服务在跑
-curl -s http://127.0.0.1:10010/ | head -5
+curl -s http://127.0.0.1:10009/ | head -5
 ```
 
 ## 质量回归脚本
@@ -639,6 +699,7 @@ llmgw model pin deepseek/deepseek-v4-pro --agent codex   # 持久 pin，立即�
 llmgw model pins
 llmgw config set routing.alpha 0.75                      # 写 overrides 并热生效
 llmgw config set routing.alpha 0.70 --base               # 原地修改基线，保留注释
+llmgw config set models.0.quality 0.9 --upstream         # 写上游配置文件（厂商/模型/定价段）
 llmgw config get routing.mode
 llmgw config diff                                        # 有效值 vs 基线差异
 llmgw agent snippet claude-code

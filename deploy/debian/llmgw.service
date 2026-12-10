@@ -12,11 +12,12 @@
 #   journalctl -u llmgw -f
 #
 # 目录约定：
-#   /usr/bin/llmgw          二进制，任意目录都能执行 llmgw
-#   /etc/llmgw/config.yaml  配置
-#   /etc/llmgw/llmgw.env    密钥（0600 root:root，systemd 以 root 读后注入环境变量）
-#   /var/lib/llmgw/         状态：用量库、管理覆盖、管理令牌
-#   /var/log/llmgw/         业务日志：决策日志、影子日志、审计日志
+#   /usr/bin/llmgw            二进制，任意目录都能执行 llmgw
+#   /etc/llmgw/config.yaml    网关自身的配置（监听、路由权重、缓存、遥测）
+#   /etc/llmgw/upstream.yaml  上游厂商配置（厂商、模型池、定价）
+#   /etc/llmgw/llmgw.env      密钥（0600 root:root，systemd 以 root 读后注入环境变量）
+#   /var/lib/llmgw/           状态：用量库、管理覆盖、管理令牌
+#   /var/log/llmgw/           业务日志：决策日志、影子日志、审计日志
 #
 # 关于 Redis（DESIGN §1.2）：
 #   Redis 是「推荐依赖」而不是「启动依赖」。三种模式的差别是持久性，不是可用性：
@@ -48,7 +49,7 @@ Type=simple
 User=llmgw
 Group=llmgw
 
-ExecStart=/usr/bin/llmgw serve -c /etc/llmgw/config.yaml
+ExecStart=/usr/bin/llmgw serve -c /etc/llmgw/config.yaml --upstream /etc/llmgw/upstream.yaml
 WorkingDirectory=/var/lib/llmgw
 
 # 密钥只从环境变量读取，不写进配置文件。systemd 以 root 读这个文件。

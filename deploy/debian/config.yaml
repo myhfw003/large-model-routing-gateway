@@ -1,21 +1,26 @@
 # llmgw 局域网实例配置（Debian 12/13 系统级部署，纯免费模型池）。
 #
+# 这是「网关自身」的配置：监听地址、路由权重、缓存、遥测、协议开关。
+# 上游厂商配置（谁家的模型、什么能力、多少钱）在同目录的 upstream.yaml，
+# 由 `llmgw serve --upstream /etc/llmgw/upstream.yaml` 一起加载。
+#
 # 系统级部署，所有路径都不在家目录下：
 #   /etc/llmgw/config.yaml    本文件（配置）
+#   /etc/llmgw/upstream.yaml  上游厂商配置
 #   /etc/llmgw/llmgw.env      密钥（0600 root:root，systemd 以 root 读后注入环境变量）
 #   /var/lib/llmgw/           状态：用量库、管理覆盖、管理令牌
 #   /var/log/llmgw/           业务日志：决策日志、影子日志、审计日志
 #
 # 端口沿用原有约定，与本机那套实例一致（不同机器，互不冲突）：
-#   10008  业务面（OpenAI / Anthropic / Responses）—— 绑 0.0.0.0，供局域网客户端接入
-#   10007  管理面（CLI 与管理 API）—— 必须回环，不要暴露到局域网
-#   10010  Web 看板 —— 绑 0.0.0.0，局域网浏览器访问，需管理令牌登录
+#   10007  业务面（OpenAI / Anthropic / Responses）—— 绑 0.0.0.0，供局域网客户端接入
+#   10008  管理面（CLI 与管理 API）—— 必须回环，不要暴露到局域网
+#   10009  Web 看板 —— 绑 0.0.0.0，局域网浏览器访问，需管理令牌登录
 #   9090   Prometheus 指标 —— 只绑回环
 #
 # 密钥一律通过环境变量引用，本文件不保存任何密钥。
 
 server:
-  addr: "0.0.0.0:10008"
+  addr: "0.0.0.0:10007"
   read_timeout: 30s
   write_timeout: 0s           # SSE 长连接，不设全局写超时
   first_byte_timeout: 30s
@@ -30,7 +35,7 @@ server:
 
 admin:
   enabled: true
-  addr: "127.0.0.1:10007"      # 必须回环；配置校验会拒绝非回环地址（§9 admin.addr）
+  addr: "127.0.0.1:10008"      # 必须回环；配置校验会拒绝非回环地址（§9 admin.addr）
   token_env: GW_ADMIN_TOKEN    # 由 systemd 从 /etc/llmgw/llmgw.env 注入
   token_file: "/var/lib/llmgw/admin-token"
   overrides_file: "/var/lib/llmgw/overrides.yaml"   # CLI config set 的持久化覆盖
@@ -39,7 +44,7 @@ admin:
 
 ui:
   enabled: true
-  addr: "0.0.0.0:10010"        # 局域网浏览器访问；须用管理令牌登录
+  addr: "0.0.0.0:10009"        # 局域网浏览器访问；须用管理令牌登录
   session_ttl: 12h
   read_only: true              # 只读看板；不开放配置写接口
 
@@ -96,71 +101,6 @@ agents:
       protocol: chat
       base_url_hint: v1
       features: { tool_use: true, model_discovery: true }
-
-# 纯免费池没有 strong 档模型，别名不能写 auto:strong（会强制 tier=strong 然后无候选）。
-# 统一映射到 auto，交给复杂度分档去选。
-model_aliases:
-  claude-sonnet-4-6: auto
-  claude-opus-4-1: auto
-  claude-haiku-4-5: auto
-  gpt-5-codex: auto
-  gpt-5.1: auto
-  qwen3.7-max: auto
-
-providers:
-  # 上游只走 OpenAI 兼容的 /chat/completions + Bearer 认证，
-  # 所以 base_url 写到 /v1 这一层即可，网关会自己拼 /chat/completions。
-  siliconflow:
-    base_url: "https://api.siliconflow.cn/v1"
-    api_key_env: SILICONFLOW_API_KEY
-    timeout: 120s
-  zhipu:
-    base_url: "https://open.bigmodel.cn/api/paas/v4"
-    api_key_env: ZHIPU_API_KEY
-    timeout: 120s
-  groq:
-    base_url: "https://api.groq.com/openai/v1"
-    api_key_env: GROQ_API_KEY
-    timeout: 120s
-  openrouter:
-    base_url: "https://openrouter.ai/api/v1"
-    api_key_env: OPENROUTER_API_KEY
-    timeout: 120s
-
-# 免费模型定价一律 0：pricing 里的价格允许为 0（只禁负数），
-# 校验又要求无 plan 的模型必须在 pricing 下有定价，所以这一段不能省。
-pricing:
-  peak_hours: "Mon-Fri 09:00-12:00,14:00-18:00 Asia/Shanghai"
-  holidays: []
-  models:
-    GLM-Z1-9B-0414: { peak: { in: 0, out: 0, cache_hit: 0 }, off: { in: 0, out: 0, cache_hit: 0 } }
-    glm-4-flash:    { peak: { in: 0, out: 0, cache_hit: 0 }, off: { in: 0, out: 0, cache_hit: 0 } }
-    Hunyuan-MT-7B:  { peak: { in: 0, out: 0, cache_hit: 0 }, off: { in: 0, out: 0, cache_hit: 0 } }
-    # Groq 与 OpenRouter 的免费模型 ID 拿到 key 后用 /v1/models 核对再补。
-    # OpenRouter 的免费模型 ID 结尾必须带 :free。
-
-models:
-  # tier 只有 strong / light 两档，且被配置校验强制（§9 models.tier）。
-  # 复杂度分档里 C2 桶会强制 tier=strong，纯免费池必须至少有一个 strong 档模型，
-  # 否则复杂请求会以「没有满足约束的候选模型」失败。
-  - id: glm-4-flash
-    provider: zhipu
-    tier: strong
-    quality: 0.82
-    capabilities: [tools, json]     # 上下文与最大输出拿到 key 后实测再改
-    context_limit: 131072
-  - id: GLM-Z1-9B-0414
-    provider: siliconflow
-    tier: light
-    quality: 0.76
-    capabilities: [tools, json]
-    context_limit: 32768
-  - id: Hunyuan-MT-7B
-    provider: siliconflow
-    tier: light
-    quality: 0.70
-    capabilities: [json]            # 翻译专用，不声明 tools
-    context_limit: 32768
 
 routing:
   mode: complexity

@@ -8,13 +8,19 @@
 | 项 | 位置 |
 |---|---|
 | 二进制 | `/usr/bin/llmgw`（0755，任意目录都能执行 `llmgw`） |
-| 配置 | `/etc/llmgw/config.yaml`（0644 root:root） |
+| 网关配置 | `/etc/llmgw/config.yaml`（0644 root:root）——监听、路由权重、缓存、遥测 |
+| 上游配置 | `/etc/llmgw/upstream.yaml`（0644 root:root）——厂商、模型池、定价 |
 | 密钥 | `/etc/llmgw/llmgw.env`（0600 root:root，systemd 以 root 读后注入环境变量） |
 | 状态 | `/var/lib/llmgw/`（用量库、管理覆盖、管理令牌） |
 | 日志 | `/var/log/llmgw/`（决策日志、影子日志、审计日志） |
+| 更新脚本 | `/usr/local/bin/llmgw-update`（一条命令更新，见第 7 节） |
 | 服务 | `llmgw.service`，以专用系统用户 `llmgw` 运行 |
 
 全部在系统路径下，没有任何东西落在家目录里。
+
+配置分成两个文件：网关自己怎么跑在上游配置之外，改上游厂商不用翻网关配置。
+上游文件只允许 `providers` / `models` / `pricing` / `plans` / `model_aliases` 五个段，
+写错段名或字段名会在启动时报错，不会被静默忽略。
 
 ## 端口
 
@@ -22,9 +28,9 @@
 
 | 端口 | 用途 | 绑定 | 说明 |
 |---|---|---|---|
-| 10008 | 业务面 | 0.0.0.0 | OpenAI / Anthropic / Responses 三个兼容入口，局域网客户端连这个 |
-| 10007 | 管理面 | 127.0.0.1 | CLI 与管理 API。**不要**暴露到局域网，配置校验也只允许回环 |
-| 10010 | Web 看板 | 0.0.0.0 | 浏览器看用量、额度、模型池，需管理令牌登录 |
+| 10007 | 业务面 | 0.0.0.0 | OpenAI / Anthropic / Responses 三个兼容入口，局域网客户端连这个 |
+| 10008 | 管理面 | 127.0.0.1 | CLI 与管理 API。**不要**暴露到局域网，配置校验也只允许回环 |
+| 10009 | Web 看板 | 0.0.0.0 | 浏览器看用量、额度、模型池，需管理令牌登录 |
 | 9090 | Prometheus 指标 | 127.0.0.1 | 只绑回环 |
 
 ## 1. 准备二进制
@@ -104,7 +110,7 @@ OPENROUTER_API_KEY=...
 
 ```bash
 sudo systemctl restart llmgw
-sudo llmgw doctor -c /etc/llmgw/config.yaml
+sudo llmgw doctor -c /etc/llmgw/config.yaml --upstream /etc/llmgw/upstream.yaml
 ```
 
 自检全 OK 才算就绪。
@@ -118,7 +124,7 @@ sudo llmgw doctor -c /etc/llmgw/config.yaml
 Anthropic Messages 协议，`base_url` 填裸 origin，不要加 `/v1`：
 
 ```bash
-export ANTHROPIC_BASE_URL=http://192.168.1.50:10008
+export ANTHROPIC_BASE_URL=http://192.168.1.50:10007
 export ANTHROPIC_AUTH_TOKEN=<虚拟 Key>       # 上面 GATEWAY_API_KEY 的值
 export ANTHROPIC_MODEL=auto
 export ANTHROPIC_DEFAULT_SONNET_MODEL=auto
@@ -146,7 +152,7 @@ model_provider = "gateway"
 
 [model_providers.gateway]
 name = "llmgw"
-base_url = "http://192.168.1.50:10008/v1"
+base_url = "http://192.168.1.50:10007/v1"
 env_key = "GATEWAY_API_KEY"
 wire_api = "responses"
 ```
@@ -154,7 +160,7 @@ wire_api = "responses"
 ### OpenAI 兼容客户端（Cline、Roo Code、Cursor、OpenCode、Continue、Goose、WorkBuddy 等）
 
 ```bash
-base_url=http://192.168.1.50:10008/v1
+base_url=http://192.168.1.50:10007/v1
 api_key=<虚拟 Key>
 ```
 
@@ -167,7 +173,7 @@ api_key=<虚拟 Key>
 
 ### Web 看板
 
-浏览器打开 `http://192.168.1.50:10010`，用管理令牌登录：
+浏览器打开 `http://192.168.1.50:10009`，用管理令牌登录：
 
 ```bash
 sudo grep '^GW_ADMIN_TOKEN=' /etc/llmgw/llmgw.env | cut -d= -f2
@@ -176,14 +182,14 @@ sudo grep '^GW_ADMIN_TOKEN=' /etc/llmgw/llmgw.env | cut -d= -f2
 ### 防火墙
 
 ```bash
-sudo ufw allow 10008/tcp   # 业务面
-sudo ufw allow 10010/tcp   # 看板
-# 10007 与 9090 不要放行
+sudo ufw allow 10007/tcp   # 业务面
+sudo ufw allow 10009/tcp   # 看板
+# 10008 与 9090 不要放行
 ```
 
 ## 5. 管理 CLI
 
-`/usr/bin/llmgw` 对所有用户可执行，任意目录都能跑。管理面在 127.0.0.1:10007，
+`/usr/bin/llmgw` 对所有用户可执行，任意目录都能跑。管理面在 127.0.0.1:10008，
 CLI 默认就连这个地址，唯一要补的是管理令牌：
 
 ```bash
@@ -197,7 +203,7 @@ llmgw config get routing.mode
 ```
 
 CLI 只在设置了 `GW_ADMIN_TOKEN`、或当前目录里有 `configs/config.yaml` 时才知道连哪个管理地址，
-默认地址本身就是 127.0.0.1:10007，所以不存在路径问题，只是令牌要备好。
+默认地址本身就是 127.0.0.1:10008，所以不存在路径问题，只是令牌要备好。
 
 ## 6. 上线前要核实的三件事
 
@@ -215,7 +221,28 @@ CLI 只在设置了 `GW_ADMIN_TOKEN`、或当前目录里有 `configs/config.yam
 配置里 `models` 段只放了三个按官方价格页核过存在性的免费模型。
 Groq 与 OpenRouter 的免费模型要等 key 到位后补进 `models` 与 `pricing` 两段。
 
-## 7. 免费额度与限速
+## 7. 更新版本
+
+一条命令搞定，源自动选：国内走 Gitee，国外走 GitHub。
+
+```bash
+sudo llmgw-update                    # 自动选源
+sudo llmgw-update --source gitee     # 强制 Gitee
+sudo llmgw-update --source github    # 强制 GitHub
+sudo llmgw-update --from-source      # 从源码拉最新提交重新构建（需要 Go）
+sudo llmgw-update --version 0.6.1    # 指定版本
+```
+
+脚本做的事：查最新发行版 → 下载 → 校验 sha256 → 备份旧二进制 →
+装到 `/usr/bin/llmgw` → 重启服务 → 探活；探活不过就自动回滚到旧二进制并重启。
+
+自动选源的判断依据是两边发行版 API 的响应耗时，谁快用谁。
+GitHub 目前没有发布发行版（`/releases` 返回空列表），所以在 GitHub 侧会提示改用
+`--from-source`；Gitee 上的 v0.6.1 可以直接下载更新。
+
+源码路径要求机器上有 Go 1.27.4 及以上，仓库会克隆到 `/opt/llmgw-src`。
+
+## 8. 免费额度与限速
 
 | 厂商 | 免费形式 | 每日刷新 | 备注 |
 |---|---|---|---|
@@ -229,14 +256,14 @@ Groq 与 OpenRouter 的免费模型要等 key 到位后补进 `models` 与 `pric
 不含网关识别的额度关键词，所以不会被当成「额度耗尽」，而是计入熔断
 （连续 5 次失败冷却 30 秒）并自动换模型。这是期望行为，决策日志里会看到大量重试。
 
-## 8. 安全边界
+## 9. 安全边界
 
 - 网关不做 TLS，局域网内是明文 HTTP。**不要**做端口转发到公网。
 - 虚拟 Key 一人一把，泄露了就在 `server.api_keys` 里换掉；管理令牌同样。
-- 管理面 10007 与指标 9090 只绑回环，不要改配置暴露出去。
+- 管理面 10008 与指标 9090 只绑回环，不要改配置暴露出去。
 - 局域网之外要用，走 SSH 隧道或 WireGuard。
 
-## 9. 注册入口
+## 10. 注册入口
 
 - 硅基流动 <https://cloud.siliconflow.cn/> —— 手机号注册
 - 智谱开放平台 <https://open.bigmodel.cn/> —— 手机号加实名

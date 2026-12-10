@@ -29,8 +29,12 @@ DIST    ?= dist
 # 指向同一个二进制，避免两套版本各自漂移。go env GOBIN 默认是 ~/go/bin，
 # 多数人不在 PATH 里，所以不用它。
 BINDIR  ?= $(HOME)/.local/bin
-# 本机 systemd 用户单元名，make deploy 用它重启服务。
+# 本机 systemd 用户单元名，make deploy-user 用它重启服务。
 UNIT    ?= llmgw.service
+# 系统级安装目录与 systemd 单元名，make deploy 用它们。
+# 系统级是当前推荐的部署形态：二进制在 /usr/bin，任意用户任意目录都能执行。
+SYSDIR  ?= /usr/bin
+SYSUNIT ?= llmgw.service
 
 # 版本推导。VERSION 可由外部覆盖（发布流水线会显式传）。
 #
@@ -69,7 +73,7 @@ build: ## 编译当前平台的二进制到 ./llmgw
 	@echo "已构建 $(BINARY) （版本 $(VERSION)）"
 
 .PHONY: install
-install: ## 安装到 BINDIR（默认 ~/.local/bin）
+install: ## 安装到 BINDIR（默认 ~/.local/bin，仅本地调试用）
 	@mkdir -p $(BINDIR)
 	@# 先构建到 .new 再 rename：直接覆盖正在运行的二进制会 ETXTBSY 失败，
 	@# rename 是原子的，替换瞬间老进程仍能跑完，新请求由新进程接手。
@@ -77,8 +81,22 @@ install: ## 安装到 BINDIR（默认 ~/.local/bin）
 	@mv -f $(BINDIR)/$(BINARY).new $(BINDIR)/$(BINARY)
 	@echo "已安装到 $(BINDIR)/$(BINARY) （版本 $(VERSION)）"
 
+.PHONY: install-system
+install-system: ## 系统级安装到 SYSDIR（默认 /usr/bin），需要 sudo
+	@# 服务与命令行指向同一个二进制，避免出现两套版本各自漂移。
+	$(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(SYSDIR)/$(BINARY).new $(PKG)
+	sudo mv -f $(SYSDIR)/$(BINARY).new $(SYSDIR)/$(BINARY)
+	@echo "已安装到 $(SYSDIR)/$(BINARY) （版本 $(VERSION)）"
+
 .PHONY: deploy
-deploy: install ## 本机部署新版本：安装并重启 systemd 用户单元
+deploy: install-system ## 系统级部署新版本：装到 /usr/bin 并重启 systemd 服务
+	sudo systemctl restart $(SYSUNIT)
+	@sleep 1
+	@sudo systemctl is-active $(SYSUNIT) && echo "已重启 $(SYSUNIT)"
+	@$(SYSDIR)/$(BINARY) version
+
+.PHONY: deploy-user
+deploy-user: install ## 旧的用户级部署：装到 ~/.local/bin 并重启用户单元
 	@systemctl --user daemon-reload
 	@systemctl --user restart $(UNIT)
 	@sleep 1

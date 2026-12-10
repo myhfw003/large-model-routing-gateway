@@ -1,0 +1,245 @@
+#!/usr/bin/env bash
+# llmgw 一键更新。
+#
+# 用法：
+#   llmgw-update                    自动选源：国内走 Gitee，国外走 GitHub
+#   llmgw-update --source gitee     强制走 Gitee
+#   llmgw-update --source github    强制走 GitHub
+#   llmgw-update --from-source      从源码仓库拉最新提交重新构建（需要 Go）
+#   llmgw-update --version 0.6.1    指定版本（发行版路径）
+#   llmgw-update --ref v0.7.0       指定分支或 tag（源码路径）
+#
+# 流程：下载发行版（或源码构建）→ 校验 → 备份旧二进制 → 安装 → 重启服务 →
+#       健康检查；不健康就回滚到旧二进制并再次重启。
+#
+# 环境变量：
+#   LLMGW_REPO_GITHUB  默认 https://github.com/myhfw003/large-model-routing-gateway
+#   LLMGW_REPO_GITEE   默认 https://gitee.com/myhfw003/large-model-routing-gateway
+#   LLMGW_SRC_DIR      源码目录（源码路径用），默认 /opt/llmgw-src
+#   LLMGW_SERVICE      systemd 服务名，默认 llmgw
+#   LLMGW_CONFIG       网关配置路径，默认 /etc/llmgw/config.yaml
+
+set -euo pipefail
+
+BIN_DEST="/usr/bin/llmgw"
+SRC_DIR="${LLMGW_SRC_DIR:-/opt/llmgw-src}"
+SERVICE="${LLMGW_SERVICE:-llmgw}"
+CONFIG="${LLMGW_CONFIG:-/etc/llmgw/config.yaml}"
+REPO_GITHUB="${LLMGW_REPO_GITHUB:-https://github.com/myhfw003/large-model-routing-gateway}"
+REPO_GITEE="${LLMGW_REPO_GITEE:-https://gitee.com/myhfw003/large-model-routing-gateway}"
+
+SOURCE="auto"
+VERSION=""
+REF=""
+FROM_SOURCE=0
+
+die() { echo "错误: $*" >&2; exit 1; }
+info() { echo "==> $*"; }
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --source) SOURCE="${2:-}"; shift 2 ;;
+    --version) VERSION="${2:-}"; shift 2 ;;
+    --ref) REF="${2:-}"; shift 2 ;;
+    --from-source) FROM_SOURCE=1; shift ;;
+    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    *) die "未知参数 $1" ;;
+  esac
+done
+
+[[ $EUID -eq 0 ]] || die "需要 root 权限，请用 sudo 运行"
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "${WORK}"' EXIT
+
+# --- 平台与产物名 ----------------------------------------------------------
+detect_platform() {
+  local os arch
+  os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+  case "${os}" in
+    linux) os=linux ;;
+    darwin) os=darwin ;;
+    *) die "不支持的系统 ${os}，请用源码构建" ;;
+  esac
+  arch="$(uname -m)"
+  case "${arch}" in
+    x86_64|amd64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) die "不支持的架构 ${arch}，请用源码构建" ;;
+  esac
+  echo "${os}_${arch}"
+}
+
+# --- 源探测 ----------------------------------------------------------------
+# GitHub 在国内常常连不上或者很慢，所以按「谁快用谁」的思路自动选源。
+probe_url() {
+  curl -s -o /dev/null -m 6 -w "%{time_total}" "$1" 2>/dev/null || echo "999"
+}
+
+pick_source() {
+  if [[ "${SOURCE}" != "auto" ]]; then
+    echo "${SOURCE}"
+    return
+  fi
+  local t_gh t_gitee
+  t_gh="$(probe_url "https://api.github.com/repos/${REPO_GITHUB#https://github.com/}/releases/latest")"
+  t_gitee="$(probe_url "https://gitee.com/api/v5/repos/${REPO_GITEE#https://gitee.com/}/releases/latest")"
+  info "探测结果：GitHub ${t_gh}s，Gitee ${t_gitee}s"
+  if [[ "${t_gh}" != "999" && ("${t_gitee}" == "999" || "$(printf '%s\n%s\n' "${t_gh}" "${t_gitee}" | sort -g | head -1)" == "${t_gh}") ]]; then
+    echo "github"
+  else
+    echo "gitee"
+  fi
+}
+
+# --- 版本查询 --------------------------------------------------------------
+latest_version_from_github() {
+  curl -fsS -m 15 "https://api.github.com/repos/${REPO_GITHUB#https://github.com/}/releases/latest" \
+    | python3 -I -c 'import json,sys
+try:
+    d=json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+v=d.get("tag_name") if isinstance(d,dict) else None
+print(v.lstrip("v") if isinstance(v,str) else "")' 2>/dev/null || true
+}
+
+latest_version_from_gitee() {
+  curl -fsS -m 15 "https://gitee.com/api/v5/repos/${REPO_GITEE#https://gitee.com/}/releases/latest" \
+    | python3 -I -c 'import json,sys
+try:
+    d=json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+v=d.get("tag_name") if isinstance(d,dict) else None
+print(v.lstrip("v") if isinstance(v,str) else "")' 2>/dev/null || true
+}
+
+# --- 下载与校验 ------------------------------------------------------------
+download_release() {
+  local src="$1" ver="$2"
+  local base url asset sums
+  case "${src}" in
+    github) base="https://github.com/${REPO_GITHUB#https://github.com/}" ;;
+    gitee)  base="https://gitee.com/${REPO_GITEE#https://gitee.com/}" ;;
+    *) die "未知源 ${src}" ;;
+  esac
+  url="${base}/releases/download/v${ver}/llmgw_${ver}_${PLATFORM}.tar.gz"
+  sums="${base}/releases/download/v${ver}/llmgw_${ver}_checksums.txt"
+  asset="${WORK}/llmgw_${ver}_${PLATFORM}.tar.gz"
+
+  info "下载 ${url}"
+  curl -fL --retry 2 -m 300 -o "${asset}" "${url}" || return 1
+  curl -fsSL -m 60 -o "${WORK}/checksums.txt" "${sums}" || return 1
+
+  info "校验 sha256"
+  ( cd "${WORK}" && grep "llmgw_${ver}_${PLATFORM}.tar.gz" checksums.txt | sha256sum -c - ) || return 1
+
+  tar -xzf "${asset}" -C "${WORK}" || return 1
+  local bin="${WORK}/llmgw_${ver}_${PLATFORM}/llmgw"
+  [[ -x "${bin}" ]] || return 1
+  cp "${bin}" "${WORK}/llmgw.new"
+  return 0
+}
+
+# --- 从源码构建 ------------------------------------------------------------
+build_from_source() {
+  local ref="${REF:-main}"
+  command -v git >/dev/null 2>&1 || die "从源码构建需要 git"
+  local go_bin
+  go_bin="$(command -v go || true)"
+  if [[ -z "${go_bin}" ]]; then
+    for c in /usr/local/go/bin/go "${HOME}/sdk/go1.27.4/go/bin/go"; do
+      [[ -x "$c" ]] && { go_bin="$c"; break; }
+    done
+  fi
+  [[ -n "${go_bin}" ]] || die "找不到 go 命令（go.mod 要求 1.27.4 以上）"
+
+  if [[ ! -d "${SRC_DIR}/.git" ]]; then
+    info "克隆源码到 ${SRC_DIR}"
+    install -d -m 0755 "$(dirname "${SRC_DIR}")"
+    git clone --quiet "${REPO_GITHUB}" "${SRC_DIR}" || git clone --quiet "${REPO_GITEE}" "${SRC_DIR}" \
+      || die "克隆仓库失败"
+  fi
+  info "拉取 ${ref}"
+  git -C "${SRC_DIR}" fetch --quiet --all --tags || true
+  git -C "${SRC_DIR}" checkout --quiet "${ref}" || die "检出 ${ref} 失败"
+  git -C "${SRC_DIR}" pull --quiet --ff-only || true
+
+  info "构建（$(${go_bin} version)）"
+  ( cd "${SRC_DIR}" && CGO_ENABLED=0 "${go_bin}" build -trimpath -ldflags "-s -w" -o "${WORK}/llmgw.new" ./cmd/llmgw ) \
+    || die "构建失败"
+}
+
+# --- 安装、重启、健康检查、回滚 --------------------------------------------
+health_check() {
+  local i port host
+  systemctl is-active --quiet "${SERVICE}" || return 1
+  # 端口从配置文件里取，取不到就只看进程状态。
+  port="$(grep -E '^[[:space:]]*addr:' "${CONFIG}" 2>/dev/null | head -1 | sed -E 's/.*"([^"]+)".*/\1/' | awk -F: '{print $NF}')"
+  [[ -n "${port}" ]] || return 0
+  host="127.0.0.1"
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    # 401/403 也算活着——说明服务在监听，只是没带对凭据。
+    code="$(curl -s -o /dev/null -m 3 -w '%{http_code}' "http://${host}:${port}/v1/models" 2>/dev/null || echo 000)"
+    if [[ "${code}" != "000" && "${code}" != "500" && "${code}" != "502" && "${code}" != "503" ]]; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+install_and_restart() {
+  info "备份旧二进制到 ${BIN_DEST}.bak"
+  [[ -f "${BIN_DEST}" ]] && cp -a "${BIN_DEST}" "${BIN_DEST}.bak"
+  install -m 0755 -o root -g root "${WORK}/llmgw.new" "${BIN_DEST}"
+  info "重启服务"
+  systemctl restart "${SERVICE}"
+  sleep 1
+  if ! health_check; then
+    echo "健康检查失败，回滚" >&2
+    if [[ -f "${BIN_DEST}.bak" ]]; then
+      install -m 0755 -o root -g root "${BIN_DEST}.bak" "${BIN_DEST}"
+      systemctl restart "${SERVICE}"
+      sleep 1
+      systemctl is-active "${SERVICE}" && echo "已回滚到旧版本" >&2
+    fi
+    journalctl -u "${SERVICE}" -n 30 --no-pager >&2 || true
+    die "更新失败"
+  fi
+  info "更新完成"
+  "${BIN_DEST}" version
+}
+
+# --- 主流程 ----------------------------------------------------------------
+PLATFORM="$(detect_platform)"
+
+if [[ "${FROM_SOURCE}" -eq 1 ]]; then
+  build_from_source
+  install_and_restart
+  exit 0
+fi
+
+src="$(pick_source)"
+info "使用源：${src}"
+
+ver="${VERSION}"
+if [[ -z "${ver}" ]]; then
+  case "${src}" in
+    github) ver="$(latest_version_from_github)" ;;
+    gitee)  ver="$(latest_version_from_gitee)" ;;
+  esac
+  if [[ -z "${ver}" ]]; then
+    echo "该源上没有可用的发行版（GitHub 目前尚未发布发行版，Gitee 上有）。" >&2
+    echo "可以改用源码更新：llmgw-update --from-source" >&2
+    exit 1
+  fi
+fi
+info "目标版本：${ver}"
+
+if ! download_release "${src}" "${ver}"; then
+  echo "发行版下载失败，改用源码构建" >&2
+  build_from_source
+fi
+install_and_restart
