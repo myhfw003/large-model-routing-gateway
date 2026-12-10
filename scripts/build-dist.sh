@@ -50,6 +50,7 @@ for t in "${targets[@]}"; do
   # 带上 Debian 部署包：下载发行版压缩包就能直接跑 install.sh 装系统级服务。
   mkdir -p "$work/$base/deploy/debian"
   cp deploy/debian/config.yaml deploy/debian/upstream.yaml \
+     deploy/debian/upstream-siliconflow.yaml \
      deploy/debian/install.sh deploy/debian/llmgw.service \
      deploy/debian/llmgw-update deploy/debian/llmgw-fetch \
      deploy/debian/migrate-from-user.sh deploy/debian/README.md \
