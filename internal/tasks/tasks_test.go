@@ -188,3 +188,28 @@ func TestRedisStoreRoundTrip(t *testing.T) {
 		t.Error("过期任务不应留下残留键")
 	}
 }
+
+// 进程内任务表不能只增不减：任务里存着完整请求体与响应体，
+// 客户端不来轮询时也要能靠过期时间清掉。
+func TestMemoryStoreSweepsExpired(t *testing.T) {
+	s := NewMemoryStore()
+	ctx := context.Background()
+	if _, err := s.Enqueue(ctx, Task{ID: "a", Client: "c", ExpiresAt: time.Now().Add(-time.Second)}, 0); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	s.mu.Lock()
+	before := len(s.items)
+	s.mu.Unlock()
+	if before != 1 {
+		t.Fatalf("初始条目数 = %d", before)
+	}
+	if _, err := s.Enqueue(ctx, Task{ID: "b", Client: "c", ExpiresAt: time.Now().Add(time.Hour)}, 0); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	s.mu.Lock()
+	after := len(s.items)
+	s.mu.Unlock()
+	if after != 1 {
+		t.Fatalf("过期任务未被清理，条目数 = %d", after)
+	}
+}

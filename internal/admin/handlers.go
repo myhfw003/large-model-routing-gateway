@@ -34,9 +34,16 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			enabledLight++
 		}
 	}
+	// 用量明细因队列满被丢弃的条数：这是「数据在悄悄变少」的信号，
+	// 必须能从 status 看到，否则看板上的数字只是变小，没人会发现。
+	usageDropped := int64(0)
+	if d, ok := s.deps.Usage.(interface{ Dropped() int64 }); ok {
+		usageDropped = d.Dropped()
+	}
 	writeAdminJSON(w, http.StatusOK, map[string]any{
 		"version":        s.deps.Version,
 		"uptime_seconds": int(time.Since(s.start).Seconds()),
+		"usage_dropped":  usageDropped,
 		"routing_mode":   cfg.Routing.Mode,
 		"alpha":          cfg.Routing.Alpha,
 		"models": map[string]any{

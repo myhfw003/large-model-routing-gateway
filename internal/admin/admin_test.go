@@ -667,3 +667,48 @@ func TestUsagePeriod(t *testing.T) {
 		}
 	}
 }
+
+// fakeDroppingUsage 只实现 Dropped；status 不调用 UsageQuerier 的查询方法。
+type fakeDroppingUsage struct {
+	UsageQuerier
+	dropped int64
+}
+
+func (f fakeDroppingUsage) Dropped() int64 { return f.dropped }
+
+// 用量明细被丢弃是「数据在悄悄变少」，必须在 status 里能看到，
+// 否则看板上的数字只是变小，没人会发现少了记录。
+func TestAdminStatusSurfacesUsageDropped(t *testing.T) {
+	h := newHarness(t)
+	srv, err := New(Deps{
+		Config:    h.store,
+		Version:   "test",
+		Health:    health.New(),
+		Usage:     fakeDroppingUsage{dropped: 7},
+		Token:     "admin-token",
+		AdminAddr: "127.0.0.1:10008",
+		AuditPath: filepath.Join(t.TempDir(), "audit.jsonl"),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/status", nil)
+	req.RemoteAddr = "127.0.0.1:34567"
+	req.Header.Set("Authorization", "Bearer admin-token")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d", rec.Code)
+	}
+	var st struct {
+		UsageDropped int64 `json:"usage_dropped"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.UsageDropped != 7 {
+		t.Errorf("usage_dropped = %d，期望 7", st.UsageDropped)
+	}
+}

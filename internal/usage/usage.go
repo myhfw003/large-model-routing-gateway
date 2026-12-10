@@ -78,6 +78,9 @@ type Store struct {
 	enqueued atomic.Int64
 	written  atomic.Int64
 	dropped  atomic.Int64
+
+	// lastDropWarn 是上一次「队列满丢弃」告警的 UnixNano，用于限流打印。
+	lastDropWarn atomic.Int64
 }
 
 // Open 打开（必要时创建）用量库，建表并启动后台写入。
@@ -121,6 +124,11 @@ func Open(path string, retention time.Duration) (*Store, error) {
 		done:      make(chan struct{}),
 		retention: retention,
 	}
+	// 启动时先清一次过期记录：否则每次重启都要再等 24 小时才轮到第一次清理，
+	// 过期数据在保留期外还能被查询、还占着磁盘。
+	if retention > 0 {
+		s.prune(time.Now())
+	}
 	s.wg.Add(1)
 	go s.loop()
 	return s, nil
@@ -159,8 +167,15 @@ func (s *Store) Record(rec telemetry.DecisionRecord) {
 	select {
 	case s.ch <- rec:
 	default:
-		s.dropped.Add(1)
+		total := s.dropped.Add(1)
 		s.written.Add(1) // 视为已处理，避免 WaitIdle 一直被阻塞
+		// 队列满意味着用量明细开始丢数据，这是需要人知道的事：不打印的话，
+		// 看板和报表只是数字变小，没人会发现少了记录。限流到每分钟一条。
+		now := time.Now().UnixNano()
+		if last := s.lastDropWarn.Load(); now-last > int64(time.Minute) && s.lastDropWarn.CompareAndSwap(last, now) {
+			log.Printf("用量库队列已满，开始丢弃用量记录（累计丢弃 %d 条）；"+
+				"写入跟不上请求量，可调大 telemetry.usage_db 所在磁盘或缩短保留期", total)
+		}
 	}
 }
 

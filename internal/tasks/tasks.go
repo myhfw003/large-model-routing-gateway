@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 )
@@ -96,6 +97,7 @@ func (s *MemoryStore) Enqueue(_ context.Context, t Task, maxQueue int) (bool, er
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.sweepLocked(s.now())
 	if maxQueue > 0 && len(s.queue) >= maxQueue {
 		return false, nil
 	}
@@ -104,6 +106,36 @@ func (s *MemoryStore) Enqueue(_ context.Context, t Task, maxQueue int) (bool, er
 	s.items[key] = &copied
 	s.queue = append(s.queue, key)
 	return true, nil
+}
+
+// maxMemoryTasks 是进程内任务表的上限。任务里存着完整请求体与响应体，
+// 只靠「读过且已过期」删除，在客户端不来轮询时等于永不释放。
+const maxMemoryTasks = 2048
+
+// sweepLocked 清掉过期任务；超过上限时再按过期时间淘汰。调用方必须持有 s.mu。
+func (s *MemoryStore) sweepLocked(now time.Time) {
+	for key, item := range s.items {
+		if expired(*item, now) {
+			delete(s.items, key)
+		}
+	}
+	if len(s.items) <= maxMemoryTasks {
+		return
+	}
+	// 还没过期的也超出上限：按过期时间从早到晚丢，最不可能被再读到的先丢。
+	keys := make([]string, 0, len(s.items))
+	for key := range s.items {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		return s.items[keys[i]].ExpiresAt.Before(s.items[keys[j]].ExpiresAt)
+	})
+	for _, key := range keys {
+		if len(s.items) <= maxMemoryTasks*9/10 {
+			return
+		}
+		delete(s.items, key)
+	}
 }
 
 // Dequeue 取出最早的任务。
@@ -154,6 +186,7 @@ func (s *MemoryStore) Save(_ context.Context, t Task) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.sweepLocked(s.now())
 	copied := t
 	s.items[taskKey(t.Client, t.ID)] = &copied
 	return nil

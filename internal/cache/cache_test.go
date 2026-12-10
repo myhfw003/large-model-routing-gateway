@@ -3,6 +3,7 @@ package cache
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -123,7 +124,7 @@ func TestPrefixHash(t *testing.T) {
 }
 
 func TestMemoryCacheTTL(t *testing.T) {
-	c := NewMemory()
+	c := NewMemory(0, 0)
 	ctx := context.Background()
 	entry := Entry{Body: []byte(`{"ok":1}`)}
 	c.Set(ctx, "k", entry, 20*time.Millisecond)
@@ -133,5 +134,48 @@ func TestMemoryCacheTTL(t *testing.T) {
 	time.Sleep(30 * time.Millisecond)
 	if _, ok := c.Get(ctx, "k"); ok {
 		t.Fatal("过期条目不应命中")
+	}
+}
+
+// 进程内缓存必须有上界：键按请求内容生成，命中率低时条目只增不减。
+func TestMemoryCacheEvictsBeyondEntries(t *testing.T) {
+	c := NewMemory(10, 0)
+	ctx := context.Background()
+	for i := 0; i < 100; i++ {
+		c.Set(ctx, fmt.Sprintf("k%03d", i), Entry{Body: []byte("x")}, time.Hour)
+	}
+	if n := c.Len(); n > 10 {
+		t.Fatalf("条目数 = %d，超过上限 10", n)
+	}
+	// 最近写入的条目要还在，淘汰的是更早过期的。
+	if _, ok := c.Get(ctx, "k099"); !ok {
+		t.Error("最新写入的条目不应被淘汰")
+	}
+}
+
+func TestMemoryCacheEvictsBeyondBytes(t *testing.T) {
+	c := NewMemory(0, 100)
+	ctx := context.Background()
+	for i := 0; i < 10; i++ {
+		c.Set(ctx, fmt.Sprintf("k%d", i), Entry{Body: make([]byte, 30)}, time.Hour)
+	}
+	if b := c.Bytes(); b > 100 {
+		t.Fatalf("字节数 = %d，超过上限 100", b)
+	}
+}
+
+// 过期条目在写入路径上就被清掉，不必等它被再次读到。
+func TestMemoryCacheDropsExpiredOnWrite(t *testing.T) {
+	c := NewMemory(100, 0)
+	ctx := context.Background()
+	c.Set(ctx, "old", Entry{Body: []byte("x")}, time.Millisecond)
+	time.Sleep(5 * time.Millisecond)
+	c.Set(ctx, "new1", Entry{Body: []byte("y")}, time.Hour)
+	c.Set(ctx, "new2", Entry{Body: []byte("z")}, time.Hour)
+	if _, ok := c.Get(ctx, "old"); ok {
+		t.Fatal("过期条目应在淘汰时被清掉")
+	}
+	if c.Len() > 2 {
+		t.Fatalf("条目数 = %d，期望只保留未过期的 1 条", c.Len())
 	}
 }
