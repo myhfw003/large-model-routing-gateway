@@ -166,3 +166,63 @@ func TestStreamEncoder(t *testing.T) {
 		t.Error("role chunk 必须最先发送")
 	}
 }
+
+// 流式工具调用增量必须带 index：客户端靠它把同一工具调用的多段 arguments 拼起来。
+// 第一个工具调用的下标是 0，早先的实现给 index 加了 omitempty，
+// 于是 0 被整个丢掉，客户端按 index 归并时拿不到这个工具调用。
+func TestStreamEncoderToolCallAlwaysCarriesIndex(t *testing.T) {
+	var buf bytes.Buffer
+	enc := NewStreamEncoder(&buf, nil, "auto")
+
+	events := []ir.Event{
+		{Kind: ir.EventToolDelta, ToolIndex: 0, ToolCallID: "call_1", ToolName: "read", ArgsDelta: `{"p`},
+		{Kind: ir.EventToolDelta, ToolIndex: 0, ToolCallID: "call_1", ArgsDelta: `ath":"/tmp"}`},
+		{Kind: ir.EventToolDelta, ToolIndex: 1, ToolCallID: "call_2", ToolName: "write", ArgsDelta: `{}`},
+		{Kind: ir.EventDone, FinishReason: ir.FinishToolUse},
+	}
+	for _, ev := range events {
+		if err := enc.Write(ev); err != nil {
+			t.Fatalf("Write(%s) 报错: %v", ev.Kind, err)
+		}
+	}
+
+	// 逐帧解析，断言每个带 tool_calls 的增量都有 index，且值与事件里的下标一致。
+	got := []int{}
+	for _, line := range strings.Split(buf.String(), "\n") {
+		if !strings.HasPrefix(line, "data: ") || line == "data: [DONE]" {
+			continue
+		}
+		var chunk struct {
+			Choices []struct {
+				Delta struct {
+					ToolCalls []map[string]json.RawMessage `json:"tool_calls"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &chunk); err != nil {
+			t.Fatalf("SSE 帧不是合法 JSON: %v", err)
+		}
+		for _, c := range chunk.Choices {
+			for _, tc := range c.Delta.ToolCalls {
+				raw, ok := tc["index"]
+				if !ok {
+					t.Fatalf("工具调用增量缺少 index 字段: %s", line)
+				}
+				var idx int
+				if err := json.Unmarshal(raw, &idx); err != nil {
+					t.Fatalf("index 不是整数: %s", line)
+				}
+				got = append(got, idx)
+			}
+		}
+	}
+	want := []int{0, 0, 1}
+	if len(got) != len(want) {
+		t.Fatalf("工具调用增量数量不对: got=%v want=%v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("第 %d 个工具调用增量 index 不对: got=%d want=%d", i, got[i], want[i])
+		}
+	}
+}
