@@ -83,86 +83,17 @@ install -d -m 0750 -o "${RUN_USER}" -g "${RUN_USER}" "${STATE_DIR}"
 install -d -m 0750 -o "${RUN_USER}" -g "${RUN_USER}" "${LOG_DIR}"
 
 # --- 3. 拆分配置并改端口与路径 ---------------------------------------------
+# 拆分交给网关自己干（llmgw config split）：不依赖 python3 与 PyYAML，
+# root 环境下往往没有 PyYAML。
 info "拆分配置"
-python3 - "$OLD_CFG" "${CONF_DIR}/config.yaml" "${CONF_DIR}/upstream.yaml" <<'PYEOF'
-import re, sys, yaml
-
-src, dst_conf, dst_up = sys.argv[1], sys.argv[2], sys.argv[3]
-
-
-class Loader(yaml.SafeLoader):
-    """按 YAML 1.2 解析布尔值。
-
-    PyYAML 默认走 YAML 1.1，会把 off / on / yes / no 当成布尔值——
-    而 pricing 里正好有 `off:` 这个键（空闲价），会被解析成 False。
-    Go 的 yaml.v3 用的是 1.2 语义，这里对齐它。
-    """
-
-
-Loader.yaml_implicit_resolvers = {
-    k: [(tag, regexp) for tag, regexp in v if tag != "tag:yaml.org,2002:bool"]
-    for k, v in yaml.SafeLoader.yaml_implicit_resolvers.items()
-}
-Loader.add_implicit_resolver(
-    "tag:yaml.org,2002:bool",
-    re.compile(r"^(?:true|false)$", re.IGNORECASE),
-    list("tTfF"),
-)
-
-
-def dump(obj, path):
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("# 由 migrate-from-user.sh 从原配置拆分生成。\n")
-        f.write("# 网关自身配置与上游厂商配置分开存放。\n")
-        yaml.safe_dump(obj, f, allow_unicode=True, sort_keys=False, default_flow_style=False)
-
-
-with open(src, encoding="utf-8") as f:
-    cfg = yaml.load(f, Loader=Loader) or {}
-
-UPSTREAM_SECTIONS = ["model_aliases", "providers", "pricing", "plans", "models"]
-
-conf = {k: v for k, v in cfg.items() if k not in UPSTREAM_SECTIONS}
-up = {k: cfg[k] for k in UPSTREAM_SECTIONS if k in cfg}
-
-def set_port(key, port):
-    sec = conf.get(key)
-    if not isinstance(sec, dict):
-        return
-    addr = sec.get("addr")
-    if not isinstance(addr, str):
-        return
-    host = addr.rsplit(":", 1)[0] if ":" in addr else ""
-    sec["addr"] = f"{host}:{port}"
-
-# 端口：业务 10007、管理 10008、看板 10009
-set_port("server", 10007)
-set_port("admin", 10008)
-set_port("ui", 10009)
-
-# 路径：全部改成系统路径
-admin = conf.setdefault("admin", {})
-admin["token_file"] = "/var/lib/llmgw/admin-token"
-admin["overrides_file"] = "/var/lib/llmgw/overrides.yaml"
-admin["audit_log"] = "/var/log/llmgw/admin-audit.jsonl"
-
-tel = conf.setdefault("telemetry", {})
-tel["decision_log"] = "/var/log/llmgw/decision.jsonl"
-tel["shadow_log"] = "/var/log/llmgw/shadow.jsonl"
-tel["usage_db"] = "/var/lib/llmgw/usage.db"
-tel["metrics_addr"] = "127.0.0.1:9090"
-
-def dump(obj, path):
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("# 由 migrate-from-user.sh 从原配置拆分生成。\n")
-        f.write("# 网关自身配置与上游厂商配置分开存放。\n")
-        yaml.safe_dump(obj, f, allow_unicode=True, sort_keys=False, default_flow_style=False)
-
-dump(conf, dst_conf)
-dump(up, dst_up)
-print(f"  网关配置 {dst_conf}")
-print(f"  上游配置 {dst_up}")
-PYEOF
+/usr/bin/llmgw config split \
+  -c "${OLD_CFG}" -o "${CONF_DIR}" \
+  --server-addr 0.0.0.0:10007 \
+  --admin-addr 127.0.0.1:10008 \
+  --ui-addr 0.0.0.0:10009 \
+  --state-dir "${STATE_DIR}" \
+  --log-dir "${LOG_DIR}" \
+  || die "拆分配置失败"
 
 # --- 4. 迁移密钥与数据 -----------------------------------------------------
 if [[ -f "${OLD_ENV}" ]]; then

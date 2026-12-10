@@ -221,7 +221,11 @@ func printBypass(b struct {
 
 func cmdConfig(args []string) error {
 	if len(args) == 0 {
-		return &exitError{Code: 1, Msg: "用法: llmgw config get|set|unset|reload"}
+		return &exitError{Code: 1, Msg: "用法: llmgw config get|set|unset|reload|diff|split"}
+	}
+	// split 是纯本地的文件操作，不经过管理 API。
+	if args[0] == "split" {
+		return cmdConfigSplit(args[1:])
 	}
 	c, err := newAdminClient()
 	if err != nil {

@@ -32,6 +32,14 @@ func (d *Duration) UnmarshalYAML(node *yaml.Node) error {
 	return nil
 }
 
+// MarshalYAML 输出成 "30s" 这样的字符串，与 UnmarshalYAML 对称。
+//
+// 不实现的话 yaml 会按底层 int64 写成纳秒数字（30000000000），
+// 那既不好读，也解析不回来——UnmarshalYAML 只接受字符串。
+func (d Duration) MarshalYAML() (any, error) {
+	return d.Std().String(), nil
+}
+
 // Config 是 config.yaml 的完整结构。
 type Config struct {
 	Server       ServerConfig              `yaml:"server"`
