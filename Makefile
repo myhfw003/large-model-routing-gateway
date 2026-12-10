@@ -21,7 +21,7 @@
 SHELL := /bin/bash
 .DEFAULT_GOAL := help
 
-GO      ?= go
+GO      ?= $(firstword $(wildcard $(HOME)/sdk/go*/go/bin/go) go)
 BINARY  ?= llmgw
 PKG     ?= ./cmd/llmgw
 DIST    ?= dist

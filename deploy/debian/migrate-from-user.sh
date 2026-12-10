@@ -55,6 +55,15 @@ cp -a "${OLD_CFG}" "${BACKUP}/config.yaml.orig"
 [[ -f "${OLD_UNIT}" ]] && cp -a "${OLD_UNIT}" "${BACKUP}/llmgw.user.service"
 [[ -f "${OLD_ENV}" ]] && cp -a "${OLD_ENV}" "${BACKUP}/llmgw.env.orig"
 
+# --- 1.1 二进制版本检查 ----------------------------------------------------
+# 新的系统服务要用 --upstream 加载上游配置，老二进制不认这个参数。
+if [[ ! -x /usr/bin/llmgw ]]; then
+  die "找不到 /usr/bin/llmgw。请先执行 make install-system 把新版本装上再迁移"
+fi
+if ! /usr/bin/llmgw serve --help 2>&1 | grep -q -- "--upstream"; then
+  die "/usr/bin/llmgw 版本太旧（不支持 --upstream）。请先执行 make install-system 更新二进制再迁移"
+fi
+
 # --- 2. 用户与目录 ---------------------------------------------------------
 if ! id -u "${RUN_USER}" >/dev/null 2>&1; then
   info "创建系统用户 ${RUN_USER}"
@@ -180,9 +189,29 @@ fi
 # --- 5. 切服务 -------------------------------------------------------------
 info "停用户级服务"
 sudo -u "${OLD_USER}" env XDG_RUNTIME_DIR="/run/user/$(id -u "${OLD_USER}")" \
-  systemctl --user stop llmgw.service 2>/dev/null || systemctl --user stop llmgw.service 2>/dev/null || true
+  systemctl --user stop llmgw.service 2>/dev/null || true
+# 用户总线连不上时 systemctl 会失败，用 pkill 兜底。
+if pgrep -u "${OLD_USER}" -f "llmgw serve" >/dev/null 2>&1; then
+  info "用户级服务未响应停止信号，改用 pkill"
+  pkill -u "${OLD_USER}" -f "llmgw serve" || true
+  sleep 2
+  pkill -9 -u "${OLD_USER}" -f "llmgw serve" 2>/dev/null || true
+fi
 sudo -u "${OLD_USER}" env XDG_RUNTIME_DIR="/run/user/$(id -u "${OLD_USER}")" \
   systemctl --user disable llmgw.service 2>/dev/null || true
+
+# 旧实例的管理口是 10007，新实例的业务口也是 10007——旧进程必须真的退出。
+if pgrep -u "${OLD_USER}" -f "llmgw serve" >/dev/null 2>&1; then
+  die "旧实例还在运行，请先手动停掉（pkill -u ${OLD_USER} -f 'llmgw serve'）再重跑"
+fi
+if command -v ss >/dev/null 2>&1; then
+  for p in 10007 10008 10009; do
+    if ss -ltn 2>/dev/null | grep -q ":${p} "; then
+      die "端口 ${p} 仍被占用，请先停掉占用进程再重跑"
+    fi
+  done
+fi
+
 if [[ -f "${OLD_UNIT}" ]]; then
   mv "${OLD_UNIT}" "${OLD_UNIT}.migrated"
   info "原用户级单元已改名：${OLD_UNIT}.migrated"
