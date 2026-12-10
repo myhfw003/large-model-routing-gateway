@@ -24,8 +24,39 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
+// LoadBase 读取配置文件并只做结构校验，跳过依赖模型池的检查。
+// 用于「模型定义在上游配置文件」的部署：此时主配置里没有 models 段，
+// 完整校验必然失败，模型池的检查留到合并之后做。
+func LoadBase(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("读取配置 %s: %w", path, err)
+	}
+	cfg, err := parse(data)
+	if err != nil {
+		return nil, fmt.Errorf("配置 %s: %w", path, err)
+	}
+	cfg.skipPoolValidation = true
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("配置 %s: 校验失败:\n%w", path, err)
+	}
+	return cfg, nil
+}
+
 // Parse 解析并校验配置内容。
 func Parse(data []byte) (*Config, error) {
+	cfg, err := parse(data)
+	if err != nil {
+		return nil, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("校验失败:\n%w", err)
+	}
+	return cfg, nil
+}
+
+// parse 只做解析与默认值填充，不校验。
+func parse(data []byte) (*Config, error) {
 	var cfg Config
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
@@ -33,9 +64,6 @@ func Parse(data []byte) (*Config, error) {
 		return nil, fmt.Errorf("解析 YAML: %w", err)
 	}
 	cfg.applyDefaults()
-	if err := cfg.Validate(); err != nil {
-		return nil, fmt.Errorf("校验失败:\n%w", err)
-	}
 	return &cfg, nil
 }
 
@@ -78,7 +106,7 @@ func (c *Config) applyDefaults() {
 
 	a := &c.Admin
 	if a.Addr == "" {
-		a.Addr = "127.0.0.1:10007"
+		a.Addr = "127.0.0.1:10008"
 	}
 	if a.TokenEnv == "" {
 		a.TokenEnv = "GW_ADMIN_TOKEN"
@@ -98,7 +126,7 @@ func (c *Config) applyDefaults() {
 
 	u := &c.UI
 	if u.Addr == "" {
-		u.Addr = "127.0.0.1:10010"
+		u.Addr = "127.0.0.1:10009"
 	}
 	if u.SessionTTL == 0 {
 		u.SessionTTL = Duration(12 * time.Hour)

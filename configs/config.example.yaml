@@ -4,7 +4,7 @@
 # 这是完整参考示例。新用户建议运行 `llmgw init` 生成自己的 configs/config.yaml，
 # 只保留实际使用的厂商和模型。
 server:
-  addr: "127.0.0.1:10008"    # 本机 Agent 场景默认只监听 loopback；避开常用的 8080
+  addr: "127.0.0.1:10007"    # 本机 Agent 场景默认只监听 loopback；避开常用的 8080
   read_timeout: 30s
   write_timeout: 0s          # SSE 长连接，不设全局写超时
   first_byte_timeout: 30s
@@ -19,7 +19,7 @@ server:
 
 admin:                       # 管理面：CLI 与 loopback 管理 API，见 §10
   enabled: true
-  addr: "127.0.0.1:10007"     # 必须回环；不要暴露到 0.0.0.0
+  addr: "127.0.0.1:10008"     # 必须回环；不要暴露到 0.0.0.0
   token_env: GW_ADMIN_TOKEN  # 未设置时自动生成并落盘到 token_file
   token_file: "~/.llmgw/admin-token"  # 默认用户级目录，任意 cwd 下 CLI 均可读取
   overrides_file: "data/overrides.yaml"   # CLI config set 的持久化覆盖
@@ -29,7 +29,7 @@ admin:                       # 管理面：CLI 与 loopback 管理 API，见 §1
 
 ui:                           # Web 看板：浏览器里看用量、额度、模型池，见 §10.8
   enabled: true
-  addr: "127.0.0.1:10010"    # 绑 0.0.0.0 可在局域网用手机访问；须用管理令牌登录
+  addr: "127.0.0.1:10009"    # 绑 0.0.0.0 可在局域网用手机访问；须用管理令牌登录
   session_ttl: 12h
   read_only: true            # 只读看板；暂不开放配置写接口
 

@@ -25,7 +25,7 @@ admin:
 
 ui:
   enabled: true
-  addr: "127.0.0.1:10010"
+  addr: "127.0.0.1:10009"
   session_ttl: 12h
   read_only: true
 

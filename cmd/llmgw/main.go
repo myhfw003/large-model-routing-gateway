@@ -100,23 +100,31 @@ func usage() {
 `)
 }
 
+// loadConfig 读取主配置。只做结构校验：模型可能定义在上游配置文件里，
+// 模型池的完整检查在合并之后做。
 func loadConfig(path string) (*config.Config, error) {
-	cfg, err := config.Load(path)
+	cfg, err := config.LoadBase(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("%w\n提示：还没有配置文件，先运行 llmgw init -o %s", err, path)
 		}
 		return nil, err
 	}
-	if _, err := cost.ParseSchedule(cfg.Pricing.PeakHours); err != nil {
-		return nil, fmt.Errorf("pricing.peak_hours 无法解析: %w", err)
-	}
 	return cfg, nil
+}
+
+// loadFullConfig 按「主配置 ⊕ 上游配置 ⊕ 覆盖」加载，用于 doctor 展示真实生效的模型池。
+func loadFullConfig(cfgPath string, upstreamPaths []string) (*config.Config, error) {
+	base, err := config.LoadBase(cfgPath)
+	if err != nil {
+		return nil, err
+	}
+	return config.LoadLayeredMulti([]string{cfgPath}, upstreamPaths, base.Admin.OverridesFile)
 }
 
 // isLoopbackAddr 判断监听地址是否只绑回环。
 //
-// 空 host（如 ":10010"）按所有网卡处理，不算回环。
+// 空 host（如 ":10009"）按所有网卡处理，不算回环。
 func isLoopbackAddr(addr string) bool {
 	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
 	if err != nil {
@@ -133,6 +141,8 @@ func isLoopbackAddr(addr string) bool {
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	cfgPath := fs.String("c", "configs/config.yaml", "配置文件路径")
+	upstreamPaths := &pathList{}
+	fs.Var(upstreamPaths, "upstream", "上游厂商配置文件路径（可重复；只允许 providers/models/pricing/plans/model_aliases）")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -146,9 +156,12 @@ func cmdServe(args []string) error {
 	if err != nil {
 		return err
 	}
-	cfg, err := config.LoadLayered(*cfgPath, base.Admin.OverridesFile)
+	cfg, err := config.LoadLayeredMulti([]string{*cfgPath}, *upstreamPaths, base.Admin.OverridesFile)
 	if err != nil {
 		return err
+	}
+	if _, err := cost.ParseSchedule(cfg.Pricing.PeakHours); err != nil {
+		return fmt.Errorf("pricing.peak_hours 无法解析: %w", err)
 	}
 	keys, keyWarnings, err := identity.NewKeyRing(cfg, os.Getenv)
 	if err != nil {
@@ -214,9 +227,9 @@ func cmdServe(args []string) error {
 		return err
 	}
 
-	// reload 是所有热加载路径的唯一入口：基线 ⊕ overrides → 校验 → 原子替换。
+	// reload 是所有热加载路径的唯一入口：基线 ⊕ 上游 ⊕ overrides → 校验 → 原子替换。
 	reload := func() error {
-		next, err := config.LoadLayered(*cfgPath, store.Get().Admin.OverridesFile)
+		next, err := config.LoadLayeredMulti([]string{*cfgPath}, *upstreamPaths, store.Get().Admin.OverridesFile)
 		if err != nil {
 			return err
 		}
@@ -266,6 +279,7 @@ func cmdServe(args []string) error {
 		adminSrv, err = admin.New(admin.Deps{
 			Config:           store,
 			BasePath:         *cfgPath,
+			UpstreamPaths:    *upstreamPaths,
 			OverridesPath:    cfg.Admin.OverridesFile,
 			Version:          version,
 			Health:           breaker,
@@ -455,6 +469,8 @@ func logStartup(cfg *config.Config, keys *identity.KeyRing, cfgPath string) {
 func cmdDoctor(args []string) error {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	cfgPath := fs.String("c", "configs/config.yaml", "配置文件路径")
+	upstreamPaths := &pathList{}
+	fs.Var(upstreamPaths, "upstream", "上游厂商配置文件路径（可重复）")
 	jsonOut := fs.Bool("json", false, "输出 JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -479,6 +495,28 @@ func cmdDoctor(args []string) error {
 		add("配置", false, err.Error())
 	} else {
 		add("配置", true, fmt.Sprintf("已加载 %d 个模型", len(cfg.Models)))
+	}
+
+	// 上游配置文件单独自检：段写错、字段拼错都在这里报出来。
+	if len(*upstreamPaths) > 0 {
+		for _, p := range *upstreamPaths {
+			data, rerr := os.ReadFile(p)
+			if rerr != nil {
+				add("上游配置", false, fmt.Sprintf("读取 %s: %v", p, rerr))
+				continue
+			}
+			if _, _, perr := config.ParseUpstream(data, p); perr != nil {
+				add("上游配置", false, perr.Error())
+				continue
+			}
+			add("上游配置", true, p)
+		}
+		// 合并后的模型数才是真实生效的模型池。
+		if full, ferr := loadFullConfig(*cfgPath, *upstreamPaths); ferr == nil {
+			add("合并配置", true, fmt.Sprintf("主配置 ⊕ 上游配置共 %d 个模型", len(full.Models)))
+		} else {
+			add("合并配置", false, ferr.Error())
+		}
 	}
 
 	if cfg != nil {
@@ -602,4 +640,15 @@ func mustJSON(v any) string {
 		return "{}"
 	}
 	return string(data)
+}
+
+// pathList 收集可重复的 flag 值。serve 的 --upstream 可以给多次，
+// 按给定顺序叠加，后面的覆盖前面的。
+type pathList []string
+
+func (p *pathList) String() string { return strings.Join(*p, ",") }
+
+func (p *pathList) Set(v string) error {
+	*p = append(*p, v)
+	return nil
 }

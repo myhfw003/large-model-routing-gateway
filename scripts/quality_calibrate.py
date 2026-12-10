@@ -291,7 +291,7 @@ def format_report(summary: dict[str, Any], notes: list[str] | None = None) -> st
 def parse_args(argv: list[str]) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="质量校准：用锚点盲评给模型打质量分")
     p.add_argument("--cases", required=True, help="回归集 JSONL 路径")
-    p.add_argument("--base-url", default=os.environ.get("GW_BASE_URL", "http://127.0.0.1:10008/v1"))
+    p.add_argument("--base-url", default=os.environ.get("GW_BASE_URL", "http://127.0.0.1:10007/v1"))
     p.add_argument("--api-key", default=os.environ.get("GATEWAY_API_KEY", ""))
     p.add_argument("--models", default=",".join(DEFAULT_MODELS), help="参与校准的模型，逗号分隔")
     p.add_argument("--anchor", default=DEFAULT_ANCHOR, help="锚点模型（刻度上界）")

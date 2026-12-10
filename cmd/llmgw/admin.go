@@ -36,7 +36,7 @@ func newAdminClient() (*adminClient, error) {
 	// token 文件默认放用户级目录（~/.llmgw/admin-token），保证任意 cwd 都能执行 CLI。
 	envName := "GW_ADMIN_TOKEN"
 	tokenFile := config.DefaultAdminTokenFile()
-	addr := "127.0.0.1:10007"
+	addr := "127.0.0.1:10008"
 	if cfg := loadAdminConfig(); cfg != nil {
 		if cfg.Admin.TokenEnv != "" {
 			envName = cfg.Admin.TokenEnv
@@ -261,6 +261,9 @@ func cmdConfig(args []string) error {
 		persist := "override"
 		if hasFlag(args, "--base") {
 			persist = "base"
+		}
+		if hasFlag(args, "--upstream") {
+			persist = "upstream"
 		}
 		data, err := c.do(http.MethodPut, "/admin/config", map[string]any{
 			"path": path, "value": value, "persist": persist,

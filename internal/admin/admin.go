@@ -26,8 +26,12 @@ import (
 
 // Deps 是管理 API 的依赖。
 type Deps struct {
-	Config        *config.Store
-	BasePath      string
+	Config   *config.Store
+	BasePath string
+	// UpstreamPaths 是上游厂商配置文件路径（--upstream）。
+	// 上游段（providers / models / pricing / plans / model_aliases）的持久化写入落到这里，
+	// 其余段仍写 BasePath。
+	UpstreamPaths []string
 	OverridesPath string
 	Version       string
 	Health        *health.Registry

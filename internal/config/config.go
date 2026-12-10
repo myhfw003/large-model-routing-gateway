@@ -51,6 +51,11 @@ type Config struct {
 	Cache        CacheConfig               `yaml:"cache"`
 	Scheduling   SchedulingConfig          `yaml:"scheduling"`
 	Telemetry    TelemetryConfig           `yaml:"telemetry"`
+
+	// skipPoolValidation 为 true 时跳过依赖模型池的校验。
+	// 模型可能定义在上游配置文件里，单独校验主配置时这些检查没有意义；
+	// 合并之后再做完整校验（见 LoadLayeredMulti）。
+	skipPoolValidation bool
 }
 
 // ServerConfig 是监听与接入参数。

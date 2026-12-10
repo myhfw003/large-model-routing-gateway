@@ -14,16 +14,56 @@ import (
 // LoadLayered 加载「基线 config.yaml ⊕ CLI 覆盖 overrides.yaml」（§10.3）。
 // overrides 不存在时等价于只读基线；校验在合并后的完整配置上执行。
 func LoadLayered(basePath, overridesPath string) (*Config, error) {
-	base, err := os.ReadFile(basePath)
-	if err != nil {
-		return nil, fmt.Errorf("读取配置 %s: %w", basePath, err)
+	return LoadLayeredMulti([]string{basePath}, nil, overridesPath)
+}
+
+// LoadLayeredMulti 按「基线 ⊕ 上游 ⊕ 覆盖」三层加载。
+//
+// 上游配置（upstreamPaths）只允许 providers / models / pricing / plans / model_aliases
+// 五个段，段内字段与主配置同样严格；上游段的值覆盖基线里的同名段。
+// 覆盖文件（overridesPath）优先级最高，是运行时的临时调整。
+func LoadLayeredMulti(basePaths, upstreamPaths []string, overridesPath string) (*Config, error) {
+	var merged []byte
+	var basePath string
+	for i, p := range basePaths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return nil, fmt.Errorf("读取配置 %s: %w", p, err)
+		}
+		if i == 0 {
+			merged = data
+			basePath = p
+			continue
+		}
+		merged, err = MergeYAML(merged, data)
+		if err != nil {
+			return nil, fmt.Errorf("合并配置 %s: %w", p, err)
+		}
 	}
-	merged := base
+	if merged == nil {
+		return nil, fmt.Errorf("没有指定配置文件")
+	}
+
+	for _, p := range upstreamPaths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return nil, fmt.Errorf("读取上游配置 %s: %w", p, err)
+		}
+		raw, up, err := ParseUpstream(data, p)
+		if err != nil {
+			return nil, err
+		}
+		merged, err = MergeUpstream(merged, raw, up)
+		if err != nil {
+			return nil, fmt.Errorf("合并上游配置 %s: %w", p, err)
+		}
+	}
+
 	if overridesPath != "" {
 		overrides, err := os.ReadFile(overridesPath)
 		switch {
 		case err == nil:
-			merged, err = MergeYAML(base, overrides)
+			merged, err = MergeYAML(merged, overrides)
 			if err != nil {
 				return nil, fmt.Errorf("合并 overrides %s: %w", overridesPath, err)
 			}
@@ -33,9 +73,13 @@ func LoadLayered(basePath, overridesPath string) (*Config, error) {
 			return nil, fmt.Errorf("读取 overrides %s: %w", overridesPath, err)
 		}
 	}
-	cfg, err := Parse(merged)
+	cfg, err := parse(merged)
 	if err != nil {
 		return nil, fmt.Errorf("配置 %s: %w", basePath, err)
+	}
+	// 合并之后再做完整校验：模型池与厂商可能来自上游文件。
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("配置 %s: 校验失败:\n%w", basePath, err)
 	}
 	return cfg, nil
 }

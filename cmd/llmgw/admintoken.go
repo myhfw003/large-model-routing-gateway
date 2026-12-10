@@ -35,8 +35,9 @@ func expandHome(path string) string {
 
 // loadAdminConfig 尽力加载默认配置文件以发现 admin 连接参数。
 // 加载失败（不存在、语法错误等）返回 nil，调用方回退到内置默认值。
+// 只做结构校验：模型可能定义在上游配置文件里，主配置里没有 models 段也属正常。
 func loadAdminConfig() *config.Config {
-	cfg, err := config.Load(defaultAdminConfigPath)
+	cfg, err := config.LoadBase(defaultAdminConfigPath)
 	if err != nil {
 		return nil
 	}

@@ -45,10 +45,10 @@ func TestInitDeepSeekOnly(t *testing.T) {
 	if len(cfg.Routing.Fallback) != 1 || cfg.Routing.Fallback[0] != "deepseek-v4-pro" {
 		t.Fatalf("fallback = %v", cfg.Routing.Fallback)
 	}
-	if cfg.Server.Addr != "127.0.0.1:10008" {
+	if cfg.Server.Addr != "127.0.0.1:10007" {
 		t.Fatalf("server.addr = %q", cfg.Server.Addr)
 	}
-	if cfg.Admin.Addr != "127.0.0.1:10007" {
+	if cfg.Admin.Addr != "127.0.0.1:10008" {
 		t.Fatalf("admin.addr = %q", cfg.Admin.Addr)
 	}
 }

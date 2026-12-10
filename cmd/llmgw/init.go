@@ -59,8 +59,8 @@ func runInit(args []string, in io.Reader, out io.Writer) error {
 	providerList := fs.String("provider", "", "启用哪些厂商，逗号分隔：deepseek,minimax,custom")
 	minimaxMode := fs.String("minimax-mode", "", "MiniMax 计费方式：subscription（订阅套餐，默认）或 payg（按量 Key）")
 	gatewayKeyEnv := fs.String("gateway-key-env", "GATEWAY_API_KEY", "网关虚拟 Key 的环境变量名")
-	serverAddr := fs.String("server-addr", "127.0.0.1:10008", "网关业务监听地址")
-	adminAddr := fs.String("admin-addr", "127.0.0.1:10007", "管理 API 监听地址（必须回环）")
+	serverAddr := fs.String("server-addr", "127.0.0.1:10007", "网关业务监听地址")
+	adminAddr := fs.String("admin-addr", "127.0.0.1:10008", "管理 API 监听地址（必须回环）")
 
 	customName := fs.String("custom-name", "custom", "自定义厂商名称")
 	customBaseURL := fs.String("custom-base-url", "", "自定义厂商的 OpenAI 兼容 base_url（通常带 /v1）")

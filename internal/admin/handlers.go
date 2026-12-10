@@ -111,12 +111,16 @@ func (s *Server) handleConfigSet(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusBadRequest, "path 不能为空")
 		return
 	}
-	if body.Persist != "" && body.Persist != "override" && body.Persist != "base" {
-		writeAdminError(w, http.StatusBadRequest, "persist 必须是 override 或 base")
+	if body.Persist != "" && body.Persist != "override" && body.Persist != "base" && body.Persist != "upstream" {
+		writeAdminError(w, http.StatusBadRequest, "persist 必须是 override、base 或 upstream")
 		return
 	}
 	if body.Persist == "base" {
 		s.handleConfigSetBase(w, r, body.Path, body.Value)
+		return
+	}
+	if body.Persist == "upstream" {
+		s.handleConfigSetUpstream(w, r, body.Path, body.Value)
 		return
 	}
 
@@ -149,7 +153,14 @@ func (s *Server) handleConfigSet(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleConfigSetBase 用 yaml.Node 原地修改基线文件，保留注释（§10.3）。
+//
+// 上游段（providers / models / pricing / plans / model_aliases）自动落到上游配置文件，
+// 其余段写主配置；这样 CLI 不必关心当前部署用的是单文件还是双文件。
 func (s *Server) handleConfigSetBase(w http.ResponseWriter, r *http.Request, path string, value any) {
+	if config.IsUpstreamPath(path) {
+		s.handleConfigSetUpstream(w, r, path, value)
+		return
+	}
 	if s.deps.BasePath == "" {
 		writeAdminError(w, http.StatusInternalServerError, "未配置基线文件路径")
 		return
@@ -165,7 +176,7 @@ func (s *Server) handleConfigSetBase(w http.ResponseWriter, r *http.Request, pat
 		writeAdminError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if _, err := config.LoadLayered(s.deps.BasePath, s.deps.OverridesPath); err != nil {
+	if _, err := s.loadEffective(); err != nil {
 		restore()
 		writeAdminError(w, http.StatusBadRequest, "校验失败: "+err.Error())
 		return
@@ -187,8 +198,85 @@ func (s *Server) handleConfigSetBase(w http.ResponseWriter, r *http.Request, pat
 	})
 }
 
+// handleConfigSetUpstream 写上游配置文件（providers / models / pricing / plans / model_aliases）。
+func (s *Server) handleConfigSetUpstream(w http.ResponseWriter, r *http.Request, path string, value any) {
+	if !config.IsUpstreamPath(path) {
+		writeAdminError(w, http.StatusBadRequest, "路径 "+path+" 不属于上游配置段")
+		return
+	}
+	target := s.upstreamTarget()
+	if target == "" {
+		writeAdminError(w, http.StatusBadRequest,
+			"该路径属于上游配置段，但服务没有配置上游配置文件（serve 加 --upstream 指定）")
+		return
+	}
+	old, err := os.ReadFile(target)
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	restore := func() { _ = os.WriteFile(target, old, 0o644) }
+
+	if err := config.SetBaseYAML(target, path, value); err != nil {
+		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if _, err := s.loadEffective(); err != nil {
+		restore()
+		writeAdminError(w, http.StatusBadRequest, "校验失败: "+err.Error())
+		return
+	}
+	restart := restartRequired(path)
+	if !restart {
+		if err := s.deps.Reload(); err != nil {
+			restore()
+			writeAdminError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	s.audit.write(auditEntry{
+		Remote: r.RemoteAddr, Command: "config set --upstream", Path: path,
+		New: value, Result: "成功",
+	})
+	writeAdminJSON(w, http.StatusOK, map[string]any{
+		"path": path, "value": value, "restart_required": restart, "persisted": "upstream",
+		"file": target,
+	})
+}
+
+// upstreamTarget 返回写入上游配置的目标文件。
+// 多个上游文件时，按「该段已出现在哪个文件里」判断；都没有则写第一个。
+func (s *Server) upstreamTarget() string {
+	if len(s.deps.UpstreamPaths) == 0 {
+		return ""
+	}
+	for _, p := range s.deps.UpstreamPaths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var raw map[string]any
+		if err := yaml.Unmarshal(data, &raw); err != nil {
+			continue
+		}
+		for seg := range raw {
+			if config.IsUpstreamPath(seg) {
+				return p
+			}
+		}
+	}
+	return s.deps.UpstreamPaths[0]
+}
+
+// loadEffective 按「基线 ⊕ 上游 ⊕ 覆盖」加载并校验，用于写盘后的确认。
+func (s *Server) loadEffective() (*config.Config, error) {
+	return config.LoadLayeredMulti([]string{s.deps.BasePath}, s.deps.UpstreamPaths, s.deps.OverridesPath)
+}
+
 func (s *Server) handleConfigDiff(w http.ResponseWriter, r *http.Request) {
-	base, err := config.Load(s.deps.BasePath)
+	// 基线 = 主配置 ⊕ 上游配置（不含运行时覆盖），
+	// 否则上游文件里的内容会被整段报成「与生效值不同」。
+	base, err := config.LoadLayeredMulti([]string{s.deps.BasePath}, s.deps.UpstreamPaths, "")
 	if err != nil {
 		writeAdminError(w, http.StatusInternalServerError, "读取基线失败: "+err.Error())
 		return

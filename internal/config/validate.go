@@ -125,83 +125,26 @@ func (c *Config) Validate() error {
 		}
 	}
 
-	if len(c.Models) == 0 {
-		add("models 不能为空")
-	}
-	seen := make(map[string]bool, len(c.Models))
-	for i, m := range c.Models {
-		where := fmt.Sprintf("models[%d]（id=%q）", i, m.ID)
-		if m.ID == "" {
-			add("%s: id 不能为空", where)
-			continue
-		}
-		if seen[m.ID] {
-			add("%s: id 重复", where)
-		}
-		seen[m.ID] = true
-		if _, ok := c.Providers[m.Provider]; !ok {
-			add("%s: provider %q 未在 providers 中声明", where, m.Provider)
-		}
-		if m.Tier != TierStrong && m.Tier != TierLight {
-			add("%s: tier 必须是 %q 或 %q", where, TierStrong, TierLight)
-		}
-		if m.Quality < 0 || m.Quality > 1 {
-			add("%s: quality 必须在 0 到 1 之间", where)
-		}
-		if m.ContextLimit <= 0 {
-			add("%s: context_limit 必须大于 0", where)
-		}
-		if m.Plan != "" {
-			if _, ok := c.Plans[m.Plan]; !ok {
-				add("%s: plan %q 未在 plans 中声明", where, m.Plan)
-			}
-		} else if _, ok := c.Pricing.Models[m.ID]; !ok {
-			add("%s: 按量模型必须在 pricing 下配置价格", where)
-		}
-	}
-
-	for _, pin := range []struct{ where, value string }{
-		{"routing.pin.model", c.Routing.Pin.Model},
-		{"routing.pin.on_quota_exhausted", c.Routing.Pin.OnQuotaExhausted},
-		{"routing.pin.on_unhealthy", c.Routing.Pin.OnUnhealthy},
-	} {
-		if pin.where == "routing.pin.model" {
-			if err := c.validatePinRef(pin.where, pin.value); err != nil {
-				add("%s", err)
-			}
-			continue
-		}
-		switch pin.value {
-		case "", "fail", "fallback":
-		default:
-			add("%s 必须是 fail 或 fallback，当前为 %q", pin.where, pin.value)
-		}
-	}
-	for i, k := range c.Server.APIKeys {
-		if err := c.validatePinRef(fmt.Sprintf("server.api_keys[%d]（name=%q）", i, k.Name), k.Pin); err != nil {
-			add("%s", err)
-		}
-	}
-	for i, p := range c.Agents.Profiles {
-		if err := c.validatePinRef(fmt.Sprintf("agents.profiles[%d]（name=%q）", i, p.Name), p.Pin); err != nil {
-			add("%s", err)
-		}
-	}
-
-	for name, p := range c.Providers {
-		u, err := url.Parse(p.BaseURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			add("providers.%s.base_url 必须是 http(s) 地址，当前为 %q", name, p.BaseURL)
-		}
-		if p.APIKeyEnv == "" && p.SubscriptionKeyEnv == "" && p.PaygKeyEnv == "" {
-			add("providers.%s: 至少要配置一个密钥环境变量", name)
-		}
+	// 依赖模型池的校验单独放在 validatePool：模型可能定义在上游配置文件里，
+	// 单独校验主配置时这些检查没有意义（skipPoolValidation）。
+	if !c.skipPoolValidation {
+		c.validatePool(add)
 	}
 
 	switch c.Routing.Mode {
 	case ModeStrongOnly, ModeComplexity:
 	default:
 		add("routing.mode 必须是 %q 或 %q", ModeStrongOnly, ModeComplexity)
+	}
+	for _, pin := range []struct{ where, value string }{
+		{"routing.pin.on_quota_exhausted", c.Routing.Pin.OnQuotaExhausted},
+		{"routing.pin.on_unhealthy", c.Routing.Pin.OnUnhealthy},
+	} {
+		switch pin.value {
+		case "", "fail", "fallback":
+		default:
+			add("%s 必须是 fail 或 fallback，当前为 %q", pin.where, pin.value)
+		}
 	}
 	t := c.Routing.Complexity.Thresholds
 	if !(t.C0 > 0 && t.C0 < t.C1 && t.C1 <= 1) {
@@ -214,68 +157,17 @@ func (c *Config) Validate() error {
 	if c.Routing.MaxAttempts < 1 {
 		add("routing.max_attempts 必须大于等于 1")
 	}
-	for _, id := range c.Routing.Fallback {
-		if _, ok := c.ModelByID(id); !ok {
-			add("routing.fallback 中的 %q 不在模型池里", id)
-		}
-	}
 	switch c.Routing.OnSubscriptionExhausted {
 	case "", SubscriptionExhaustedRoute, SubscriptionExhaustedPayg:
 	default:
 		add("routing.on_subscription_exhausted 必须是 %q 或 %q",
 			SubscriptionExhaustedRoute, SubscriptionExhaustedPayg)
 	}
-	if c.Routing.OnSubscriptionExhausted == SubscriptionExhaustedPayg {
-		for _, m := range c.Models {
-			if m.Plan == "" {
-				continue
-			}
-			p := c.Providers[m.Provider]
-			if p.PaygKeyEnv == "" {
-				add("routing.on_subscription_exhausted=payg 时，订阅模型 %q 的厂商缺 payg_key_env", m.Ref())
-			}
-			if _, ok := c.Pricing.Models[m.ID]; !ok {
-				add("routing.on_subscription_exhausted=payg 时，订阅模型 %q 必须在 pricing 下配置按量价格", m.Ref())
-			}
-		}
-	}
 
 	switch c.Agents.UnknownModel {
 	case UnknownRoute, UnknownReject, UnknownPassthrough:
 	default:
 		add("agents.unknown_model 必须是 route / reject / passthrough")
-	}
-
-	for alias, target := range c.ModelAliases {
-		if IsAlias(target) {
-			continue
-		}
-		if _, ok := c.ModelByID(target); !ok {
-			add("model_aliases.%s 指向的 %q 既不是内置档位也不是模型池里的模型", alias, target)
-		}
-	}
-
-	for name, p := range c.Pricing.Models {
-		for label, price := range map[string]Price{"peak": p.Peak, "off": p.Off} {
-			if price.In < 0 || price.Out < 0 || price.CacheHit < 0 {
-				add("pricing.%s.%s 的价格不能为负", name, label)
-			}
-		}
-	}
-
-	for name, p := range c.Plans {
-		if p.Sync.Enabled {
-			u, err := url.Parse(p.Sync.URL)
-			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-				add("plans.%s.sync.url 必须是 http(s) 地址", name)
-			}
-			if p.Sync.KeyEnv == "" {
-				add("plans.%s.sync.key_env 不能为空", name)
-			}
-		}
-		if p.Window.SafetyPct < 0 || p.Window.SafetyPct > 100 {
-			add("plans.%s.window.safety_pct 必须在 0 到 100 之间", name)
-		}
 	}
 
 	if strings.TrimSpace(c.Telemetry.DecisionLog) == "" {
@@ -374,6 +266,128 @@ func isLoopbackHost(host string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+// validatePool 校验模型池与厂商相关的部分：模型条目本身、厂商声明、
+// 以及引用模型的地方（routing.fallback、固定模型、模型别名、影子基线）。
+//
+// 这一组检查必须等「主配置 ⊕ 上游配置」合并之后再做——模型与厂商可能定义在
+// 上游配置文件里，单独校验主配置时它们还不存在。
+func (c *Config) validatePool(add func(format string, args ...any)) {
+	if len(c.Models) == 0 {
+		add("models 不能为空")
+	}
+	seen := make(map[string]bool, len(c.Models))
+	for i, m := range c.Models {
+		where := fmt.Sprintf("models[%d]（id=%q）", i, m.ID)
+		if m.ID == "" {
+			add("%s: id 不能为空", where)
+			continue
+		}
+		if seen[m.ID] {
+			add("%s: id 重复", where)
+		}
+		seen[m.ID] = true
+		if _, ok := c.Providers[m.Provider]; !ok {
+			add("%s: provider %q 未在 providers 中声明", where, m.Provider)
+		}
+		if m.Tier != TierStrong && m.Tier != TierLight {
+			add("%s: tier 必须是 %q 或 %q", where, TierStrong, TierLight)
+		}
+		if m.Quality < 0 || m.Quality > 1 {
+			add("%s: quality 必须在 0 到 1 之间", where)
+		}
+		if m.ContextLimit <= 0 {
+			add("%s: context_limit 必须大于 0", where)
+		}
+		if m.Plan != "" {
+			if _, ok := c.Plans[m.Plan]; !ok {
+				add("%s: plan %q 未在 plans 中声明", where, m.Plan)
+			}
+		} else if _, ok := c.Pricing.Models[m.ID]; !ok {
+			add("%s: 按量模型必须在 pricing 下配置价格", where)
+		}
+	}
+
+	if err := c.validatePinRef("routing.pin.model", c.Routing.Pin.Model); err != nil {
+		add("%s", err)
+	}
+	for i, k := range c.Server.APIKeys {
+		if err := c.validatePinRef(fmt.Sprintf("server.api_keys[%d]（name=%q）", i, k.Name), k.Pin); err != nil {
+			add("%s", err)
+		}
+	}
+	for i, p := range c.Agents.Profiles {
+		if err := c.validatePinRef(fmt.Sprintf("agents.profiles[%d]（name=%q）", i, p.Name), p.Pin); err != nil {
+			add("%s", err)
+		}
+	}
+
+	for name, p := range c.Providers {
+		u, err := url.Parse(p.BaseURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			add("providers.%s.base_url 必须是 http(s) 地址，当前为 %q", name, p.BaseURL)
+		}
+		if p.APIKeyEnv == "" && p.SubscriptionKeyEnv == "" && p.PaygKeyEnv == "" {
+			add("providers.%s: 至少要配置一个密钥环境变量", name)
+		}
+	}
+
+	for _, id := range c.Routing.Fallback {
+		if _, ok := c.ModelByID(id); !ok {
+			add("routing.fallback 中的 %q 不在模型池里", id)
+		}
+	}
+	if c.Routing.OnSubscriptionExhausted == SubscriptionExhaustedPayg {
+		for _, m := range c.Models {
+			if m.Plan == "" {
+				continue
+			}
+			p := c.Providers[m.Provider]
+			if p.PaygKeyEnv == "" {
+				add("routing.on_subscription_exhausted=payg 时，订阅模型 %q 的厂商缺 payg_key_env", m.Ref())
+			}
+			if _, ok := c.Pricing.Models[m.ID]; !ok {
+				add("routing.on_subscription_exhausted=payg 时，订阅模型 %q 必须在 pricing 下配置按量价格", m.Ref())
+			}
+		}
+	}
+
+	for alias, target := range c.ModelAliases {
+		if IsAlias(target) {
+			continue
+		}
+		if _, ok := c.ModelByID(target); !ok {
+			add("model_aliases.%s 指向的 %q 既不是内置档位也不是模型池里的模型", alias, target)
+		}
+	}
+
+	for name, p := range c.Pricing.Models {
+		for label, price := range map[string]Price{"peak": p.Peak, "off": p.Off} {
+			if price.In < 0 || price.Out < 0 || price.CacheHit < 0 {
+				add("pricing.%s.%s 的价格不能为负", name, label)
+			}
+		}
+	}
+
+	for name, p := range c.Plans {
+		if p.Sync.Enabled {
+			u, err := url.Parse(p.Sync.URL)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				add("plans.%s.sync.url 必须是 http(s) 地址", name)
+			}
+			if p.Sync.KeyEnv == "" {
+				add("plans.%s.sync.key_env 不能为空", name)
+			}
+		}
+		if p.Window.SafetyPct < 0 || p.Window.SafetyPct > 100 {
+			add("plans.%s.window.safety_pct 必须在 0 到 100 之间", name)
+		}
+	}
+
+	if err := c.validateShadowModel(c.Telemetry.ShadowModel); err != nil {
+		add("%s", err)
+	}
 }
 
 // validateShadowModel 校验影子基线模型：必须是模型池里的 strong 档模型（§8）。
