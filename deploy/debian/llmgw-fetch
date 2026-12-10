@@ -54,13 +54,40 @@ probe_url() {
   curl -s -o /dev/null -m 6 -w "%{time_total}" "$1" 2>/dev/null || echo "999"
 }
 
-# pick_source 选源：auto 时谁快用谁。国内访问 GitHub 慢或不通，会自动落到 Gitee。
+# pick_source 选源。
+#
+# auto 的判断顺序是「版本优先，网络快慢其次」：
+# 两个源上的最新版本可能不一样（国内镜像常常落后），如果只按响应速度选，
+# 会把用户装到旧版本上去——旧版本可能连配置文件里的新字段都不认。
+# 只有两边版本号相同时，才用响应更快的那个。
 pick_source() {
   local want="${1:-auto}"
   if [[ "${want}" != "auto" ]]; then
     echo "${want}"
     return
   fi
+
+  local v_gh v_gitee
+  v_gh="$(latest_version github)"
+  v_gitee="$(latest_version gitee)"
+
+  case "${v_gh}:${v_gitee}" in
+    ":") echo gitee; return ;;
+    ":*") echo gitee; return ;;
+    "*:") echo github; return ;;
+  esac
+
+  if [[ "${v_gh}" != "${v_gitee}" ]]; then
+    # 版本不同：取版本高的那个（sort -V 按版本号排序，不是字典序）。
+    if [[ "$(printf '%s\n%s\n' "${v_gh}" "${v_gitee}" | sort -V | tail -1)" == "${v_gh}" ]]; then
+      echo github
+    else
+      echo gitee
+    fi
+    return
+  fi
+
+  # 版本相同：谁快用谁。
   local t_gh t_gitee
   t_gh="$(probe_url "https://api.github.com/repos/${REPO_GITHUB#https://github.com/}/releases/latest")"
   t_gitee="$(probe_url "https://gitee.com/api/v5/repos/${REPO_GITEE#https://gitee.com/}/releases/latest")"
