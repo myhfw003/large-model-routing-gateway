@@ -92,6 +92,8 @@ func TestReadAdminTokenPrefersEnv(t *testing.T) {
 
 func TestReadAdminTokenMissing(t *testing.T) {
 	t.Setenv("GW_ADMIN_TOKEN", "")
+	// 隔离用户级 token 文件，否则回退逻辑会读到开发机上真实存在的那份。
+	t.Setenv("HOME", t.TempDir())
 	tokenFile := filepath.Join(t.TempDir(), "does-not-exist")
 
 	_, err := readAdminToken("GW_ADMIN_TOKEN", tokenFile)
@@ -104,5 +106,40 @@ func TestReadAdminTokenMissing(t *testing.T) {
 	}
 	if !strings.Contains(ee.Msg, "llmgw serve") {
 		t.Errorf("错误信息应提示启动 serve：%s", ee.Msg)
+	}
+}
+
+// 系统路径的 token 文件读不到时，回退到用户级那份。
+func TestReadAdminTokenFallsBackToUserFile(t *testing.T) {
+	t.Setenv("GW_ADMIN_TOKEN", "")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	// 系统路径那份：存在但当前用户读不到（权限不足）。
+	sysDir := t.TempDir()
+	sysToken := filepath.Join(sysDir, "admin-token")
+	if err := os.WriteFile(sysToken, []byte("sys-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sysDir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(sysDir, 0o700) })
+
+	// 用户级那份：管理员自己能读。
+	userDir := filepath.Join(home, ".llmgw")
+	if err := os.MkdirAll(userDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(userDir, "admin-token"), []byte("user-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	token, err := readAdminToken("GW_ADMIN_TOKEN", sysToken)
+	if err != nil {
+		t.Fatalf("应回退到用户级 token 文件: %v", err)
+	}
+	if token != "user-token" {
+		t.Fatalf("token = %q，期望 user-token", token)
 	}
 }
