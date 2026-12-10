@@ -36,10 +36,24 @@
 
 ## 1. 安装
 
-把 `deploy/debian/` 下的文件拷到新机器，然后一条命令：
+先把这几个文件弄到机器上，两种方式：
+
+**从发行版压缩包**（下载后解压即可，里面已经带了本目录）：
 
 ```bash
-cd deploy/debian
+# 国内走 Gitee
+curl -LO https://gitee.com/myhfw003/large-model-routing-gateway/releases/download/v0.7.1/llmgw_0.7.1_linux_amd64.tar.gz
+tar -xzf llmgw_0.7.1_linux_amd64.tar.gz
+cd llmgw_0.7.1_linux_amd64/deploy/debian
+
+# 或者直接克隆仓库
+git clone https://gitee.com/myhfw003/large-model-routing-gateway.git
+cd large-model-routing-gateway/deploy/debian
+```
+
+然后一条命令装完：
+
+```bash
 sudo ./install.sh
 ```
 
