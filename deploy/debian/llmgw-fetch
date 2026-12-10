@@ -18,6 +18,16 @@ REPO_GITEE="${LLMGW_REPO_GITEE:-https://gitee.com/myhfw003/large-model-routing-g
 
 die() { echo "错误: $*" >&2; exit 1; }
 
+# 下载参数：强制 HTTP/1.1 并允许重试传输错误。
+#
+# GitHub 的 release-assets 走 HTTP/2，实测会在传输中途断流（curl 错误 18
+# "HTTP/2 stream was not closed cleanly"），下载到一半就失败。
+# 强制 HTTP/1.1 配合重试能稳定下来；国内走 Gitee 本来就没这个问题。
+CURL_ARGS=(-fL --http1.1 --retry 3 --retry-delay 2)
+if curl --help all 2>/dev/null | grep -q -- "--retry-all-errors"; then
+  CURL_ARGS+=(--retry-all-errors)
+fi
+
 detect_platform() {
   local os arch
   os="$(uname -s | tr '[:upper:]' '[:lower:]')"
@@ -112,8 +122,8 @@ download_release() {
   asset="${work}/llmgw_${ver}_${platform}.tar.gz"
 
   echo "==> 从 ${src} 下载 ${ver}（${platform}）" >&2
-  curl -fL --retry 2 -m 300 --progress-bar -o "${asset}" "${url}" || return 1
-  curl -fsSL -m 60 -o "${work}/checksums.txt" "${sums}" || return 1
+  curl "${CURL_ARGS[@]}" -m 300 --progress-bar -o "${asset}" "${url}" || return 1
+  curl "${CURL_ARGS[@]}" -m 60 -o "${work}/checksums.txt" "${sums}" || return 1
 
   echo "==> 校验 sha256" >&2
   ( cd "${work}" && grep "llmgw_${ver}_${platform}.tar.gz" checksums.txt | sha256sum -c - ) || return 1
