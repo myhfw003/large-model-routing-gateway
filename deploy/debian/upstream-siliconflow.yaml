@@ -107,3 +107,13 @@ model_aliases:
   gpt-5-codex: auto
   gpt-5.1: auto
   qwen3.7-max: auto
+  # 桌面 agent（WorkBuddy 等）会从 /v1/models 列表里挑一个模型名填进请求体，
+  # 挑到哪个由客户端排序决定（实测它挑了 Qwen/Qwen3-8B）。裸模型名会被网关
+  # 当成固定模型，请求体点名谁就用谁，客户端那边填的 auto 就不起作用了。
+  # 这里把池子里的小模型统一映射回 auto，让它们落到最强的免费模型上；
+  # 要精确指定某个模型，用 provider/model 形式（siliconflow/Qwen/Qwen3-8B），
+  # 那种写法绕过别名表，仍然是精确固定。
+  Qwen/Qwen3-8B: auto
+  Qwen/Qwen3.5-4B: auto
+  THUDM/GLM-4-9B-0414: auto
+  Qwen/Qwen2.5-7B-Instruct: auto
