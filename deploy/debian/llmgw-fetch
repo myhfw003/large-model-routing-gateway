@@ -18,12 +18,15 @@ REPO_GITEE="${LLMGW_REPO_GITEE:-https://gitee.com/myhfw003/large-model-routing-g
 
 die() { echo "错误: $*" >&2; exit 1; }
 
-# 下载参数：强制 HTTP/1.1 并允许重试传输错误。
+# 下载参数：强制 IPv4 + HTTP/1.1，并允许重试传输错误。
 #
-# GitHub 的 release-assets 走 HTTP/2，实测会在传输中途断流（curl 错误 18
-# "HTTP/2 stream was not closed cleanly"），下载到一半就失败。
-# 强制 HTTP/1.1 配合重试能稳定下来；国内走 Gitee 本来就没这个问题。
-CURL_ARGS=(-fL --http1.1 --retry 3 --retry-delay 2)
+# 两个实测出来的问题：
+#   1. IPv6 优先时 GitHub 的 release-assets 走不通（curl 一直连不上或超时），
+#      强制 IPv4（-4）立刻正常；
+#   2. HTTP/2 下传输会中途断流（curl 错误 18 "HTTP/2 stream was not closed
+#      cleanly"），下载到一半失败，强制 HTTP/1.1 配合重试能稳住。
+# 国内走 Gitee 两个问题都不明显，但参数统一最省事。
+CURL_ARGS=(-fL -4 --http1.1 --retry 3 --retry-delay 2)
 if curl --help all 2>/dev/null | grep -q -- "--retry-all-errors"; then
   CURL_ARGS+=(--retry-all-errors)
 fi
