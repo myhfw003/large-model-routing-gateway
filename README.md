@@ -17,11 +17,12 @@ Go 单进程网关：对内提供 OpenAI Chat Completions、Anthropic Messages�
 
 ### 方式一：下载预编译二进制（推荐）
 
-发行版发布在 GitHub：
+发行版发布在 GitHub，国内走码云 Gitee 镜像（文件命名与校验方式完全相同）：
 
-<https://github.com/myhfw003/large-model-routing-gateway/releases>
+- GitHub：<https://github.com/myhfw003/large-model-routing-gateway/releases>
+- Gitee：<https://gitee.com/myhfw003/large-model-routing-gateway/releases>
 
-每个版本提供以下产物（`<版本>` 形如 `0.6.1`，不带 `v`）：
+每个版本提供以下产物（`<版本>` 形如 `0.7.2`，不带 `v`）：
 
 | 平台 | 文件 |
 |---|---|
@@ -32,19 +33,22 @@ Go 单进程网关：对内提供 OpenAI Chat Completions、Anthropic Messages�
 | Windows x86_64 | `llmgw_<版本>_windows_amd64.zip` |
 | 校验和 | `llmgw_<版本>_checksums.txt` |
 
-压缩包内包含可执行文件、`README.md`、`LICENSE` 与参考配置 `config.example.yaml`。
-如使用码云 Gitee 镜像，文件命名与校验方式完全相同。
+压缩包内包含可执行文件、`README.md`、`LICENSE`、参考配置 `config.example.yaml`
+与 Debian 部署包 `deploy/debian/`（安装脚本、配置、systemd 单元、更新脚本），
+解压后 `cd deploy/debian && sudo ./install.sh` 就能装成系统级服务。
 
 #### Linux / macOS
 
-以 Linux x86_64、版本 `0.6.1` 为例。macOS 把 `OS` 改成 `darwin`；
+以 Linux x86_64、版本 `0.7.2` 为例。macOS 把 `OS` 改成 `darwin`；
 Apple Silicon 同时把 `ARCH` 改成 `arm64`：
 
 ```bash
-VERSION=0.6.1          # 替换为最新版本
+VERSION=0.7.2          # 替换为最新版本
 OS=linux               # linux 或 darwin
 ARCH=amd64             # amd64 或 arm64
 BASE=https://github.com/myhfw003/large-model-routing-gateway/releases/download/v${VERSION}
+# 国内换成 Gitee 镜像：
+# BASE=https://gitee.com/myhfw003/large-model-routing-gateway/releases/download/v${VERSION}
 
 curl -LO "${BASE}/llmgw_${VERSION}_${OS}_${ARCH}.tar.gz"
 curl -LO "${BASE}/llmgw_${VERSION}_checksums.txt"
