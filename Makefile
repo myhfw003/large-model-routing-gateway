@@ -35,6 +35,8 @@ UNIT    ?= llmgw.service
 # 系统级是当前推荐的部署形态：二进制在 /usr/bin，任意用户任意目录都能执行。
 SYSDIR  ?= /usr/bin
 SYSUNIT ?= llmgw.service
+# 构建中间产物目录：系统级安装时 /usr/bin 只有 root 能写，先落到这里再 sudo 安装。
+BUILDTMP ?= /tmp
 
 # 版本推导。VERSION 可由外部覆盖（发布流水线会显式传）。
 #
@@ -83,9 +85,11 @@ install: ## 安装到 BINDIR（默认 ~/.local/bin，仅本地调试用）
 
 .PHONY: install-system
 install-system: ## 系统级安装到 SYSDIR（默认 /usr/bin），需要 sudo
+	@# 先构建到临时目录：/usr/bin 只有 root 能写，直接输出过去会 permission denied。
 	@# 服务与命令行指向同一个二进制，避免出现两套版本各自漂移。
-	$(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(SYSDIR)/$(BINARY).new $(PKG)
-	sudo mv -f $(SYSDIR)/$(BINARY).new $(SYSDIR)/$(BINARY)
+	$(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILDTMP)/$(BINARY).new $(PKG)
+	sudo install -m 0755 -o root -g root $(BUILDTMP)/$(BINARY).new $(SYSDIR)/$(BINARY)
+	@rm -f $(BUILDTMP)/$(BINARY).new
 	@echo "已安装到 $(SYSDIR)/$(BINARY) （版本 $(VERSION)）"
 
 .PHONY: deploy
