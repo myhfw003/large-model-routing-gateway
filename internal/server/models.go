@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/myhfw003/large-model-routing-gateway/internal/config"
 	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
 )
 
@@ -31,9 +32,15 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	created := time.Now().Unix()
 	items := make([]modelItem, 0, len(cfg.Models)*2+len(cfg.ModelAliases)+3)
 
+	// auto 的说明要跟当前路由模式一致：客户端会把这个列表直接展示给用户，
+	// 写着「P0 阶段等价 auto:strong」会让人以为自动路由没生效。
+	autoDesc := "自动路由：按复杂度分档挑选上游模型"
+	if cfg.Routing.Mode == config.ModeStrongOnly {
+		autoDesc = "自动路由：固定 strong 档（当前路由模式 strong_only）"
+	}
 	items = append(items,
 		modelItem{ID: ir.AliasAuto, Object: "model", Created: created, OwnedBy: "gateway",
-			Description: "自动路由；P0 阶段等价 auto:strong（复杂度路由待影子数据解锁）"},
+			Description: autoDesc},
 		modelItem{ID: ir.AliasAutoStrong, Object: "model", Created: created, OwnedBy: "gateway",
 			Description: "强制 strong 档"},
 		modelItem{ID: ir.AliasAutoCheap, Object: "model", Created: created, OwnedBy: "gateway",

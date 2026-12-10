@@ -31,7 +31,7 @@ func TestL1CacheHitAndMiss(t *testing.T) {
 
 	cfg := cacheConfig(up.URL)
 	srv, _, logPath := newServer(t, cfg)
-	srv.cache = cache.NewMemory()
+	srv.cache = cache.NewMemory(0, 0)
 
 	first := postChat(t, srv.Handler(), basicBody, "sk-test", nil)
 	if first.Code != http.StatusOK {
@@ -98,7 +98,7 @@ func TestL1CacheSkipsStream(t *testing.T) {
 
 	cfg := cacheConfig(up.URL)
 	srv, _, _ := newServer(t, cfg)
-	srv.cache = cache.NewMemory()
+	srv.cache = cache.NewMemory(0, 0)
 
 	body := `{"model":"auto","stream":true,"messages":[{"role":"user","content":"你好"}]}`
 	for i := 0; i < 2; i++ {

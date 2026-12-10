@@ -364,7 +364,11 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 	applyActualModel(decision, used)
 	flusher, ok := w.(http.Flusher)
 	if !ok {
+		// 上游已经开流、预扣与探测名额都已占用，退出前必须还回去，
+		// 否则额度闸门会把在途额度算高 10 分钟，半开探测名额也会被占住。
 		s.logFailure(r, req, decision, started, attempts, fmt.Errorf("ResponseWriter 不支持 Flush"))
+		s.releaseReservation(streamCtx, res)
+		s.healthRelease(used.ID)
 		writeErrorFor(w, req.Protocol, http.StatusInternalServerError, "server_error", "不支持流式响应", "stream_unsupported")
 		return nil, ""
 	}
@@ -448,6 +452,11 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 			}
 			if ev.Kind == ir.EventStart {
 				if err := enc.Write(ev); err != nil {
+					// 与下面其它写失败路径保持一致：停上游、还预扣、释放探测名额。
+					cancel()
+					s.releaseReservation(streamCtx, res)
+					s.healthRelease(used.ID)
+					s.logCancelled(r, req, decision, started, attempts, usage, ttft)
 					return nil, ""
 				}
 				continue

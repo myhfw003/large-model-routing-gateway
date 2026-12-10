@@ -93,19 +93,33 @@ func writeRouterError(w http.ResponseWriter, err error, protocol string) {
 }
 
 // writeUpstreamError 把上游错误映射为客户端可见错误；不泄露上游响应体（§12）。
+//
+// 状态码要能区分「上游挂了」与「上游明确拒绝了这次请求」：
+// 一律回 502 会让模型配置写错（模型 ID、上下文上限、工具 schema）的用户
+// 以为上游故障，反复重试也看不出问题在哪。上游响应体仍然只进决策日志。
 func writeUpstreamError(w http.ResponseWriter, err error, protocol string) {
 	status := http.StatusBadGateway
+	message := "上游模型服务不可用，请稍后重试"
 	var ue *provider.UpstreamError
 	if errors.As(err, &ue) {
 		switch {
 		case ue.Status == http.StatusTooManyRequests:
 			status = http.StatusTooManyRequests
+			message = "上游限流，请稍后重试"
 			if ue.RetryAfter > 0 {
 				w.Header().Set("Retry-After", strconv.Itoa(int((ue.RetryAfter+time.Second-1)/time.Second)))
 			}
+		case ue.Status == http.StatusUnauthorized || ue.Status == http.StatusForbidden:
+			// 厂商密钥无效是网关侧配置问题，不能回 401/403 让客户端以为自己的 Key 错了。
+			message = "上游鉴权失败，请检查该厂商的密钥是否有效"
+		case ue.Status == http.StatusRequestTimeout || ue.Status == http.StatusGatewayTimeout:
+			status = http.StatusGatewayTimeout
+			message = "上游响应超时，请稍后重试"
 		case ue.Status >= 400 && ue.Status < 500:
-			status = http.StatusBadGateway
+			// 上游明确拒绝：模型 ID 不存在、上下文超限、工具 schema 非法、参数不支持等。
+			status = http.StatusBadRequest
+			message = "上游拒绝了这次请求，请检查该模型的 capabilities、context_limit 与工具声明是否与实际能力一致"
 		}
 	}
-	writeErrorFor(w, protocol, status, "upstream_error", "上游模型服务不可用，请稍后重试", "upstream_error")
+	writeErrorFor(w, protocol, status, "upstream_error", message, "upstream_error")
 }

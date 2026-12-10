@@ -131,6 +131,8 @@ func (s *Server) Handler() http.Handler { return s.handler }
 
 func (s *Server) routes() http.Handler {
 	r := chi.NewRouter()
+	// 放在最外层：认证、限流、解码里任何一处 panic 都要被兜住。
+	r.Use(recoverPanic)
 	r.Use(withRequestID)
 
 	r.Get("/healthz", s.handleHealthz)

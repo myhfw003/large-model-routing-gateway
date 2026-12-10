@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"log"
 	"net/http"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -132,4 +134,31 @@ func newRequestID() string {
 		return "req-unknown"
 	}
 	return "req-" + hex.EncodeToString(b[:])
+}
+
+// recoverPanic 兜住 handler 里的 panic。
+//
+// net/http 默认只打一行日志然后关连接，客户端看到的是「空响应 + 连接被重置」，
+// 排查时无从下手。这里至少保证：panic 值、请求标识与调用栈进日志，
+// 且响应头还没写出去时给客户端一个 500。
+//
+// 已经写出响应头（流式响应进行到一半）时不能再写，只会记录并停止；
+// 这与 net/http 的行为一致，客户端会看到流中断。
+func recoverPanic(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			v := recover()
+			if v == nil {
+				return
+			}
+			// http.ErrAbortHandler 是「主动放弃这次响应」的约定用法，继续上抛。
+			if v == http.ErrAbortHandler {
+				panic(v)
+			}
+			log.Printf("panic 恢复：%s %s（request_id=%s agent=%s）: %v\n%s",
+				r.Method, r.URL.Path, requestID(r), clientName(r), v, debug.Stack())
+			w.WriteHeader(http.StatusInternalServerError)
+		}()
+		next.ServeHTTP(w, r)
+	})
 }

@@ -78,7 +78,7 @@ func TestUsageRecordsCacheHit(t *testing.T) {
 	cfg.Cache.L1Exact.Enabled = true
 	cfg.Cache.L1Exact.TTL = configDurationHours(1)
 	srv, _, _ := newServer(t, cfg)
-	srv.cache = cache.NewMemory()
+	srv.cache = cache.NewMemory(0, 0)
 	fake := &fakeUsage{}
 	srv.usage = fake
 
