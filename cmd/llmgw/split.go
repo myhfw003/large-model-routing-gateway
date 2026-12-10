@@ -15,9 +15,10 @@ import (
 // providers / models / pricing / plans / model_aliases 这些上游段。
 //
 // 用法：
-//   llmgw config split -c configs/config.yaml -o /etc/llmgw \
-//     --server-addr 0.0.0.0:10007 --admin-addr 127.0.0.1:10008 --ui-addr 0.0.0.0:10009 \
-//     --state-dir /var/lib/llmgw --log-dir /var/log/llmgw
+//
+//	llmgw config split -c configs/config.yaml -o /etc/llmgw \
+//	  --server-addr 0.0.0.0:10007 --admin-addr 127.0.0.1:10008 --ui-addr 0.0.0.0:10009 \
+//	  --state-dir /var/lib/llmgw --log-dir /var/log/llmgw
 func cmdConfigSplit(args []string) error {
 	fs := flag.NewFlagSet("config split", flag.ContinueOnError)
 	src := fs.String("c", "configs/config.yaml", "源配置文件")
