@@ -47,6 +47,13 @@ for t in "${targets[@]}"; do
   mv "$OUT/$name" "$work/$base/$name"
   cp README.md LICENSE "$work/$base/"
   cp configs/config.example.yaml "$work/$base/"
+  # 带上 Debian 部署包：下载发行版压缩包就能直接跑 install.sh 装系统级服务。
+  mkdir -p "$work/$base/deploy/debian"
+  cp deploy/debian/config.yaml deploy/debian/upstream.yaml \
+     deploy/debian/install.sh deploy/debian/llmgw.service \
+     deploy/debian/llmgw-update deploy/debian/llmgw-fetch \
+     deploy/debian/migrate-from-user.sh deploy/debian/README.md \
+     "$work/$base/deploy/debian/"
   if [[ "$goos" == "windows" ]]; then
     # 用 python3 标准库打包，避免依赖外部 zip 命令。
     python3 -I -c 'import os,sys,zipfile
