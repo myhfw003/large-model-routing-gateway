@@ -17,6 +17,13 @@ import (
 // 与 serve 的默认 -c 保持一致。找不到时回退到内置默认值 + 环境变量。
 const defaultAdminConfigPath = "configs/config.yaml"
 
+// systemAdminConfigPath 是系统级部署的配置文件位置。
+//
+// 优先级高于仓库内的 configs/config.yaml：系统级部署时命令行要连的是
+// /etc/llmgw 跑着的那个服务，而在仓库目录里执行命令会读到仓库里的旧配置，
+// 端口与管理地址都对不上。
+const systemAdminConfigPath = "/etc/llmgw/config.yaml"
+
 // expandHome 展开路径开头的 "~/" 为当前用户主目录，其余原样返回。
 func expandHome(path string) string {
 	if path == "~" {
@@ -36,7 +43,13 @@ func expandHome(path string) string {
 // loadAdminConfig 尽力加载默认配置文件以发现 admin 连接参数。
 // 加载失败（不存在、语法错误等）返回 nil，调用方回退到内置默认值。
 // 只做结构校验：模型可能定义在上游配置文件里，主配置里没有 models 段也属正常。
+//
+// 先找系统级配置（/etc/llmgw/config.yaml），再找仓库内的 configs/config.yaml：
+// 系统级部署时服务读的是前者，命令行也得连同一个。
 func loadAdminConfig() *config.Config {
+	if cfg, err := config.LoadBase(systemAdminConfigPath); err == nil {
+		return cfg
+	}
 	cfg, err := config.LoadBase(defaultAdminConfigPath)
 	if err != nil {
 		return nil
@@ -131,16 +144,31 @@ func mirrorAdminToken(envName, tokenFile, token string) {
 	}
 }
 
-// readAdminToken 解析 CLI 侧管理 token，优先级：环境变量 > token 文件；均缺失时报错。
+// readAdminToken 解析 CLI 侧管理 token，优先级：环境变量 > 配置文件里的 token 文件 > 用户级 token 文件。
+//
+// 用户级那份（~/.llmgw/admin-token）是系统级部署的兜底：服务以专用用户运行时，
+// 系统路径下的 token 文件只有 root 与服务用户能读，而管理员自己的家目录里通常也有一份。
+// 注意读不到（权限不足）与不存在一样，都继续往下试。
 func readAdminToken(envName, tokenFile string) (string, error) {
 	tokenFile = expandHome(tokenFile)
 	if t := os.Getenv(envName); t != "" {
 		return t, nil
 	}
+	var firstErr error
 	if token, ok, err := loadAdminTokenFile(tokenFile); err != nil {
-		return "", &exitError{Code: 3, Msg: fmt.Sprintf("读取管理 token 文件 %s: %v", tokenFile, err)}
+		firstErr = err
 	} else if ok {
 		return token, nil
+	}
+	if userToken := config.DefaultAdminTokenFile(); userToken != tokenFile {
+		if token, ok, err := loadAdminTokenFile(userToken); err == nil && ok {
+			return token, nil
+		}
+	}
+	if firstErr != nil {
+		return "", &exitError{Code: 3, Msg: fmt.Sprintf(
+			"读取管理 token 文件 %s: %v（也找不到 %s；可设置环境变量 %s）",
+			tokenFile, firstErr, config.DefaultAdminTokenFile(), envName)}
 	}
 	return "", &exitError{Code: 3, Msg: fmt.Sprintf(
 		"环境变量 %s 未设置，且 %s 不存在（请先启动 llmgw serve 自动生成，或手动设置 %s）",

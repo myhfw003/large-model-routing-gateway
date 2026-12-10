@@ -187,6 +187,15 @@ install -m 0644 -o root -g root "$(dirname "${BASH_SOURCE[0]}")/llmgw.service" "
 if [[ -f "$(dirname "${BASH_SOURCE[0]}")/llmgw-update" ]]; then
   install -m 0755 -o root -g root "$(dirname "${BASH_SOURCE[0]}")/llmgw-update" /usr/local/bin/llmgw-update
 fi
+if [[ -f "$(dirname "${BASH_SOURCE[0]}")/llmgw-fetch" ]]; then
+  install -m 0755 -o root -g root "$(dirname "${BASH_SOURCE[0]}")/llmgw-fetch" /usr/local/bin/llmgw-fetch
+fi
+# 仓库里那份旧配置还指着旧端口与旧路径，留着容易误跑。同步成新的主配置
+# （原文件已在备份目录里）。
+if [[ -f "${OLD_CFG}" ]]; then
+  install -m 0644 -o "${OLD_USER}" -g "${OLD_USER}" "${CONF_DIR}/config.yaml" "${OLD_CFG}" 2>/dev/null \
+    && info "已同步仓库内配置 ${OLD_CFG}（原文件备份在 ${BACKUP}）" || true
+fi
 systemctl daemon-reload
 systemctl enable llmgw >/dev/null
 systemctl restart llmgw
