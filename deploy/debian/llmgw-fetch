@@ -27,7 +27,8 @@ die() { echo "错误: $*" >&2; exit 1; }
 #      cleanly"），下载到一半失败，强制 HTTP/1.1 配合重试能稳住。
 # 国内走 Gitee 两个问题都不明显，但参数统一最省事。
 CURL_ARGS=(-fL -4 --http1.1 --retry 3 --retry-delay 2)
-if curl --help all 2>/dev/null | grep -q -- "--retry-all-errors"; then
+CURL_HELP="$(curl --help all 2>/dev/null || true)"
+if grep -q -- "--retry-all-errors" <<<"${CURL_HELP}"; then
   CURL_ARGS+=(--retry-all-errors)
 fi
 

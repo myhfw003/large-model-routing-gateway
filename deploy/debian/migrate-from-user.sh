@@ -42,7 +42,9 @@ OLD_ENV="${OLD_HOME}/.config/llmgw/llmgw.env"
 [[ -f "${OLD_UNIT}" ]] || die "找不到用户级单元 ${OLD_UNIT}，确认用户与路径是否正确"
 
 # --- 1. 定位原配置 ---------------------------------------------------------
-OLD_CFG="$(grep -oE '\-c +[^ ]+' "${OLD_UNIT}" | head -1 | awk '{print $2}')"
+# 注意 pipefail：grep 无匹配时整条管道返回非零，赋值语句会直接终止脚本，
+# 所以这里显式吞掉失败，后面再自己判空并给出提示。
+OLD_CFG="$(grep -oE '\-c +[^ ]+' "${OLD_UNIT}" | head -1 | awk '{print $2}' || true)"
 [[ -n "${OLD_CFG}" && -f "${OLD_CFG}" ]] || die "从单元里解析不出原配置路径"
 
 STAMP="$(date +%Y%m%d-%H%M%S)"
@@ -57,11 +59,16 @@ cp -a "${OLD_CFG}" "${BACKUP}/config.yaml.orig"
 
 # --- 1.1 二进制版本检查 ----------------------------------------------------
 # 新的系统服务要用 --upstream 加载上游配置，老二进制不认这个参数。
-# 注意 Go 的 flag 包把 flag 名显示成单横线的 "-upstream"，grep 时别写成双横线。
+#
+# 两个坑：
+#   1. Go 的 flag 包把 flag 名显示成单横线的 "-upstream"，grep 时别写成双横线；
+#   2. `serve --help` 的退出码是 2（flag 包遇到 help 直接退出 2），
+#      脚本开了 pipefail，直接写进管道会被判成失败——必须先把输出收进变量再判断。
 if [[ ! -x /usr/bin/llmgw ]]; then
   die "找不到 /usr/bin/llmgw。请先执行 make install-system 把新版本装上再迁移"
 fi
-if ! /usr/bin/llmgw serve --help 2>&1 | grep -q -- "-upstream"; then
+SERVE_HELP="$(/usr/bin/llmgw serve --help 2>&1 || true)"
+if ! grep -q -- "-upstream" <<<"${SERVE_HELP}"; then
   die "/usr/bin/llmgw 版本太旧（不支持 --upstream）。请先执行 make install-system 更新二进制再迁移"
 fi
 

@@ -94,7 +94,8 @@ health_check() {
   local i port
   systemctl is-active --quiet "${SERVICE}" || return 1
   # 端口从配置文件里取，取不到就只看进程状态。
-  port="$(grep -E '^[[:space:]]*addr:' "${CONFIG}" 2>/dev/null | head -1 | sed -E 's/.*"([^"]+)".*/\1/' | awk -F: '{print $NF}')"
+  # pipefail 下 grep 无匹配会让整条管道非零，用 || true 兜住，取不到端口就只看进程状态。
+  port="$(grep -E '^[[:space:]]*addr:' "${CONFIG}" 2>/dev/null | head -1 | sed -E 's/.*"([^"]+)".*/\1/' | awk -F: '{print $NF}' || true)"
   [[ -n "${port}" ]] || return 0
   for i in 1 2 3 4 5 6 7 8 9 10; do
     # 401/403 也算活着——说明服务在监听，只是没带对凭据。
