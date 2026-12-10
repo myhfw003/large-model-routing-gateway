@@ -189,26 +189,44 @@ fi
 
 # --- 5. 切服务 -------------------------------------------------------------
 info "停用户级服务"
+# 匹配模式要够具体：用 "llmgw serve -c" 而不是 "llmgw serve"，
+# 否则 pkill 可能误伤命令行里带同样字样的其它进程。
+OLD_PATTERN="llmgw serve -c"
+
 sudo -u "${OLD_USER}" env XDG_RUNTIME_DIR="/run/user/$(id -u "${OLD_USER}")" \
   systemctl --user stop llmgw.service 2>/dev/null || true
 # 用户总线连不上时 systemctl 会失败，用 pkill 兜底。
-if pgrep -u "${OLD_USER}" -f "llmgw serve" >/dev/null 2>&1; then
+if pgrep -u "${OLD_USER}" -f "${OLD_PATTERN}" >/dev/null 2>&1; then
   info "用户级服务未响应停止信号，改用 pkill"
-  pkill -u "${OLD_USER}" -f "llmgw serve" || true
-  sleep 2
-  pkill -9 -u "${OLD_USER}" -f "llmgw serve" 2>/dev/null || true
+  pkill -u "${OLD_USER}" -f "${OLD_PATTERN}" 2>/dev/null || true
+  for _ in 1 2 3 4 5; do
+    pgrep -u "${OLD_USER}" -f "${OLD_PATTERN}" >/dev/null 2>&1 || break
+    sleep 1
+  done
+  pkill -9 -u "${OLD_USER}" -f "${OLD_PATTERN}" 2>/dev/null || true
+  sleep 1
 fi
 sudo -u "${OLD_USER}" env XDG_RUNTIME_DIR="/run/user/$(id -u "${OLD_USER}")" \
   systemctl --user disable llmgw.service 2>/dev/null || true
 
 # 旧实例的管理口是 10007，新实例的业务口也是 10007——旧进程必须真的退出。
-if pgrep -u "${OLD_USER}" -f "llmgw serve" >/dev/null 2>&1; then
-  die "旧实例还在运行，请先手动停掉（pkill -u ${OLD_USER} -f 'llmgw serve'）再重跑"
+if pgrep -u "${OLD_USER}" -f "${OLD_PATTERN}" >/dev/null 2>&1; then
+  die "旧实例还在运行（PID：$(pgrep -u "${OLD_USER}" -f "${OLD_PATTERN}" | tr '\n' ' ')），请先手动停掉再重跑"
 fi
+# 端口检查：进程退出后 socket 可能还要一会儿才释放，等一下再判。
 if command -v ss >/dev/null 2>&1; then
   for p in 10007 10008 10009; do
-    if ss -ltn 2>/dev/null | grep -q ":${p} "; then
-      die "端口 ${p} 仍被占用，请先停掉占用进程再重跑"
+    busy=""
+    for _ in 1 2 3 4 5; do
+      busy="$(ss -ltnp 2>/dev/null | grep ":${p} " || true)"
+      [[ -z "${busy}" ]] && break
+      sleep 1
+    done
+    if [[ -n "${busy}" ]]; then
+      die "端口 ${p} 仍被占用：${busy}
+先停掉占用进程再重跑。也可以手动执行：
+  sudo pkill -u ${OLD_USER} -f 'llmgw serve -c'
+  sudo ss -ltnp | grep ${p}"
     fi
   done
 fi
