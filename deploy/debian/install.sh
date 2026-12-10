@@ -105,7 +105,7 @@ elif [[ -z "${SRC_BIN}" ]]; then
   [[ -x "${FETCH}" ]] || die "缺少 ${FETCH}，无法下载安装"
   fetch_args=(--source "${SOURCE}" --dest /tmp/llmgw-install)
   [[ -n "${VERSION}" ]] && fetch_args+=(--version "${VERSION}")
-  "${FETCH}" download "${fetch_args[@]}" || die "下载发行版失败"
+  "${FETCH}" download "${fetch_args[@]}" || die "下载发行版失败。国内网络请用 --source gitee 强制走 Gitee；若 Gitee 上还没有发行版，改用 --from-source <源码目录> 从源码构建（需要 Go 1.27.4 以上）"
   SRC_BIN="/tmp/llmgw-install"
 fi
 
