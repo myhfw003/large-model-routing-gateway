@@ -1,0 +1,92 @@
+# llmgw 网关的 systemd 服务单元（Debian 12/13 系统级部署）。
+#
+# 安装位置：/etc/systemd/system/llmgw.service
+#
+# 安装：
+#   sudo install -m 0644 llmgw.service /etc/systemd/system/llmgw.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now llmgw
+#
+# 查看状态与日志：
+#   systemctl status llmgw
+#   journalctl -u llmgw -f
+#
+# 目录约定：
+#   /usr/bin/llmgw          二进制，任意目录都能执行 llmgw
+#   /etc/llmgw/config.yaml  配置
+#   /etc/llmgw/llmgw.env    密钥（0600 root:root，systemd 以 root 读后注入环境变量）
+#   /var/lib/llmgw/         状态：用量库、管理覆盖、管理令牌
+#   /var/log/llmgw/         业务日志：决策日志、影子日志、审计日志
+#
+# 关于 Redis（DESIGN §1.2）：
+#   Redis 是「推荐依赖」而不是「启动依赖」。三种模式的差别是持久性，不是可用性：
+#     redis       —— 设了 REDIS_ADDR 且连得上：状态持久化，重启不丢
+#     memory      —— 没设 REDIS_ADDR：进程内存储，功能完整，重启即丢
+#     unavailable —— 设了 REDIS_ADDR 但连不上：额度闸门拒绝所有订阅模型，
+#                    流量全部退化成按量计费（这才是花钱的场景）
+#
+#   下面没有 Requires=redis-server.service：这套是免费模型池，没有订阅套餐要同步额度，
+#   额度靠上游自己的限速与网关熔断兜住，用 memory 模式即可。
+#   要上 Redis 就装 redis-server 并在 llmgw.env 里设 REDIS_ADDR，
+#   再把下面两行加回来：
+#     Requires=redis-server.service
+#     After=redis-server.service
+
+[Unit]
+Description=llmgw —— 大模型路由网关（局域网实例）
+Documentation=https://github.com/myhfw003/large-model-routing-gateway
+After=network-online.target
+Wants=network-online.target
+
+# 短时间内反复失败就停下来，避免无限重启刷屏。
+# StartLimit* 属于 [Unit] 段，写在 [Service] 会被 systemd 忽略。
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=llmgw
+Group=llmgw
+
+ExecStart=/usr/bin/llmgw serve -c /etc/llmgw/config.yaml
+WorkingDirectory=/var/lib/llmgw
+
+# 密钥只从环境变量读取，不写进配置文件。systemd 以 root 读这个文件。
+EnvironmentFile=/etc/llmgw/llmgw.env
+
+# 崩溃后自动重启。网关是 24x7 在跑的，重启比人工介入快。
+Restart=always
+RestartSec=3
+
+# 优雅关闭：等 SSE 长连接结束。略大于 server.write_timeout 的实际等待。
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+# 日志进 journald，不再另写文件。
+# 业务日志（决策日志 / 影子日志 / 审计日志）仍由 llmgw 自己写 JSONL 到 /var/log/llmgw。
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=llmgw
+
+# 资源限制：网关是 IO 密集型，不需要太多内存。
+LimitNOFILE=65535
+
+# 基础加固：除网关自身外不允许任何特权操作。
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+# 网关只监听本机端口，不需要创建网络接口。
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+# 只有状态目录与日志目录可写；配置与密钥目录只读。
+ReadWritePaths=/var/lib/llmgw /var/log/llmgw
+
+[Install]
+WantedBy=multi-user.target

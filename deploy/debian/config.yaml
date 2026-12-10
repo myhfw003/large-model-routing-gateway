@@ -1,0 +1,214 @@
+# llmgw 局域网实例配置（Debian 12/13 系统级部署，纯免费模型池）。
+#
+# 系统级部署，所有路径都不在家目录下：
+#   /etc/llmgw/config.yaml    本文件（配置）
+#   /etc/llmgw/llmgw.env      密钥（0600 root:root，systemd 以 root 读后注入环境变量）
+#   /var/lib/llmgw/           状态：用量库、管理覆盖、管理令牌
+#   /var/log/llmgw/           业务日志：决策日志、影子日志、审计日志
+#
+# 端口沿用原有约定，与本机那套实例一致（不同机器，互不冲突）：
+#   10008  业务面（OpenAI / Anthropic / Responses）—— 绑 0.0.0.0，供局域网客户端接入
+#   10007  管理面（CLI 与管理 API）—— 必须回环，不要暴露到局域网
+#   10010  Web 看板 —— 绑 0.0.0.0，局域网浏览器访问，需管理令牌登录
+#   9090   Prometheus 指标 —— 只绑回环
+#
+# 密钥一律通过环境变量引用，本文件不保存任何密钥。
+
+server:
+  addr: "0.0.0.0:10008"
+  read_timeout: 30s
+  write_timeout: 0s           # SSE 长连接，不设全局写超时
+  first_byte_timeout: 30s
+  max_body_bytes: 10485760
+  max_concurrent_streams: 64
+  allow_anonymous: false       # 没有任何可用虚拟 Key 时拒绝启动
+  api_keys:                    # 虚拟 Key，仅引用环境变量；每个客户端一把，便于限流与归因
+    - { name: default,     env: GATEWAY_API_KEY }
+    - { name: claude-code, env: GW_KEY_CLAUDE }
+    - { name: codex,       env: GW_KEY_CODEX }
+    - { name: desktop,     env: GW_KEY_DESKTOP }
+
+admin:
+  enabled: true
+  addr: "127.0.0.1:10007"      # 必须回环；配置校验会拒绝非回环地址（§9 admin.addr）
+  token_env: GW_ADMIN_TOKEN    # 由 systemd 从 /etc/llmgw/llmgw.env 注入
+  token_file: "/var/lib/llmgw/admin-token"
+  overrides_file: "/var/lib/llmgw/overrides.yaml"   # CLI config set 的持久化覆盖
+  audit_log: "/var/log/llmgw/admin-audit.jsonl"
+  max_body_bytes: 1048576
+
+ui:
+  enabled: true
+  addr: "0.0.0.0:10010"        # 局域网浏览器访问；须用管理令牌登录
+  session_ttl: 12h
+  read_only: true              # 只读看板；不开放配置写接口
+
+isolation:
+  cache_key_include_client: true
+  response_state_namespace: client
+  limits:
+    per_agent: { rpm: 120, tpm: 200000, concurrent: 16 }
+    global:    { concurrent: 64 }
+
+health:
+  failure_threshold: 5        # 连续失败 5 次即熔断；免费层 429 频繁，这是主要保护
+  cooldown: 30s
+  probe_timeout: 30s
+  timeout_threshold: 3
+  failure_rate_threshold: 0    # 关闭失败率信号；免费层抖动大，避免误熔断
+  failure_rate_window: 50
+  failure_rate_min_samples: 20
+  latency_window: 50
+
+redis:                        # 可选依赖：不设 REDIS_ADDR 时用进程内存储。
+  addr_env: REDIS_ADDR        # 这套是免费池，没有订阅套餐要同步额度，用 memory 模式足够。
+  password_env: REDIS_PASSWORD
+  db: 0
+  pool_size: 32
+  responses_ttl: 720h
+
+protocols:
+  chat_completions: { enabled: true }
+  anthropic_messages: { enabled: true, version: "2023-06-01" }
+  responses: { enabled: true }
+
+agents:
+  identify_header: "X-GW-Agent"
+  unknown_model: route
+  auth_headers: ["x-api-key", "authorization"]
+  profiles:
+    - name: claude-code
+      protocol: messages
+      base_url_hint: origin     # 客户端自行拼 /v1/messages
+      features: { count_tokens: true, beta: true, thinking: true, cache_control: true, tool_use: true, model_discovery: true }
+      default_hints: { quality: balanced }
+    - name: codex
+      protocol: responses
+      base_url_hint: v1
+      features: { model_discovery: true, previous_response_id: true, tool_use: true, stream_required: true }
+      default_hints: { quality: balanced }
+    - name: workbuddy
+      protocol: chat
+      base_url_hint: v1
+      features: { tool_use: true, model_discovery: true, stream_required: true }
+      default_hints: { quality: balanced }
+    - name: openai-generic      # Cline / Cursor / OpenCode / Roo / Continue / Goose 等
+      protocol: chat
+      base_url_hint: v1
+      features: { tool_use: true, model_discovery: true }
+
+# 纯免费池没有 strong 档模型，别名不能写 auto:strong（会强制 tier=strong 然后无候选）。
+# 统一映射到 auto，交给复杂度分档去选。
+model_aliases:
+  claude-sonnet-4-6: auto
+  claude-opus-4-1: auto
+  claude-haiku-4-5: auto
+  gpt-5-codex: auto
+  gpt-5.1: auto
+  qwen3.7-max: auto
+
+providers:
+  # 上游只走 OpenAI 兼容的 /chat/completions + Bearer 认证，
+  # 所以 base_url 写到 /v1 这一层即可，网关会自己拼 /chat/completions。
+  siliconflow:
+    base_url: "https://api.siliconflow.cn/v1"
+    api_key_env: SILICONFLOW_API_KEY
+    timeout: 120s
+  zhipu:
+    base_url: "https://open.bigmodel.cn/api/paas/v4"
+    api_key_env: ZHIPU_API_KEY
+    timeout: 120s
+  groq:
+    base_url: "https://api.groq.com/openai/v1"
+    api_key_env: GROQ_API_KEY
+    timeout: 120s
+  openrouter:
+    base_url: "https://openrouter.ai/api/v1"
+    api_key_env: OPENROUTER_API_KEY
+    timeout: 120s
+
+# 免费模型定价一律 0：pricing 里的价格允许为 0（只禁负数），
+# 校验又要求无 plan 的模型必须在 pricing 下有定价，所以这一段不能省。
+pricing:
+  peak_hours: "Mon-Fri 09:00-12:00,14:00-18:00 Asia/Shanghai"
+  holidays: []
+  models:
+    GLM-Z1-9B-0414: { peak: { in: 0, out: 0, cache_hit: 0 }, off: { in: 0, out: 0, cache_hit: 0 } }
+    glm-4-flash:    { peak: { in: 0, out: 0, cache_hit: 0 }, off: { in: 0, out: 0, cache_hit: 0 } }
+    Hunyuan-MT-7B:  { peak: { in: 0, out: 0, cache_hit: 0 }, off: { in: 0, out: 0, cache_hit: 0 } }
+    # Groq 与 OpenRouter 的免费模型 ID 拿到 key 后用 /v1/models 核对再补。
+    # OpenRouter 的免费模型 ID 结尾必须带 :free。
+
+models:
+  # tier 只有 strong / light 两档，且被配置校验强制（§9 models.tier）。
+  # 复杂度分档里 C2 桶会强制 tier=strong，纯免费池必须至少有一个 strong 档模型，
+  # 否则复杂请求会以「没有满足约束的候选模型」失败。
+  - id: glm-4-flash
+    provider: zhipu
+    tier: strong
+    quality: 0.82
+    capabilities: [tools, json]     # 上下文与最大输出拿到 key 后实测再改
+    context_limit: 131072
+  - id: GLM-Z1-9B-0414
+    provider: siliconflow
+    tier: light
+    quality: 0.76
+    capabilities: [tools, json]
+    context_limit: 32768
+  - id: Hunyuan-MT-7B
+    provider: siliconflow
+    tier: light
+    quality: 0.70
+    capabilities: [json]            # 翻译专用，不声明 tools
+    context_limit: 32768
+
+routing:
+  mode: complexity
+  alpha: 0.62
+  pin:
+    model: ""
+    apply_to_cheap: false
+    on_quota_exhausted: fail
+    on_unhealthy: fail
+  complexity:
+    weights: { prompt_tokens: 0.20, code_math_kw: 0.20, has_tools: 0.15,
+               multi_step_kw: 0.15, turns: 0.10, reasoning_effort: 0.10, long_output: 0.10 }
+    thresholds: { c0: 0.35, c1: 0.70 }
+  # 免费池里最强的是 glm-4-flash，C2 门槛按它的 quality 定，
+  # 否则 C2 桶（min_quality=0.90）会把所有免费模型挡掉。
+  min_quality: { c0: 0.00, c1: 0.75, c2: 0.80 }
+  weights: { quality: 0.45, cost: 0.25, subscription: 0.20, latency: 0.07, risk: 0.03 }
+  fallback: ["glm-4-flash", "GLM-Z1-9B-0414"]
+  max_attempts: 2
+  on_subscription_exhausted: route
+
+cache:
+  l1_exact: { enabled: true, ttl: 24h }
+  l2_semantic: { enabled: false, threshold: 0.90 }
+  stable_prefix: true
+
+scheduling:
+  enabled: false
+  workers: 2
+  max_queue: 1000
+  task_ttl: 168h
+  poll_interval: 30s
+  max_task_bytes: 1048576
+
+telemetry:
+  decision_log: "/var/log/llmgw/decision.jsonl"
+  shadow_traffic_ratio: 0.00
+  shadow_log: "/var/log/llmgw/shadow.jsonl"
+  shadow_model: ""
+  shadow_store_content: false      # 免费实例不落 prompt 原文
+  shadow_max_concurrent: 2
+  shadow_timeout: 120s
+  metrics_addr: "127.0.0.1:9090"
+  usage_db: "/var/lib/llmgw/usage.db"
+  usage_retention: 720h
+  log_rotation:
+    max_bytes: 67108864
+    max_files: 5
+    retention: 720h
+    shadow_retention: 168h
+    audit_retention: 720h
