@@ -46,13 +46,16 @@ gen_secret() {
 SRC_BIN=""
 FROM_SOURCE=""
 SOURCE="auto"
-VERSION=""
+# 发行版版本号不能叫 VERSION：下面第 1 步会 source /etc/os-release，
+# 那个文件里 VERSION="12 (bookworm)"，同名变量会被覆盖，
+# 拼出来的下载 URL 就成了 "12 (bookworm)"（curl: URL using bad/illegal format）。
+WANT_VERSION=""
 UPSTREAM_SRC=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --from-source) FROM_SOURCE="${2:-}"; shift 2 ;;
     --source) SOURCE="${2:-}"; shift 2 ;;
-    --version) VERSION="${2:-}"; shift 2 ;;
+    --version) WANT_VERSION="${2:-}"; shift 2 ;;
     --upstream) UPSTREAM_SRC="${2:-}"; shift 2 ;;
     -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
     *) SRC_BIN="$1"; shift ;;
@@ -104,7 +107,7 @@ elif [[ -z "${SRC_BIN}" ]]; then
   FETCH="${SCRIPT_DIR}/llmgw-fetch"
   [[ -x "${FETCH}" ]] || die "缺少 ${FETCH}，无法下载安装"
   fetch_args=(--source "${SOURCE}" --dest /tmp/llmgw-install)
-  [[ -n "${VERSION}" ]] && fetch_args+=(--version "${VERSION}")
+  [[ -n "${WANT_VERSION}" ]] && fetch_args+=(--version "${WANT_VERSION}")
   "${FETCH}" download "${fetch_args[@]}" || die "下载发行版失败。国内网络请用 --source gitee 强制走 Gitee；若 Gitee 上还没有发行版，改用 --from-source <源码目录> 从源码构建（需要 Go 1.27.4 以上）"
   SRC_BIN="/tmp/llmgw-install"
 fi
