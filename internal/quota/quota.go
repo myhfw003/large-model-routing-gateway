@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"net/http"
 	"sync"
 	"time"
@@ -215,6 +216,9 @@ func (m *Manager) Settle(ctx context.Context, plan, modelID, token string, total
 		return
 	}
 	if err := m.backend.Settle(ctx, plan, token); err != nil {
+		// 结算失败意味着这条预扣不会消失（要等 TTL），在途额度会持续虚高。
+		// 之前这里直接吞掉错误，现在打出来：额度闸门误拒时只有这里能看出原因。
+		log.Printf("额度结算失败（套餐 %s，模型 %s，在途条目将等到 TTL 到期）: %v", plan, modelID, err)
 		return
 	}
 	m.mu.Lock()
@@ -230,7 +234,10 @@ func (m *Manager) Release(ctx context.Context, plan, token string) {
 	if m.backend == nil || token == "" {
 		return
 	}
-	_ = m.backend.Release(ctx, plan, token)
+	if err := m.backend.Release(ctx, plan, token); err != nil {
+		// 回滚失败同样是静默的额度泄漏：这条预扣要挂到 TTL 到期。
+		log.Printf("额度回滚失败（套餐 %s，在途条目将等到 TTL 到期）: %v", plan, err)
+	}
 }
 
 // MarkExhausted 在上游返回额度耗尽类 429 时把窗口标记为冷却（§6.5）。

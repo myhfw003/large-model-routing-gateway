@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"github.com/myhfw003/large-model-routing-gateway/internal/config"
@@ -19,6 +18,19 @@ type reservation struct {
 	token string
 	plan  string
 	model string
+}
+
+// quotaCleanupTimeout 是回滚与结算这类清理动作的超时。
+const quotaCleanupTimeout = 5 * time.Second
+
+// cleanupCtx 派生一个不受客户端取消影响的 context。
+//
+// 回滚与结算是「清理动作」，必须能在请求已经失败或被取消之后仍然执行。
+// 客户端断开、首包超时、上游中断时，原来的 ctx 已经被标记取消，
+// 用它发 Redis 命令会立刻返回 context.Canceled：在途预扣要等 TTL 到期才消失，
+// 额度闸门因此被虚高的在途额度压死（§6.2）。
+func cleanupCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), quotaCleanupTimeout)
 }
 
 // reserve 为订阅模型执行原子预扣；按量模型返回 nil 且不报错。
@@ -41,11 +53,13 @@ func (s *Server) settleReservation(ctx context.Context, res *reservation, usage 
 	token, plan, model := res.token, res.plan, res.model
 	res.token = ""
 	total := usage.InputTokens + usage.OutputTokens
+	cctx, cancel := cleanupCtx(ctx)
+	defer cancel()
 	if total <= 0 {
-		s.quota.Release(ctx, plan, token)
+		s.quota.Release(cctx, plan, token)
 		return
 	}
-	s.quota.Settle(ctx, plan, model, token, total)
+	s.quota.Settle(cctx, plan, model, token, total)
 }
 
 // releaseReservation 全额回滚。
@@ -55,7 +69,9 @@ func (s *Server) releaseReservation(ctx context.Context, res *reservation) {
 	}
 	token, plan := res.token, res.plan
 	res.token = ""
-	s.quota.Release(ctx, plan, token)
+	cctx, cancel := cleanupCtx(ctx)
+	defer cancel()
+	s.quota.Release(cctx, plan, token)
 }
 
 // settleIfUsed 在流式请求结束时：拿到 usage 就结算，否则回滚。
@@ -72,17 +88,12 @@ func (s *Server) markQuotaExhausted(ctx context.Context, m config.ModelConfig, e
 	if s.quota == nil || m.Plan == "" || !provider.IsQuotaExhausted(err) {
 		return
 	}
-	s.quota.MarkExhausted(ctx, m.Plan, time.Now())
+	cctx, cancel := cleanupCtx(ctx)
+	defer cancel()
+	s.quota.MarkExhausted(cctx, m.Plan, time.Now())
 }
 
 func isQuotaDenied(err error) bool {
 	_, ok := err.(*quotaDeniedError)
 	return ok
-}
-
-func quotaDeniedMessage(err error) string {
-	if qe, ok := err.(*quotaDeniedError); ok {
-		return qe.reason
-	}
-	return fmt.Sprint(err)
 }

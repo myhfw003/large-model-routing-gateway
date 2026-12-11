@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -162,4 +163,43 @@ func decodeDecisionHeader(t *testing.T, rec *httptest.ResponseRecorder) map[stri
 		t.Fatal(err)
 	}
 	return decision
+}
+
+// ctxCheckingBackend 记录 Release/Settle 收到 ctx 时是否已被取消。
+// Redis 后端在 ctx 取消后会直接失败，模拟它的行为。
+type ctxCheckingBackend struct {
+	quota.Backend
+	mu            sync.Mutex
+	releaseCtxErr error
+}
+
+func (b *ctxCheckingBackend) Release(ctx context.Context, plan, token string) error {
+	b.mu.Lock()
+	b.releaseCtxErr = ctx.Err()
+	b.mu.Unlock()
+	return b.Backend.Release(ctx, plan, token)
+}
+
+// 客户端断开后回滚预扣仍要能执行：请求 ctx 此时已取消，
+// 拿它去发 Redis 命令会立刻失败，在途预扣要挂到 TTL 到期（10 分钟），
+// 额度闸门因此被虚高的在途额度压死。
+func TestQuotaReleaseSurvivesCanceledContext(t *testing.T) {
+	cfg := quotaConfig("http://127.0.0.1:1")
+	store := config.NewStore(cfg)
+	backend := &ctxCheckingBackend{Backend: quota.NewMemoryBackend()}
+	qm := quota.NewManager(store, backend, "memory", func(string) string { return "k" }, nil)
+	srv, _, _ := newServer(t, cfg)
+	srv.quota = qm
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // 模拟客户端断开 / 首包超时
+
+	srv.releaseReservation(ctx, &reservation{token: "tok", plan: "plan", model: "model-a"})
+
+	backend.mu.Lock()
+	err := backend.releaseCtxErr
+	backend.mu.Unlock()
+	if err != nil {
+		t.Fatalf("回滚时 ctx 已被取消（%v）：在途预扣会挂到 TTL 到期", err)
+	}
 }
