@@ -44,6 +44,22 @@ var (
 	buildTime = "unknown"
 )
 
+// formatBuildTime 把构建时注入的 UTC 时间戳转成北京时间显示。
+//
+// 构建时统一注入 UTC（Makefile 用 date -u、goreleaser 用 .Date），
+// 展示层再换算成本地时区，避免构建机器时区不同导致版本信息含义漂移。
+// 中国自 1991 年起不再使用夏令时，北京时间恒为 UTC+8，因此用固定偏移，
+// 不依赖运行环境是否安装了 tzdata。
+func formatBuildTime(s string) string {
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		// unknown / dev 构建或非 RFC3339 的旧产物，原样返回。
+		return s
+	}
+	beijing := time.FixedZone("CST", 8*60*60)
+	return t.In(beijing).Format("2006-01-02 15:04:05")
+}
+
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "错误:", err)
@@ -67,7 +83,7 @@ func run(args []string) error {
 	case "init":
 		return cmdInit(args[1:])
 	case "version":
-		fmt.Printf("llmgw %s\n构建时间: %s\nGo 版本: %s\n", version, buildTime, runtime.Version())
+		fmt.Printf("llmgw %s\n构建时间: %s（北京时间）\nGo 版本: %s\n", version, formatBuildTime(buildTime), runtime.Version())
 		return nil
 	case "doctor":
 		return cmdDoctor(args[1:])
