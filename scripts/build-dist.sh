@@ -53,6 +53,7 @@ for t in "${targets[@]}"; do
      deploy/debian/upstream-siliconflow.yaml \
      deploy/debian/install.sh deploy/debian/llmgw.service \
      deploy/debian/llmgw-update deploy/debian/llmgw-fetch \
+     deploy/debian/llmgw.env \
      deploy/debian/migrate-from-user.sh deploy/debian/README.md \
      "$work/$base/deploy/debian/"
   if [[ "$goos" == "windows" ]]; then
