@@ -226,3 +226,42 @@ func TestStreamEncoderToolCallAlwaysCarriesIndex(t *testing.T) {
 		}
 	}
 }
+
+// 字段级校验：畸形请求要在这里被挡住，不能原样发给上游。
+func TestDecodeRejectsOutOfRangeFields(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"max_tokens 为负", `{"model":"auto","messages":[{"role":"user","content":"hi"}],"max_tokens":-1}`, "不能为负"},
+		{"max_tokens 过大", `{"model":"auto","messages":[{"role":"user","content":"hi"}],"max_tokens":1000000000}`, "超过上限"},
+		{"max_completion_tokens 为负", `{"model":"auto","messages":[{"role":"user","content":"hi"}],"max_completion_tokens":-5}`, "不能为负"},
+	}
+	for _, c := range cases {
+		if _, err := Decode([]byte(c.body)); err == nil {
+			t.Errorf("%s: 应当报错", c.name)
+		} else if !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: 错误信息 %q 不含 %q", c.name, err.Error(), c.want)
+		}
+	}
+}
+
+// 消息条数与工具数量要有上限：10 MiB 的请求体限额挡得住总量，
+// 挡不住「几十万条极短消息」这种形状。
+func TestDecodeRejectsTooManyMessages(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`{"model":"auto","messages":[`)
+	for i := 0; i < ir.MaxMessagesLimit+1; i++ {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString(`{"role":"user","content":"x"}`)
+	}
+	b.WriteString(`]}`)
+	if _, err := Decode([]byte(b.String())); err == nil {
+		t.Error("消息条数超限应当报错")
+	} else if !strings.Contains(err.Error(), "消息条数") {
+		t.Errorf("错误信息 = %q", err.Error())
+	}
+}

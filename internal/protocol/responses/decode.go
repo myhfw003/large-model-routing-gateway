@@ -109,6 +109,9 @@ func Decode(body []byte) (*Decoded, error) {
 	if err := decodeInput(req, in.Input); err != nil {
 		return nil, err
 	}
+	if err := ir.ValidateCounts(len(req.Messages), len(in.Tools)); err != nil {
+		return nil, err
+	}
 
 	for _, t := range in.Tools {
 		switch t.Type {
@@ -134,6 +137,9 @@ func Decode(body []byte) (*Decoded, error) {
 	req.Params.Temperature = in.Temperature
 	req.Params.TopP = in.TopP
 	if in.MaxOutputTokens != nil {
+		if err := ir.ValidateMaxTokens(*in.MaxOutputTokens); err != nil {
+			return nil, err
+		}
 		req.Params.MaxOutputTokens = *in.MaxOutputTokens
 	}
 	if in.Reasoning != nil {

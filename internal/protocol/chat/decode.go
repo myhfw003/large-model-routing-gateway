@@ -89,6 +89,9 @@ func Decode(body []byte) (*ir.Request, error) {
 		RawProtocol: json.RawMessage(body),
 	}
 
+	if err := ir.ValidateCounts(len(in.Messages), len(in.Tools)); err != nil {
+		return nil, err
+	}
 	for _, m := range in.Messages {
 		if err := appendMessage(req, m); err != nil {
 			return nil, err
@@ -114,8 +117,14 @@ func Decode(body []byte) (*ir.Request, error) {
 	req.Params.TopP = in.TopP
 	switch {
 	case in.MaxCompletionTokens != nil:
+		if err := ir.ValidateMaxTokens(*in.MaxCompletionTokens); err != nil {
+			return nil, err
+		}
 		req.Params.MaxOutputTokens = *in.MaxCompletionTokens
 	case in.MaxTokens != nil:
+		if err := ir.ValidateMaxTokens(*in.MaxTokens); err != nil {
+			return nil, err
+		}
 		req.Params.MaxOutputTokens = *in.MaxTokens
 	}
 	req.Params.ReasoningEffort = in.ReasoningEffort

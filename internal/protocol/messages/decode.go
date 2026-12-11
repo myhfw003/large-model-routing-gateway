@@ -100,9 +100,17 @@ func decode(body []byte, requireMaxTokens bool) (*ir.Request, error) {
 	if len(in.Messages) == 0 {
 		return nil, fmt.Errorf("messages 不能为空")
 	}
+	if err := ir.ValidateCounts(len(in.Messages), len(in.Tools)); err != nil {
+		return nil, err
+	}
 	if requireMaxTokens {
 		if in.MaxTokens == nil || *in.MaxTokens <= 0 {
 			return nil, fmt.Errorf("max_tokens 必填且必须大于 0")
+		}
+	}
+	if in.MaxTokens != nil {
+		if err := ir.ValidateMaxTokens(*in.MaxTokens); err != nil {
+			return nil, err
 		}
 	}
 
