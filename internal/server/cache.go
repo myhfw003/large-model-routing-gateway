@@ -16,7 +16,7 @@ func (s *Server) serveCached(w http.ResponseWriter, r *http.Request, req *ir.Req
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-GW-Cache", "hit")
 	w.Header().Set("X-GW-Attempt", "0")
-	w.Header().Set("X-GW-Decision", decisionHeader(&entry.Decision))
+	w.Header().Set("X-GW-Decision", decisionHeader(&entry.Decision, req.Hints.Trace))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(entry.Body)
 

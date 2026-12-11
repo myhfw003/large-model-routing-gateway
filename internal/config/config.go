@@ -68,10 +68,14 @@ type Config struct {
 
 // ServerConfig 是监听与接入参数。
 type ServerConfig struct {
-	Addr                 string   `yaml:"addr"`
-	ReadTimeout          Duration `yaml:"read_timeout"`
-	WriteTimeout         Duration `yaml:"write_timeout"`
-	FirstByteTimeout     Duration `yaml:"first_byte_timeout"`
+	Addr             string   `yaml:"addr"`
+	ReadTimeout      Duration `yaml:"read_timeout"`
+	WriteTimeout     Duration `yaml:"write_timeout"`
+	FirstByteTimeout Duration `yaml:"first_byte_timeout"`
+	// StreamIdleTimeout 是流式响应的写侧空闲上限：客户端停止读取又不断开时，
+	// 网关的写操作会一直阻塞，占住 goroutine、上游连接与并发槽。
+	// 0 表示不设上限（不推荐）。
+	StreamIdleTimeout    Duration `yaml:"stream_idle_timeout"`
 	MaxBodyBytes         int64    `yaml:"max_body_bytes"`
 	MaxConcurrentStreams int      `yaml:"max_concurrent_streams"`
 	AllowAnonymous       bool     `yaml:"allow_anonymous"`

@@ -70,6 +70,9 @@ func (c *Config) Validate() error {
 	if c.Server.FirstByteTimeout.Std() < 0 {
 		add("server.first_byte_timeout 不能为负")
 	}
+	if c.Server.StreamIdleTimeout.Std() < 0 {
+		add("server.stream_idle_timeout 不能为负")
+	}
 
 	if strings.TrimSpace(c.Admin.Addr) == "" {
 		add("admin.addr 不能为空")

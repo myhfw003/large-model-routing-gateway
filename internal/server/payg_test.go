@@ -123,7 +123,8 @@ func TestSubscriptionExhaustedUsesPaygKey(t *testing.T) {
 	defer up.Close()
 
 	srv, logPath := newPaygServer(t, paygConfig(up.URL, config.SubscriptionExhaustedPayg))
-	rec := postChat(t, srv.Handler(), basicBody, "sk-test", nil)
+	// 完整决策（含成本）只在客户端显式要求 X-GW-Trace 时才出现在响应头里。
+	rec := postChat(t, srv.Handler(), basicBody, "sk-test", map[string]string{"X-GW-Trace": "1"})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("状态码 = %d，body=%s", rec.Code, rec.Body.String())
 	}
@@ -184,7 +185,8 @@ func TestSubscriptionExhaustedRouteDoesNotUsePayg(t *testing.T) {
 	defer up.Close()
 
 	srv, _ := newPaygServer(t, paygConfig(up.URL, config.SubscriptionExhaustedRoute))
-	rec := postChat(t, srv.Handler(), basicBody, "sk-test", nil)
+	// 完整决策（含成本）只在客户端显式要求 X-GW-Trace 时才出现在响应头里。
+	rec := postChat(t, srv.Handler(), basicBody, "sk-test", map[string]string{"X-GW-Trace": "1"})
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("状态码 = %d，期望 503；body=%s", rec.Code, rec.Body.String())
 	}

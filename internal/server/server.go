@@ -72,6 +72,9 @@ type Server struct {
 	shadowStats    shadowCounters
 	shadowInflight atomic.Int64
 	shadowWG       sync.WaitGroup
+	// deferredWG 跟踪延迟任务 worker：关停时要等它收尾，
+	// 否则它还在写用量与决策日志时，依赖已经被关闭。
+	deferredWG sync.WaitGroup
 
 	// now 是判断峰谷与计算 ETA 的时钟；测试可替换。
 	now func() time.Time

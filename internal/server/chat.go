@@ -232,8 +232,10 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Reques
 		s.logFailure(r, req, decision, started, attempts, lastErr)
 		switch {
 		case isQuotaDenied(lastErr):
+			// 额度明细（剩余百分比、在途占比）只进决策日志：
+			// 客户端拿到的只要知道「额度不足」即可。
 			writeErrorFor(w, req.Protocol, http.StatusTooManyRequests, "insufficient_quota",
-				quotaDeniedMessage(lastErr), router.CodeQuotaExhausted)
+				"订阅额度不足，请稍后重试", router.CodeQuotaExhausted)
 		case isBreakerOpen(lastErr):
 			writeErrorFor(w, req.Protocol, http.StatusServiceUnavailable, "service_unavailable",
 				"候选模型均处于熔断状态，请稍后重试", router.CodeModelUnavailable)
@@ -244,7 +246,7 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Reques
 	}
 
 	applyActualModel(decision, used)
-	w.Header().Set("X-GW-Decision", decisionHeader(decision))
+	w.Header().Set("X-GW-Decision", decisionHeader(decision, req.Hints.Trace))
 	w.Header().Set("X-GW-Attempt", strconv.Itoa(attempts))
 
 	job.setPrimary(s.shadowSide(ctx, cfg, used, resp.Usage, telemetry.OutputFromResponse(resp), time.Since(started), true))
@@ -350,8 +352,10 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 		s.logFailure(r, req, decision, started, attempts, lastErr)
 		switch {
 		case isQuotaDenied(lastErr):
+			// 额度明细（剩余百分比、在途占比）只进决策日志：
+			// 客户端拿到的只要知道「额度不足」即可。
 			writeErrorFor(w, req.Protocol, http.StatusTooManyRequests, "insufficient_quota",
-				quotaDeniedMessage(lastErr), router.CodeQuotaExhausted)
+				"订阅额度不足，请稍后重试", router.CodeQuotaExhausted)
 		case isBreakerOpen(lastErr):
 			writeErrorFor(w, req.Protocol, http.StatusServiceUnavailable, "service_unavailable",
 				"候选模型均处于熔断状态，请稍后重试", router.CodeModelUnavailable)
@@ -377,19 +381,27 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
-	w.Header().Set("X-GW-Decision", decisionHeader(decision))
+	w.Header().Set("X-GW-Decision", decisionHeader(decision, req.Hints.Trace))
 	w.Header().Set("X-GW-Attempt", strconv.Itoa(attempts))
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
+	// 写侧空闲保护：客户端停止读取又不断开时，写操作会一直阻塞，
+	// 占住 goroutine、上游连接与并发槽。写期限让阻塞的写自己超时返回，
+	// 看门狗负责「上游长时间不再输出」的情况。
+	idle := newIdleWriter(w, flusher, cfg.Server.StreamIdleTimeout.Std())
+	defer idle.clearDeadline()
+	watchdog := startIdleWatchdog(cfg.Server.StreamIdleTimeout.Std(), started, cancel)
+	defer watchdog.Stop()
+
 	var enc streamEncoder
 	switch req.Protocol {
 	case "messages":
-		enc = messages.NewStreamEncoder(w, flusher.Flush, req.ClientModel, token.EstimateRequest(req))
+		enc = messages.NewStreamEncoder(idle, idle.Flush, req.ClientModel, token.EstimateRequest(req))
 	case "responses":
-		enc = responses.NewStreamEncoder(w, flusher.Flush, req)
+		enc = responses.NewStreamEncoder(idle, idle.Flush, req)
 	default:
-		enc = chat.NewStreamEncoder(w, flusher.Flush, req.ClientModel)
+		enc = chat.NewStreamEncoder(idle, idle.Flush, req.ClientModel)
 	}
 
 	// 首包超时：只统计上游第一个真实事件（start 由网关自己产生，不算）。
@@ -417,6 +429,14 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 		case ev, open := <-ch:
 			if !open {
 				// 上游流结束：若此前首包超时触发了取消，按失败处理。
+				if watchdog.TimedOut() {
+					s.healthRelease(used.ID)
+					s.releaseReservation(streamCtx, res)
+					s.logFailure(r, req, decision, started, attempts,
+						fmt.Errorf("客户端长时间未读取，流已断开（空闲上限 %s）", cfg.Server.StreamIdleTimeout.Std()))
+					writeStreamError(w, flusher, req.Protocol, "upstream_error", "客户端长时间未读取，流已断开")
+					return nil, ""
+				}
 				if !firstByte {
 					select {
 					case <-timedOut:
@@ -468,6 +488,15 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 			}
 			if ev.Kind == ir.EventError {
 				s.releaseReservation(streamCtx, res)
+				// 空闲看门狗主动取消上游时，上游并没有故障，不能记成上游失败，
+				// 也不该让客户端看到「上游流式响应中断」。
+				if watchdog.TimedOut() {
+					s.healthRelease(used.ID)
+					s.logFailure(r, req, decision, started, attempts,
+						fmt.Errorf("客户端长时间未读取，流已断开（空闲上限 %s）", cfg.Server.StreamIdleTimeout.Std()))
+					writeStreamError(w, flusher, req.Protocol, "upstream_error", "客户端长时间未读取，流已断开")
+					return nil, ""
+				}
 				if r.Context().Err() == nil {
 					s.healthFailure(used.ID)
 				} else {
@@ -488,6 +517,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 				s.logCancelled(r, req, decision, started, attempts, usage, ttft)
 				return nil, ""
 			}
+			watchdog.Touch()
 		}
 	}
 }
@@ -574,8 +604,28 @@ func applyActualModel(decision *router.Decision, used config.ModelConfig) {
 	decision.Reason = fmt.Sprintf("%s；首选 %s 失败，已兜底到 %s", decision.Reason, original, used.ID)
 }
 
-func decisionHeader(d *router.Decision) string {
-	data, err := json.Marshal(d)
+// decisionHeader 生成 X-GW-Decision 头的值。
+//
+// 完整决策里有候选模型清单、效用打分、预估成本、拒绝原因、兜底链——
+// 这些是给运维看的内部信息。虚拟 Key 是分发给局域网里每个使用者的，
+// 拿到任意一把就能枚举模型池与成本结构，所以默认只回「谁服务的」这一层，
+// 完整决策要客户端显式要求（X-GW-Trace）才给。细节始终在决策日志里。
+func decisionHeader(d *router.Decision, trace bool) string {
+	out := *d
+	if !trace {
+		out.Reason = ""
+		out.Scores = nil
+		out.Fallback = nil
+		out.EstimatedCost = 0
+		out.EstimatedTokens = 0
+		out.Complexity = 0
+		out.Bucket = ""
+		out.TaskHint = ""
+		out.Features = nil
+		// PrefixState/PrefixBreak 说的是「这次请求的前缀有没有变」，
+		// 与模型池无关，客户端看得懂也有用，保留。
+	}
+	data, err := json.Marshal(&out)
 	if err != nil {
 		return ""
 	}

@@ -76,6 +76,9 @@ func (c *Config) applyDefaults() {
 	if s.FirstByteTimeout == 0 {
 		s.FirstByteTimeout = Duration(30 * time.Second)
 	}
+	if s.StreamIdleTimeout == 0 {
+		s.StreamIdleTimeout = Duration(5 * time.Minute)
+	}
 	if s.MaxBodyBytes == 0 {
 		s.MaxBodyBytes = 10 << 20 // 10 MiB
 	}

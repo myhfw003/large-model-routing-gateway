@@ -87,7 +87,8 @@ func TestBreakerOpensAndRoutesAround(t *testing.T) {
 	}
 
 	// 熔断后：硬过滤直接排除 model-a，只调用 model-b 一次。
-	rec := postChat(t, srv.Handler(), basicBody, "sk-test", nil)
+	// 落选原因属于完整决策，要客户端显式要求（X-GW-Trace）才看得到。
+	rec := postChat(t, srv.Handler(), basicBody, "sk-test", map[string]string{"X-GW-Trace": "1"})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("熔断后状态码 = %d，body=%s", rec.Code, rec.Body.String())
 	}

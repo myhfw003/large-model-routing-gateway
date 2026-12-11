@@ -378,3 +378,33 @@ func TestChatUnknownModelRejectedWhenConfigured(t *testing.T) {
 		t.Fatalf("状态码 = %d，期望 400；body=%s", rec.Code, rec.Body.String())
 	}
 }
+
+// 上游发出第一个增量后卡住不再输出时，流式请求不能一直挂着：
+// 空闲看门狗要在上限内取消上游并给客户端一个明确的错误。
+func TestChatStreamIdleTimeout(t *testing.T) {
+	release := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		f := w.(http.Flusher)
+		fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"半句"},"finish_reason":null}]}`)
+		f.Flush()
+		<-release // 上游卡住，既不继续输出也不结束
+	}))
+	defer up.Close()
+	defer close(release)
+
+	cfg := testConfig(up.URL)
+	cfg.Server.StreamIdleTimeout = config.Duration(300 * time.Millisecond)
+	cfg.Server.FirstByteTimeout = config.Duration(30 * time.Second)
+	srv, _, _ := newServer(t, cfg)
+
+	body := `{"model":"auto","stream":true,"messages":[{"role":"user","content":"你好"}]}`
+	start := time.Now()
+	rec := postChat(t, srv.Handler(), body, "sk-test", nil)
+	if d := time.Since(start); d > 10*time.Second {
+		t.Fatalf("空闲超时未生效，请求挂了 %s", d)
+	}
+	if !strings.Contains(rec.Body.String(), "长时间未读取") {
+		t.Errorf("应提示客户端长时间未读取，body=%s", rec.Body.String())
+	}
+}
