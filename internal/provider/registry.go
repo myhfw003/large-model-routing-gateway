@@ -3,6 +3,7 @@
 package provider
 
 import (
+	"crypto/tls"
 	"fmt"
 	"net/http"
 	"strings"
@@ -44,8 +45,13 @@ type Registry struct {
 // （30s）与 TLS 握手超时（10s）。零值 Transport 这两个超时都是 0（永不超时）。
 func newBaseTransport() *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
-	// 保持 HTTP/1.1：原实现是自定义 Transport，未开启 h2 升级，不引入行为变化。
+	// 走 HTTP/1.1：Clone 自 DefaultTransport（默认开 h2）后只把 ForceAttemptHTTP2
+	// 置 false 并不够——TLS 的 ALPN 仍会通告 h2，服务端据此回 h2 帧，而客户端按
+	// HTTP/1.1 解析，报 "malformed HTTP response"（MiniMax 余量接口
+	// www.minimax.cn/v1/token_plan/remains 因此同步一直失败、订阅模型被额度闸门挡住）。
+	// 显式把 ALPN 限定为 http/1.1，才是真正退回 HTTP/1.1。
 	t.ForceAttemptHTTP2 = false
+	t.TLSClientConfig = &tls.Config{NextProtos: []string{"http/1.1"}}
 	t.MaxIdleConns = 128
 	// 与 isolation.limits.global.concurrent 同量级：空闲连接槽少于并发上限时，
 	// 超出部分的请求每次都要重新 TCP+TLS 握手。
