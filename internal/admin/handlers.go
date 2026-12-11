@@ -308,14 +308,48 @@ func (s *Server) handleConfigDiff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	changes := diffMaps("", baseMap, effMap)
+	// 标出哪些差异来自 overrides 文件：数组是整体替换的，CLI 写一次
+	// 整个数组后，配置文件里对同一数组的修改就不会再生效。
+	// 不标出来的话，使用者只会看到「生效值 ≠ 文件里的值」，却不知道被谁盖住了。
+	overrides, _ := config.ReadOverrides(s.deps.OverridesPath)
+	for i := range changes {
+		changes[i].Overridden = overridesCoversPath(overrides, changes[i].Path)
+	}
 	sort.Slice(changes, func(i, j int) bool { return changes[i].Path < changes[j].Path })
 	writeAdminJSON(w, http.StatusOK, map[string]any{"changes": changes})
+}
+
+// overridesCoversPath 判断某个配置路径是否被 overrides 文件覆盖。
+//
+// overrides 的结构与配置一致（点分路径 → 嵌套映射），数组作为整体存在。
+// 路径上任何一段在 overrides 里出现，就算被覆盖。
+func overridesCoversPath(overrides map[string]any, path string) bool {
+	if len(overrides) == 0 || path == "" {
+		return false
+	}
+	cur := overrides
+	for _, seg := range strings.Split(path, ".") {
+		v, ok := cur[seg]
+		if !ok {
+			return false
+		}
+		if m, isMap := v.(map[string]any); isMap {
+			cur = m
+			continue
+		}
+		// 命中一个非映射值（标量或数组）：这一项确实来自 overrides。
+		return true
+	}
+	// 整条路径都在 overrides 里。
+	return true
 }
 
 type configChange struct {
 	Path      string `json:"path"`
 	Base      any    `json:"base"`
 	Effective any    `json:"effective"`
+	// Overridden 表示这项差异来自 overrides 文件，而不是配置文件本身。
+	Overridden bool `json:"overridden,omitempty"`
 }
 
 func diffMaps(prefix string, base, eff map[string]any) []configChange {
@@ -475,7 +509,21 @@ func (s *Server) handleModelToggle(w http.ResponseWriter, r *http.Request) {
 	})
 	writeAdminJSON(w, http.StatusOK, map[string]any{
 		"ref": provider + "/" + id, "enabled": *body.Enabled,
+		"warning": arraySnapshotWarning("models",
+			"之后在 config.yaml / upstream.yaml 里修改 models 不会生效"),
 	})
+}
+
+// arraySnapshotWarning 说明「整个数组被固化到 overrides」的后果。
+//
+// overrides 与配置合并时，数组是整体替换的（映射才逐键合并）。
+// CLI 为了改一项，只能把当前生效的整个数组写进 overrides——于是那次之后，
+// 配置文件里对同一数组的修改（加模型、调能力、轮换虚拟 Key）都不会再生效。
+// 这类「改了配置不生效」没有任何提示，是最难自查的一类问题，所以要明确说出来。
+func arraySnapshotWarning(array, consequence string) string {
+	return "注意：本次操作把整个 " + array + " 数组固化到 overrides 文件，" +
+		consequence + "（数组在合并时是整体替换的）。" +
+		"如需恢复，请删除 overrides 文件里对应的 " + array + " 项，或直接改配置文件后重载。"
 }
 
 func (s *Server) handlePinGet(w http.ResponseWriter, r *http.Request) {
@@ -495,7 +543,8 @@ func (s *Server) handlePinSet(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusBadRequest, "model 不能为空；取消固定请用 DELETE")
 		return
 	}
-	if err := s.setPin(body.Scope, body.Model); err != nil {
+	warning, err := s.setPin(body.Scope, body.Model)
+	if err != nil {
 		s.audit.write(auditEntry{
 			Remote: r.RemoteAddr, Command: "pin set", Path: body.Scope,
 			New: body.Model, Result: "失败", Error: err.Error(),
@@ -507,7 +556,11 @@ func (s *Server) handlePinSet(w http.ResponseWriter, r *http.Request) {
 		Remote: r.RemoteAddr, Command: "pin set", Path: body.Scope,
 		New: body.Model, Result: "成功",
 	})
-	writeAdminJSON(w, http.StatusOK, pinResult(s.deps.Config.Get()))
+	out := pinResult(s.deps.Config.Get())
+	if warning != "" {
+		out["warning"] = warning
+	}
+	writeAdminJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handlePinDelete(w http.ResponseWriter, r *http.Request) {
@@ -516,43 +569,51 @@ func (s *Server) handlePinDelete(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusBadRequest, "scope 不能为空")
 		return
 	}
-	if err := s.setPin(scope, ""); err != nil {
+	warning, err := s.setPin(scope, "")
+	if err != nil {
 		writeAdminError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	s.audit.write(auditEntry{
 		Remote: r.RemoteAddr, Command: "pin delete", Path: scope, Result: "成功",
 	})
-	writeAdminJSON(w, http.StatusOK, pinResult(s.deps.Config.Get()))
+	out := pinResult(s.deps.Config.Get())
+	if warning != "" {
+		out["warning"] = warning
+	}
+	writeAdminJSON(w, http.StatusOK, out)
 }
 
-func (s *Server) setPin(scope, model string) error {
+func (s *Server) setPin(scope, model string) (string, error) {
 	cfg := s.deps.Config.Get()
 	if model != "" {
 		provider, id, ok := config.ParseRef(model)
 		if !ok {
-			return fmt.Errorf("model 必须是 provider/model 形式")
+			return "", fmt.Errorf("model 必须是 provider/model 形式")
 		}
 		if _, ok := cfg.ModelByRef(provider, id); !ok {
-			return fmt.Errorf("模型 %s 不在模型池里", model)
+			return "", fmt.Errorf("模型 %s 不在模型池里", model)
 		}
 	}
 
 	overrides, err := config.ReadOverrides(s.deps.OverridesPath)
 	if err != nil {
-		return err
+		return "", err
 	}
 
+	// warning 非空表示本次操作把整个数组固化到了 overrides，
+	// 之后配置文件里对同一数组的修改不会再生效（数组合并是整体替换）。
+	var warning string
 	switch {
 	case scope == "global":
 		if err := config.SetPath(overrides, "routing.pin.model", model); err != nil {
-			return err
+			return "", err
 		}
 	case strings.HasPrefix(scope, "agent:"):
 		name := strings.TrimPrefix(scope, "agent:")
 		arr, err := toAnyList(cfg.Agents.Profiles)
 		if err != nil {
-			return err
+			return "", err
 		}
 		found := false
 		for _, raw := range arr {
@@ -566,16 +627,18 @@ func (s *Server) setPin(scope, model string) error {
 			}
 		}
 		if !found {
-			return fmt.Errorf("Agent Profile %q 不存在", name)
+			return "", fmt.Errorf("Agent Profile %q 不存在", name)
 		}
 		if err := config.SetPath(overrides, "agents.profiles", arr); err != nil {
-			return err
+			return "", err
 		}
+		warning = arraySnapshotWarning("agents.profiles",
+			"之后在 config.yaml 里修改 agents.profiles 不会生效")
 	case strings.HasPrefix(scope, "client:"):
 		name := strings.TrimPrefix(scope, "client:")
 		arr, err := toAnyList(cfg.Server.APIKeys)
 		if err != nil {
-			return err
+			return "", err
 		}
 		found := false
 		for _, raw := range arr {
@@ -589,15 +652,20 @@ func (s *Server) setPin(scope, model string) error {
 			}
 		}
 		if !found {
-			return fmt.Errorf("虚拟 Key %q 不存在", name)
+			return "", fmt.Errorf("虚拟 Key %q 不存在", name)
 		}
 		if err := config.SetPath(overrides, "server.api_keys", arr); err != nil {
-			return err
+			return "", err
 		}
+		warning = arraySnapshotWarning("server.api_keys",
+			"之后在 config.yaml 里修改 server.api_keys 不会生效（例如轮换虚拟 Key 会不生效）")
 	default:
-		return fmt.Errorf("scope 必须是 global / agent:<name> / client:<name>")
+		return "", fmt.Errorf("scope 必须是 global / agent:<name> / client:<name>")
 	}
-	return s.commitOverrides(overrides, true)
+	if err := s.commitOverrides(overrides, true); err != nil {
+		return "", err
+	}
+	return warning, nil
 }
 
 func (s *Server) handleQuota(w http.ResponseWriter, r *http.Request) {

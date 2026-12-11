@@ -712,3 +712,76 @@ func TestAdminStatusSurfacesUsageDropped(t *testing.T) {
 		t.Errorf("usage_dropped = %d，期望 7", st.UsageDropped)
 	}
 }
+
+// 停用模型 / 设 pin 会把整个数组固化到 overrides，之后配置文件里对同一数组的
+// 修改不再生效。响应里必须带这句提醒，命令输出也要打出来——
+// 否则使用者只会遇到「改了配置不生效」，却不知道被什么盖住了。
+func TestArraySnapshotWarning(t *testing.T) {
+	h := newHarness(t)
+
+	rec := h.request(t, http.MethodPost, "/admin/models/deepseek/model-b", "admin-token",
+		map[string]any{"enabled": false})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Warning string `json:"warning"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.Warning, "models") || !strings.Contains(out.Warning, "overrides") {
+		t.Errorf("停用模型应给出整数组固化提醒，实际: %q", out.Warning)
+	}
+
+	rec = h.request(t, http.MethodPut, "/admin/pin", "admin-token",
+		map[string]any{"scope": "client:generic", "model": "deepseek/model-b"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pin 状态码 = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	out.Warning = ""
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.Warning, "server.api_keys") {
+		t.Errorf("给虚拟 Key 设 pin 应提醒整数组固化，实际: %q", out.Warning)
+	}
+}
+
+// config diff 要标出哪些差异来自 overrides 文件。
+func TestConfigDiffMarksOverridden(t *testing.T) {
+	h := newHarness(t)
+
+	// 先用 CLI 那条路径把整个 models 数组写进 overrides。
+	rec := h.request(t, http.MethodPost, "/admin/models/deepseek/model-b", "admin-token",
+		map[string]any{"enabled": false})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d", rec.Code)
+	}
+
+	rec = h.request(t, http.MethodGet, "/admin/config/diff", "admin-token", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("diff 状态码 = %d", rec.Code)
+	}
+	var resp struct {
+		Changes []struct {
+			Path       string `json:"path"`
+			Overridden bool   `json:"overridden"`
+		} `json:"changes"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, c := range resp.Changes {
+		if c.Path == "models" {
+			found = true
+			if !c.Overridden {
+				t.Errorf("models 的差异应标记为被 overrides 覆盖")
+			}
+		}
+	}
+	if !found {
+		t.Errorf("diff 里没有 models 的差异: %+v", resp.Changes)
+	}
+}

@@ -2,6 +2,10 @@ package quota
 
 import (
 	"context"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -260,4 +264,81 @@ func TestManualSetAndStatus(t *testing.T) {
 	if statuses[0].Consumption["m1"] != 1_000_000 {
 		t.Errorf("状态中校准值错误: %+v", statuses[0].Consumption)
 	}
+}
+
+// countingDoer 记录被请求的次数与最近一次请求的 URL。
+type countingDoer struct {
+	mu    sync.Mutex
+	calls int
+	urls  []string
+}
+
+func (d *countingDoer) Do(req *http.Request) (*http.Response, error) {
+	d.mu.Lock()
+	d.calls++
+	d.urls = append(d.urls, req.URL.String())
+	d.mu.Unlock()
+	body := `{"model_remains":[{"model_name":"general","remain_percentage":50,"start_time":0,"end_time":1}]}`
+	return &http.Response{
+		StatusCode: 200,
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Header:     http.Header{},
+	}, nil
+}
+
+func (d *countingDoer) count() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.calls
+}
+
+// 热加载后新增的套餐必须开始同步：之前的实现只在启动时按当时的 Plans 起循环，
+// 新加的套餐永远不同步，额度闸门拿不到余量快照会直接拒绝该套餐的模型。
+func TestRunSyncRestartsOnConfigChange(t *testing.T) {
+	cfg := &config.Config{Plans: map[string]config.PlanConfig{
+		"p1": {Sync: config.SyncConfig{Enabled: true, URL: "https://example.invalid/p1", KeyEnv: "K", Interval: config.Duration(time.Hour)}},
+	}}
+	store := config.NewStore(cfg)
+	doer := &countingDoer{}
+	m := NewManager(store, NewMemoryBackend(), "memory", func(string) string { return "k" }, doer)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m.RunSync(ctx)
+	waitFor(t, func() bool { return doer.count() >= 1 }, "首次同步未发生")
+
+	// 热加载：新增一个套餐。
+	next := &config.Config{Plans: map[string]config.PlanConfig{
+		"p1": cfg.Plans["p1"],
+		"p2": {Sync: config.SyncConfig{Enabled: true, URL: "https://example.invalid/p2", KeyEnv: "K", Interval: config.Duration(time.Hour)}},
+	}}
+	store.Set(next)
+	m.RunSync(ctx)
+
+	waitFor(t, func() bool { return doer.count() >= 2 }, "新增套餐的同步未发生")
+
+	doer.mu.Lock()
+	urls := append([]string(nil), doer.urls...)
+	doer.mu.Unlock()
+	found := false
+	for _, u := range urls {
+		if strings.Contains(u, "/p2") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("新增套餐没有被同步，请求过的 URL: %v", urls)
+	}
+}
+
+func waitFor(t *testing.T, cond func() bool, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal(msg)
 }

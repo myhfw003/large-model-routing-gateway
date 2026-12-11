@@ -324,9 +324,10 @@ func cmdConfig(args []string) error {
 		}
 		var resp struct {
 			Changes []struct {
-				Path      string `json:"path"`
-				Base      any    `json:"base"`
-				Effective any    `json:"effective"`
+				Path       string `json:"path"`
+				Base       any    `json:"base"`
+				Effective  any    `json:"effective"`
+				Overridden bool   `json:"overridden"`
 			} `json:"changes"`
 		}
 		if err := json.Unmarshal(data, &resp); err != nil {
@@ -337,7 +338,11 @@ func cmdConfig(args []string) error {
 			return nil
 		}
 		for _, ch := range resp.Changes {
-			fmt.Printf("%s: %v -> %v\n", ch.Path, ch.Base, ch.Effective)
+			mark := ""
+			if ch.Overridden {
+				mark = "（被 overrides 覆盖，改配置文件不会生效）"
+			}
+			fmt.Printf("%s: %v -> %v%s\n", ch.Path, ch.Base, ch.Effective, mark)
 		}
 		return nil
 	}
@@ -412,10 +417,12 @@ func cmdModel(args []string) error {
 		}
 		enabled := args[0] == "enable"
 		path := "/admin/models/" + url.PathEscape(provider) + "/" + url.PathEscape(id)
-		if _, err := c.do(http.MethodPost, path, map[string]any{"enabled": enabled}); err != nil {
+		data, err := c.do(http.MethodPost, path, map[string]any{"enabled": enabled})
+		if err != nil {
 			return err
 		}
 		fmt.Printf("模型 %s 已%s\n", ref, map[bool]string{true: "启用", false: "停用"}[enabled])
+		printWarning(data)
 		return nil
 	case "pin":
 		ref := argOr(args, 1)
@@ -428,10 +435,12 @@ func cmdModel(args []string) error {
 		} else if v := flagValue(args, "--client"); v != "" {
 			scope = "client:" + v
 		}
-		if _, err := c.do(http.MethodPut, "/admin/pin", map[string]any{"scope": scope, "model": ref}); err != nil {
+		data, err := c.do(http.MethodPut, "/admin/pin", map[string]any{"scope": scope, "model": ref})
+		if err != nil {
 			return err
 		}
 		fmt.Printf("已固定 %s（作用域 %s）\n", ref, scope)
+		printWarning(data)
 		return nil
 	case "unpin":
 		scope := "global"
@@ -440,10 +449,12 @@ func cmdModel(args []string) error {
 		} else if v := flagValue(args, "--client"); v != "" {
 			scope = "client:" + v
 		}
-		if _, err := c.do(http.MethodDelete, "/admin/pin?scope="+url.QueryEscape(scope), nil); err != nil {
+		data, err := c.do(http.MethodDelete, "/admin/pin?scope="+url.QueryEscape(scope), nil)
+		if err != nil {
 			return err
 		}
 		fmt.Printf("已取消 pin（作用域 %s）\n", scope)
+		printWarning(data)
 		return nil
 	case "pins":
 		data, err := c.do(http.MethodGet, "/admin/pin", nil)
@@ -1094,4 +1105,19 @@ func clientReachableAddr(addr string) string {
 		return net.JoinHostPort("127.0.0.1", port)
 	}
 	return addr
+}
+
+// printWarning 打印管理 API 返回的告警。
+//
+// 有些操作（停用模型、给 Agent/虚拟 Key 设 pin）会把整个数组固化到
+// overrides 文件，之后配置文件里对同一数组的修改不再生效——
+// 这类「改了配置不生效」没有任何提示，所以要在命令输出里明确说。
+func printWarning(data json.RawMessage) {
+	var resp struct {
+		Warning string `json:"warning"`
+	}
+	if json.Unmarshal(data, &resp) != nil || resp.Warning == "" {
+		return
+	}
+	fmt.Println("提示: " + resp.Warning)
 }

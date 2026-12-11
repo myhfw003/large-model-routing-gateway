@@ -60,6 +60,11 @@ type Manager struct {
 	pending  map[string]map[string]int64
 	syncErr  map[string]string
 	lastSync map[string]time.Time
+
+	// syncMu 保护同步循环的启停。
+	// syncCancel 是每个套餐同步循环的取消函数，热加载时用它停掉旧循环。
+	syncMu     sync.Mutex
+	syncCancel map[string]context.CancelFunc
 }
 
 // HTTPDoer 便于测试替换 HTTP 客户端。

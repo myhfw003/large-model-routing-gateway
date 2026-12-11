@@ -242,6 +242,12 @@ func cmdServe(args []string) error {
 		}
 		srv.Reload(next, newKeys)
 		breaker.SetConfig(healthConfig(next.Health))
+		// 额度同步循环要按新配置重建：新增的套餐否则永远不会同步
+		// （闸门拿不到余量快照，会直接拒绝该套餐的模型），
+		// 改过的 URL / 间隔 / 密钥环境变量也还是按旧值跑。
+		if quotaManager != nil {
+			quotaManager.RunSync(ctx)
+		}
 		for _, w := range warnings {
 			log.Printf("告警: %s", w)
 		}

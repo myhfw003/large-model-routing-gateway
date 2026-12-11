@@ -67,15 +67,39 @@ func ParseRemains(plan config.PlanConfig, body []byte, now time.Time) (Snapshot,
 }
 
 // RunSync 为每个启用同步的套餐启动后台 goroutine。
+//
+// 重复调用会先停掉已有的循环再按当前配置重建：热加载（SIGHUP 或 config set）
+// 改了套餐、URL、间隔或密钥环境变量后，旧的循环还在按启动时的值跑，
+// 新加的套餐则永远不会同步（闸门拿不到余量快照，会直接拒绝该套餐的模型）。
 func (m *Manager) RunSync(ctx context.Context) {
 	if m.backend == nil {
 		return
+	}
+	m.stopSyncLoops()
+
+	m.syncMu.Lock()
+	defer m.syncMu.Unlock()
+	if m.syncCancel == nil {
+		m.syncCancel = make(map[string]context.CancelFunc)
 	}
 	for name, plan := range m.cfg.Get().Plans {
 		if !plan.Sync.Enabled {
 			continue
 		}
-		go m.syncLoop(ctx, name, plan)
+		// 每个循环用独立 ctx：停掉某一个不影响其它套餐。
+		loopCtx, cancel := context.WithCancel(ctx)
+		m.syncCancel[name] = cancel
+		go m.syncLoop(loopCtx, name, plan)
+	}
+}
+
+// stopSyncLoops 停掉所有正在跑的同步循环。
+func (m *Manager) stopSyncLoops() {
+	m.syncMu.Lock()
+	defer m.syncMu.Unlock()
+	for name, cancel := range m.syncCancel {
+		cancel()
+		delete(m.syncCancel, name)
 	}
 }
 
