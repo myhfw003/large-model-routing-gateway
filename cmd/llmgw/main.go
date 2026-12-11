@@ -344,6 +344,9 @@ func cmdServe(args []string) error {
 	err = srv.ListenAndServe(ctx)
 	// 关闭前给在途影子调用一点时间落盘；超时即放弃，不阻塞退出。
 	srv.WaitShadow(5 * time.Second)
+	// 延迟任务 worker 可能正在执行任务，它还要写用量明细与决策日志，
+	// 这些依赖在函数返回后的 defer 里才关闭，必须等它收尾。
+	srv.WaitDeferred(10 * time.Second)
 	return err
 }
 

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strconv"
@@ -172,12 +173,17 @@ func (s *Server) handleConfigSetBase(w http.ResponseWriter, r *http.Request, pat
 		writeAdminError(w, http.StatusInternalServerError, "未配置基线文件路径")
 		return
 	}
+	// 与 overrides 写入走同一把锁：两个管理操作并发时不能互相覆盖，
+	// 也不能读到对方写了一半的文件。
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	old, err := os.ReadFile(s.deps.BasePath)
 	if err != nil {
 		writeAdminError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	restore := func() { _ = os.WriteFile(s.deps.BasePath, old, 0o644) }
+	restore := func() { _ = restoreFile(s.deps.BasePath, old) }
 
 	if err := config.SetBaseYAML(s.deps.BasePath, path, value); err != nil {
 		writeAdminError(w, http.StatusBadRequest, err.Error())
@@ -217,12 +223,15 @@ func (s *Server) handleConfigSetUpstream(w http.ResponseWriter, r *http.Request,
 			"该路径属于上游配置段，但服务没有配置上游配置文件（serve 加 --upstream 指定）")
 		return
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	old, err := os.ReadFile(target)
 	if err != nil {
 		writeAdminError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	restore := func() { _ = os.WriteFile(target, old, 0o644) }
+	restore := func() { _ = restoreFile(target, old) }
 
 	if err := config.SetBaseYAML(target, path, value); err != nil {
 		writeAdminError(w, http.StatusBadRequest, err.Error())
@@ -818,33 +827,86 @@ func toAnyList(v any) ([]any, error) {
 }
 
 func tailDecisionLog(path string, tail int, agent string) ([]map[string]any, error) {
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return []map[string]any{}, nil
+	if tail <= 0 {
+		tail = 20
 	}
-	if err != nil {
-		return nil, err
-	}
-	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
 	out := make([]map[string]any, 0, tail)
-	for i := len(lines) - 1; i >= 0 && len(out) < tail; i-- {
-		if strings.TrimSpace(lines[i]) == "" {
-			continue
+	// 从文件末尾往前扫，攒够 tail 条（带 agent 过滤时是 tail 条匹配的）就停。
+	// 决策日志的轮转阈值是 64 MiB，整读进来再切行会让每次 tail 都分配几十 MB，
+	// 大文件下还可能 OOM。
+	const maxRead = 64 << 20
+	need := int64(40960)
+	for {
+		lines, start, err := readTailChunk(path, need)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return []map[string]any{}, nil
+			}
+			return nil, err
 		}
-		var rec map[string]any
-		if err := json.Unmarshal([]byte(lines[i]), &rec); err != nil {
-			continue
+		for i := len(lines) - 1; i >= 0 && len(out) < tail; i-- {
+			line := strings.TrimSpace(lines[i])
+			if line == "" {
+				continue
+			}
+			var rec map[string]any
+			if err := json.Unmarshal([]byte(line), &rec); err != nil {
+				continue
+			}
+			if agent != "" && rec["agent"] != agent {
+				continue
+			}
+			out = append(out, rec)
 		}
-		if agent != "" && rec["agent"] != agent {
-			continue
+		if len(out) >= tail || start == 0 || need >= maxRead {
+			break
 		}
-		out = append(out, rec)
+		need *= 4
+		if need > maxRead {
+			need = maxRead
+		}
 	}
 	// 反转回时间正序。
 	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
 		out[i], out[j] = out[j], out[i]
 	}
 	return out, nil
+}
+
+// readTailChunk 读文件末尾最多 size 字节并按行切开。
+// 返回的行顺序与文件一致；start 是这一块的起始偏移（0 表示已到文件头）。
+func readTailChunk(path string, size int64) ([]string, int64, error) {
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, 0, os.ErrNotExist
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, 0, err
+	}
+	total := info.Size()
+	if total == 0 {
+		return nil, 0, nil
+	}
+	if size > total {
+		size = total
+	}
+	buf := make([]byte, size)
+	start := total - size
+	end, err := f.ReadAt(buf, start)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, 0, err
+	}
+	text := strings.TrimRight(string(buf[:end]), "\n")
+	if text == "" {
+		return nil, start, nil
+	}
+	return strings.Split(text, "\n"), start, nil
 }
 
 func (s *Server) decodeBody(r *http.Request, dst any) error {
@@ -873,4 +935,29 @@ func writeAdminJSON(w http.ResponseWriter, status int, v any) {
 
 func writeAdminError(w http.ResponseWriter, status int, msg string) {
 	writeAdminJSON(w, status, map[string]any{"error": msg})
+}
+
+// restoreFile 把文件原子地恢复成旧内容。
+//
+// 直接 os.WriteFile 不是原子的：进程崩在写一半时，磁盘上会留下半截配置，
+// 下次启动校验直接失败，配置也就此丢失。写临时文件再 rename 才安全。
+func restoreFile(path string, content []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".restore-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	if _, err := tmp.Write(content); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(name, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(name, path)
 }

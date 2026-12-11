@@ -220,6 +220,8 @@ func (s *Server) handleTask(w http.ResponseWriter, r *http.Request) {
 
 // RunDeferred 是分时段调度的后台循环：启动时先尝试执行一次，之后按 poll_interval 检查。
 func (s *Server) RunDeferred(ctx context.Context) {
+	s.deferredWG.Add(1)
+	defer s.deferredWG.Done()
 	s.drainDeferredOnce(ctx)
 	for {
 		interval := s.cfg.Get().Scheduling.PollInterval.Std()
@@ -232,6 +234,21 @@ func (s *Server) RunDeferred(ctx context.Context) {
 		case <-time.After(interval):
 			s.drainDeferredOnce(ctx)
 		}
+	}
+}
+
+// WaitDeferred 等延迟任务 worker 收尾。关停时调用：它可能正在执行任务，
+// 那些任务还要写用量明细与决策日志，依赖被提前关掉就会丢数据。
+func (s *Server) WaitDeferred(timeout time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		s.deferredWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		log.Printf("延迟任务 worker 未在 %s 内收尾，放弃等待", timeout)
 	}
 }
 

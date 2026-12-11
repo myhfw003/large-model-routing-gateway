@@ -3,6 +3,7 @@ package telemetry
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
@@ -26,6 +27,11 @@ type JSONLWriter struct {
 	cleanupInterval time.Duration
 	// lastCleanup 是上次清理备份的时间，用于限制清理频率。
 	lastCleanup time.Time
+	// broken 表示日志文件当前不可写（轮转失败且无法重新打开）。
+	// 此时句柄已关闭，不能再往里写；要定时尝试恢复，不能就此静默断流。
+	broken      bool
+	brokenErr   error
+	lastRecover time.Time
 }
 
 // JSONLOptions 是 JSONLWriter 的可选参数。
@@ -73,6 +79,13 @@ func (w *JSONLWriter) Write(v any) error {
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.broken {
+		// 上一轮轮转失败且文件没能重新打开：先试着恢复，恢复不了就明确报错，
+		// 不能拿着已关闭的句柄继续写（那样每次都失败，且看不出原因）。
+		if !w.tryRecoverLocked() {
+			return fmt.Errorf("日志文件 %s 不可用: %w", w.path, w.brokenErr)
+		}
+	}
 	if err := w.rotateIfNeeded(); err != nil {
 		return err
 	}
@@ -101,17 +114,48 @@ func (w *JSONLWriter) rotateIfNeeded() error {
 	}
 	if _, err := rotate.Rotate(w.path, w.pol); err != nil {
 		// 轮转失败时重新打开原文件，保证写入不中断。
-		if f, reopenErr := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); reopenErr == nil {
-			w.f = f
+		if reopenErr := w.reopenLocked(); reopenErr != nil {
+			w.broken = true
+			w.brokenErr = err
+			return fmt.Errorf("轮转 %s 失败且无法重新打开: %w", w.path, reopenErr)
 		}
 		return err
 	}
 	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
+		w.broken = true
+		w.brokenErr = err
 		return fmt.Errorf("重新打开日志文件 %s: %w", w.path, err)
 	}
 	w.f = f
 	return nil
+}
+
+// reopenLocked 重新打开当前日志文件。
+func (w *JSONLWriter) reopenLocked() error {
+	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	w.f = f
+	w.broken = false
+	w.brokenErr = nil
+	return nil
+}
+
+// tryRecoverLocked 尝试恢复已损坏的日志文件。最多每分钟试一次。
+// 调用方持有 w.mu。
+func (w *JSONLWriter) tryRecoverLocked() bool {
+	now := w.now()
+	if !w.lastRecover.IsZero() && now.Sub(w.lastRecover) < time.Minute {
+		return false
+	}
+	w.lastRecover = now
+	if err := w.reopenLocked(); err != nil {
+		return false
+	}
+	log.Printf("日志文件 %s 已恢复写入", w.path)
+	return true
 }
 
 // cleanupIfDue 按间隔清理过期的备份文件。调用方持有锁。
