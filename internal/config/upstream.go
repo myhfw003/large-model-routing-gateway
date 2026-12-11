@@ -63,8 +63,8 @@ type UpstreamConfig struct {
 //     避免「以为改了上游、其实改的是网关」的误解。
 //  2. 段内字段严格解析（KnownFields）——与主配置同一标准，字段拼错会报错。
 func ParseUpstream(data []byte, path string) (map[string]any, *UpstreamConfig, error) {
-	var raw map[string]any
-	if err := yaml.Unmarshal(data, &raw); err != nil {
+	raw, err := unmarshalMap(data)
+	if err != nil {
 		return nil, nil, fmt.Errorf("上游配置 %s: 解析 YAML: %w", path, err)
 	}
 	if raw == nil {
@@ -98,12 +98,19 @@ func ParseUpstream(data []byte, path string) (map[string]any, *UpstreamConfig, e
 //
 // models 是列表，按 id 合并而不是整体替换：整体替换会让基线里 routing.fallback
 // 引用的模型凭空消失，配置校验直接失败。上游同 id 的模型整体覆盖基线那条。
+//
+// 「上游没写 models 段」与「上游写了 models: []」含义不同：前者基线模型池原样保留，
+// 后者显式清空（与覆盖文件里数组整体替换的语义一致），随后校验报「models 不能为空」，
+// 而不是静默保留一份用户以为已经清掉的模型池。
 func MergeUpstream(base []byte, raw map[string]any, up *UpstreamConfig) ([]byte, error) {
 	rest := make(map[string]any, len(raw))
+	hasModels := false
 	for k, v := range raw {
-		if k != "models" {
-			rest[k] = v
+		if k == "models" {
+			hasModels = true
+			continue
 		}
+		rest[k] = v
 	}
 	merged := base
 	if len(rest) > 0 {
@@ -117,30 +124,40 @@ func MergeUpstream(base []byte, raw map[string]any, up *UpstreamConfig) ([]byte,
 		}
 	}
 
-	if len(up.Models) == 0 {
+	if !hasModels {
 		return merged, nil
 	}
 
-	var doc map[string]any
-	if err := yaml.Unmarshal(merged, &doc); err != nil {
+	doc, err := unmarshalMap(merged)
+	if err != nil {
 		return nil, err
 	}
 	if doc == nil {
 		doc = map[string]any{}
 	}
 
+	if len(up.Models) == 0 {
+		// 上游显式写了空 models：清空基线模型池。
+		doc["models"] = []any{}
+		out, err := yaml.Marshal(doc)
+		if err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+
 	// 保留基线里模型的原始顺序，上游新增的模型追加在后面。
 	existing, _ := doc["models"].([]any)
 	order := make([]string, 0, len(existing)+len(up.Models))
 	byID := make(map[string]any, len(up.Models))
-	for _, item := range existing {
+	for i, item := range existing {
 		m, ok := item.(map[string]any)
 		if !ok {
-			continue
+			return nil, fmt.Errorf("基线 models 列表第 %d 项不是映射", i+1)
 		}
-		id, _ := m["id"].(string)
-		if id == "" {
-			continue
+		id, ok := m["id"].(string)
+		if !ok || id == "" {
+			return nil, fmt.Errorf("基线 models 列表第 %d 项缺少字符串 id", i+1)
 		}
 		byID[id] = m
 		order = append(order, id)
@@ -175,8 +192,8 @@ func modelToMap(m ModelConfig) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	var node map[string]any
-	if err := yaml.Unmarshal(data, &node); err != nil {
+	node, err := unmarshalMap(data)
+	if err != nil {
 		return nil, err
 	}
 	for k, v := range node {

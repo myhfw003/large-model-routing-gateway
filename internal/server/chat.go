@@ -81,16 +81,6 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 		w.Header().Set("X-GW-Deferred", dec.skip)
 	}
 
-	// TPM 按「请求模型」维度预扣估算 token；实际模型维度在结算日志中体现（§3.2）。
-	tpm := cfg.Isolation.Limits.PerAgent.TPM
-	if !s.limiter.AllowTokens(limitKey(clientName(r), req.AgentProfile), tpm, token.EstimateRequest(req), time.Now()) {
-		err := fmt.Errorf("请求 token 超过每分钟限额")
-		s.logFailure(r, req, nil, started, 0, err)
-		writeErrorFor(w, req.Protocol, http.StatusTooManyRequests, "rate_limit_exceeded",
-			err.Error(), "rate_limit_exceeded")
-		return
-	}
-
 	res, err := router.Resolve(cfg, router.ResolveInput{
 		HeaderModel: r.Header.Get("X-GW-Model"),
 		BodyModel:   req.Model,
@@ -109,6 +99,19 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 	// 上下文超限时裁剪历史，而不是把长会话误判为不可服务（§4.13）。
 	trimmed := s.trimForContext(req, cfg)
 
+	// 输入 token 只在裁剪后估算一次，TPM 预扣、额度预扣、用量估算与影子流量共用。
+	// 之前 TPM 在裁剪前、其余在裁剪后各算一遍，长会话会被 TPM 用「裁剪前」的量
+	// 误拒，而结算日志里记的却是「裁剪后」的量，两边对不上（§3.2 / §4.13）。
+	estTokens := token.EstimateRequest(req)
+	tpm := cfg.Isolation.Limits.PerAgent.TPM
+	if !s.limiter.AllowTokens(limitKey(clientName(r), req.AgentProfile), tpm, estTokens, time.Now()) {
+		err := fmt.Errorf("请求 token 超过每分钟限额")
+		s.logFailure(r, req, nil, started, 0, err)
+		writeErrorFor(w, req.Protocol, http.StatusTooManyRequests, "rate_limit_exceeded",
+			err.Error(), "rate_limit_exceeded")
+		return
+	}
+
 	// L1 精确缓存：命中直接返回，不参与路由、不消耗推理与额度（§7.2）。
 	cacheKey := ""
 	if !req.Stream && s.cache != nil && cfg.Cache.L1Exact.Enabled && !req.Hints.CacheOff {
@@ -119,7 +122,7 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 		}
 	}
 
-	decision, err := s.engine.Decide(req, cfg, s.health, s.quota, time.Now())
+	decision, err := s.engine.Decide(req, cfg, s.health, s.quota, time.Now(), estTokens)
 	if err != nil {
 		s.logFailure(r, req, decision, started, 0, err)
 		writeRouterError(w, err, req.Protocol)
@@ -397,7 +400,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 	var enc streamEncoder
 	switch req.Protocol {
 	case "messages":
-		enc = messages.NewStreamEncoder(idle, idle.Flush, req.ClientModel, token.EstimateRequest(req))
+		enc = messages.NewStreamEncoder(idle, idle.Flush, req.ClientModel, decision.EstimatedTokens)
 	case "responses":
 		enc = responses.NewStreamEncoder(idle, idle.Flush, req)
 	default:

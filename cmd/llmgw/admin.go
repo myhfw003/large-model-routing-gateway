@@ -422,7 +422,7 @@ func cmdModel(args []string) error {
 			return err
 		}
 		fmt.Printf("模型 %s 已%s\n", ref, map[bool]string{true: "启用", false: "停用"}[enabled])
-		printWarning(data)
+		printNote(data)
 		return nil
 	case "pin":
 		ref := argOr(args, 1)
@@ -440,7 +440,7 @@ func cmdModel(args []string) error {
 			return err
 		}
 		fmt.Printf("已固定 %s（作用域 %s）\n", ref, scope)
-		printWarning(data)
+		printNote(data)
 		return nil
 	case "unpin":
 		scope := "global"
@@ -454,7 +454,7 @@ func cmdModel(args []string) error {
 			return err
 		}
 		fmt.Printf("已取消 pin（作用域 %s）\n", scope)
-		printWarning(data)
+		printNote(data)
 		return nil
 	case "pins":
 		data, err := c.do(http.MethodGet, "/admin/pin", nil)
@@ -1107,17 +1107,25 @@ func clientReachableAddr(addr string) string {
 	return addr
 }
 
-// printWarning 打印管理 API 返回的告警。
+// printNote 打印管理 API 返回的说明。
 //
-// 有些操作（停用模型、给 Agent/虚拟 Key 设 pin）会把整个数组固化到
-// overrides 文件，之后配置文件里对同一数组的修改不再生效——
-// 这类「改了配置不生效」没有任何提示，所以要在命令输出里明确说。
-func printWarning(data json.RawMessage) {
+// 停用模型、给 Agent/虚拟 Key 设 pin 这类操作写的是「补丁」
+// （patches 段），只改指定的那一项，配置文件里对同一数组的其它修改仍然生效。
+// 把这件事说出来，用户才知道改完之后该看哪里、怎么恢复。
+func printNote(data json.RawMessage) {
 	var resp struct {
+		Note    string `json:"note"`
 		Warning string `json:"warning"`
 	}
-	if json.Unmarshal(data, &resp) != nil || resp.Warning == "" {
+	if json.Unmarshal(data, &resp) != nil {
 		return
 	}
-	fmt.Println("提示: " + resp.Warning)
+	msg := resp.Note
+	if msg == "" {
+		msg = resp.Warning
+	}
+	if msg == "" {
+		return
+	}
+	fmt.Println("提示: " + msg)
 }

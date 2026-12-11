@@ -225,6 +225,11 @@ llmgw config get routing.mode
 CLI 只在设置了 `GW_ADMIN_TOKEN`、或当前目录里有 `configs/config.yaml` 时才知道连哪个管理地址，
 默认地址本身就是 127.0.0.1:10008，所以不存在路径问题，只是令牌要备好。
 
+`llmgw model disable/enable/pin`、给 Agent 或虚拟 Key 设 pin 这类「只改一项」的操作，
+写进覆盖文件 `/var/lib/llmgw/overrides.yaml` 的 `patches` 段，而不是把整个 `models`
+数组抄进去。这样改一个模型后，`config.yaml` / `upstream.yaml` 里对同一数组的其它修改
+仍然生效；删掉对应补丁即恢复基线。`llmgw config diff` 会标出哪些值来自补丁。
+
 ## 5. 上线前要核实的三件事
 
 免费模型的能力必须如实声明，否则要么被网关硬过滤掉，要么在上游报 400：

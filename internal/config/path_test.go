@@ -116,3 +116,18 @@ func TestSetPathRejectsScalarInPath(t *testing.T) {
 		t.Error("路径穿过标量应当报错，但没有")
 	}
 }
+
+// 数组尚不存在时，按下标定位必须报错，而不是把下标当成对象键写出
+// models: {"0": {...}} 这类解析即报错的坏配置。
+func TestSetPathRejectsIndexIntoMissingArray(t *testing.T) {
+	m := map[string]any{}
+	if err := SetPath(m, "models.0.enabled", false); err == nil {
+		t.Error("数组尚不存在时按下标定位应当报错，但没有")
+	}
+	if err := SetPath(m, "models.0", map[string]any{"enabled": false}); err == nil {
+		t.Error("末段是下标时应当报错，但没有")
+	}
+	if len(m) != 0 {
+		t.Errorf("报错后不应写出任何内容，实际 %#v", m)
+	}
+}

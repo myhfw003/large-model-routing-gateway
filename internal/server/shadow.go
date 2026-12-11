@@ -13,7 +13,6 @@ import (
 	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
 	"github.com/myhfw003/large-model-routing-gateway/internal/router"
 	"github.com/myhfw003/large-model-routing-gateway/internal/telemetry"
-	"github.com/myhfw003/large-model-routing-gateway/internal/token"
 )
 
 // 影子流量（§8）：按比例把同一请求额外发给强模型，只记录不返回。
@@ -133,7 +132,7 @@ func (s *Server) startShadow(r *http.Request, req *ir.Request, decision *router.
 		s.metrics.ShadowSkipped(shadowSkipNotSampled)
 		return nil
 	}
-	m, ok := s.pickShadowModel(req, cfg, time.Now())
+	m, ok := s.pickShadowModel(req, cfg, time.Now(), decision.EstimatedTokens)
 	if !ok {
 		s.shadowStats.skip(shadowSkipNoModel)
 		s.metrics.ShadowSkipped(shadowSkipNoModel)
@@ -186,8 +185,7 @@ func (s *Server) startShadow(r *http.Request, req *ir.Request, decision *router.
 //
 // 显式配置 telemetry.shadow_model 时直接使用；否则在满足能力与健康约束的
 // strong 档模型里取 quality 最高的，优先选额度闸门放行的模型。
-func (s *Server) pickShadowModel(req *ir.Request, cfg *config.Config, now time.Time) (config.ModelConfig, bool) {
-	est := token.EstimateRequest(req)
+func (s *Server) pickShadowModel(req *ir.Request, cfg *config.Config, now time.Time, est int) (config.ModelConfig, bool) {
 	capable := func(m config.ModelConfig) bool {
 		if !m.IsEnabled() || m.Tier != config.TierStrong {
 			return false

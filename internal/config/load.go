@@ -64,6 +64,10 @@ func parse(data []byte) (*Config, error) {
 		return nil, fmt.Errorf("解析 YAML: %w", err)
 	}
 	cfg.applyDefaults()
+	// 补丁要在校验之前应用：它改的就是最终生效的值。
+	if err := cfg.applyPatches(); err != nil {
+		return nil, err
+	}
 	return &cfg, nil
 }
 

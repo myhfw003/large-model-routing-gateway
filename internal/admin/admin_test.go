@@ -713,10 +713,9 @@ func TestAdminStatusSurfacesUsageDropped(t *testing.T) {
 	}
 }
 
-// 停用模型 / 设 pin 会把整个数组固化到 overrides，之后配置文件里对同一数组的
-// 修改不再生效。响应里必须带这句提醒，命令输出也要打出来——
-// 否则使用者只会遇到「改了配置不生效」，却不知道被什么盖住了。
-func TestArraySnapshotWarning(t *testing.T) {
+// 停用模型 / 设 pin 写的是「补丁」（patches 段），只改指定的那一项，
+// 配置文件里对同一数组的其它修改仍然生效。响应里要说明这一点。
+func TestPatchNote(t *testing.T) {
 	h := newHarness(t)
 
 	rec := h.request(t, http.MethodPost, "/admin/models/deepseek/model-b", "admin-token",
@@ -725,13 +724,13 @@ func TestArraySnapshotWarning(t *testing.T) {
 		t.Fatalf("状态码 = %d, body=%s", rec.Code, rec.Body.String())
 	}
 	var out struct {
-		Warning string `json:"warning"`
+		Note string `json:"note"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.Warning, "models") || !strings.Contains(out.Warning, "overrides") {
-		t.Errorf("停用模型应给出整数组固化提醒，实际: %q", out.Warning)
+	if !strings.Contains(out.Note, "patches.model_patches") {
+		t.Errorf("停用模型应说明写入了补丁，实际: %q", out.Note)
 	}
 
 	rec = h.request(t, http.MethodPut, "/admin/pin", "admin-token",
@@ -739,12 +738,12 @@ func TestArraySnapshotWarning(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("pin 状态码 = %d, body=%s", rec.Code, rec.Body.String())
 	}
-	out.Warning = ""
+	out.Note = ""
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.Warning, "server.api_keys") {
-		t.Errorf("给虚拟 Key 设 pin 应提醒整数组固化，实际: %q", out.Warning)
+	if !strings.Contains(out.Note, "patches.key_patches") {
+		t.Errorf("给虚拟 Key 设 pin 应说明写入了补丁，实际: %q", out.Note)
 	}
 }
 

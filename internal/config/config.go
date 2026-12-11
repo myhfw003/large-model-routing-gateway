@@ -56,9 +56,12 @@ type Config struct {
 	Plans        map[string]PlanConfig     `yaml:"plans"`
 	Models       []ModelConfig             `yaml:"models"`
 	Routing      RoutingConfig             `yaml:"routing"`
-	Cache        CacheConfig               `yaml:"cache"`
-	Scheduling   SchedulingConfig          `yaml:"scheduling"`
-	Telemetry    TelemetryConfig           `yaml:"telemetry"`
+	// Patches 是按身份定位的运行时补丁（见 patches.go）。
+	// 通常写在覆盖文件里，用来替代「整数组替换」式的覆盖。
+	Patches    PatchesConfig    `yaml:"patches,omitempty"`
+	Cache      CacheConfig      `yaml:"cache"`
+	Scheduling SchedulingConfig `yaml:"scheduling"`
+	Telemetry  TelemetryConfig  `yaml:"telemetry"`
 
 	// skipPoolValidation 为 true 时跳过依赖模型池的校验。
 	// 模型可能定义在上游配置文件里，单独校验主配置时这些检查没有意义；

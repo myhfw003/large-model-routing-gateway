@@ -8,6 +8,7 @@ import (
 
 	"github.com/myhfw003/large-model-routing-gateway/internal/config"
 	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
+	"github.com/myhfw003/large-model-routing-gateway/internal/token"
 )
 
 func testConfig() *config.Config {
@@ -204,7 +205,7 @@ func simpleRequest(model string) *ir.Request {
 
 func decide(t *testing.T, cfg *config.Config, req *ir.Request, h Health) *Decision {
 	t.Helper()
-	d, err := NewEngine().Decide(req, cfg, h, nil, time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC))
+	d, err := NewEngine().Decide(req, cfg, h, nil, time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC), token.EstimateRequest(req))
 	if err != nil {
 		t.Fatalf("Decide() 报错: %v", err)
 	}
@@ -287,7 +288,7 @@ func TestEngineStrongOnlyRejectsVisionWhenNoStrongVisionModel(t *testing.T) {
 		{Kind: ir.PartImage, MediaType: "image/png", Data: []byte{1, 2, 3}},
 	}
 
-	_, err := NewEngine().Decide(req, cfg, nil, nil, time.Now())
+	_, err := NewEngine().Decide(req, cfg, nil, nil, time.Now(), token.EstimateRequest(req))
 	if err == nil || !strings.Contains(err.Error(), CodeNoCandidate) {
 		t.Fatalf("strong 档没有 vision 模型时不应降级到 light，实际 err=%v", err)
 	}
@@ -316,7 +317,7 @@ func TestEnginePinUnhealthyFailsByDefault(t *testing.T) {
 	req := simpleRequest(ir.AliasAuto)
 	req.Pin = &ir.Pin{Provider: "deepseek", Model: "deepseek-v4-pro", Source: PinSourceHeader}
 
-	_, err := NewEngine().Decide(req, cfg, h, nil, time.Now())
+	_, err := NewEngine().Decide(req, cfg, h, nil, time.Now(), token.EstimateRequest(req))
 	if err == nil || !strings.Contains(err.Error(), CodeModelUnavailable) {
 		t.Fatalf("固定模型熔断时应返回 %s，实际 %v", CodeModelUnavailable, err)
 	}
@@ -343,7 +344,7 @@ func TestEnginePinModelNotFound(t *testing.T) {
 	req := simpleRequest(ir.AliasAuto)
 	req.Pin = &ir.Pin{Provider: "minimax", Model: "MiniMax-Nope", Source: PinSourceHeader}
 
-	_, err := NewEngine().Decide(req, cfg, nil, nil, time.Now())
+	_, err := NewEngine().Decide(req, cfg, nil, nil, time.Now(), token.EstimateRequest(req))
 	if err == nil || !strings.Contains(err.Error(), CodeModelNotFound) {
 		t.Fatalf("不存在的固定模型应返回 %s，实际 %v", CodeModelNotFound, err)
 	}
@@ -384,7 +385,7 @@ func TestEngineNoCandidate(t *testing.T) {
 		cfg.Models[i].Capabilities = []string{"text"}
 	}
 
-	d, err := NewEngine().Decide(req, cfg, nil, nil, time.Now())
+	d, err := NewEngine().Decide(req, cfg, nil, nil, time.Now(), token.EstimateRequest(req))
 	if err == nil || !strings.Contains(err.Error(), CodeNoCandidate) {
 		t.Fatalf("没有候选时应返回 %s，实际 %v", CodeNoCandidate, err)
 	}
@@ -402,7 +403,7 @@ func TestEngineBudgetFilter(t *testing.T) {
 	// MiniMax 模型缺少按量定价，这里只保留有定价的 DeepSeek 模型。
 	cfg.Models = []config.ModelConfig{cfg.Models[2], cfg.Models[3]}
 
-	d, err := NewEngine().Decide(req, cfg, nil, nil, time.Now())
+	d, err := NewEngine().Decide(req, cfg, nil, nil, time.Now(), token.EstimateRequest(req))
 	if err == nil || !strings.Contains(err.Error(), CodeNoCandidate) {
 		t.Fatalf("预算过小时应无候选，实际 decision=%+v err=%v", d, err)
 	}
@@ -445,7 +446,7 @@ func TestSubscriptionExhaustedPayg(t *testing.T) {
 	cfg.Routing.OnSubscriptionExhausted = config.SubscriptionExhaustedPayg
 
 	req := simpleRequest(ir.AliasAutoStrong)
-	d, err := NewEngine().Decide(req, cfg, nil, denySubscriptionQuota{}, time.Now())
+	d, err := NewEngine().Decide(req, cfg, nil, denySubscriptionQuota{}, time.Now(), token.EstimateRequest(req))
 	if err != nil {
 		t.Fatalf("Decide: %v", err)
 	}
@@ -472,7 +473,7 @@ func TestSubscriptionExhaustedRouteByDefault(t *testing.T) {
 	cfg := paygTestConfig()
 	cfg.Routing.OnSubscriptionExhausted = config.SubscriptionExhaustedRoute
 
-	_, err := NewEngine().Decide(simpleRequest(ir.AliasAutoStrong), cfg, nil, denySubscriptionQuota{}, time.Now())
+	_, err := NewEngine().Decide(simpleRequest(ir.AliasAutoStrong), cfg, nil, denySubscriptionQuota{}, time.Now(), token.EstimateRequest(simpleRequest(ir.AliasAutoStrong)))
 	if err == nil {
 		t.Fatal("默认策略下订阅额度耗尽应没有候选")
 	}
@@ -487,7 +488,7 @@ func TestSubscriptionExhaustedPaygNeedsPricing(t *testing.T) {
 	cfg.Routing.OnSubscriptionExhausted = config.SubscriptionExhaustedPayg
 	delete(cfg.Pricing.Models, "MiniMax-M4") // 缺按量价格时不得兜底
 
-	_, err := NewEngine().Decide(simpleRequest(ir.AliasAutoStrong), cfg, nil, denySubscriptionQuota{}, time.Now())
+	_, err := NewEngine().Decide(simpleRequest(ir.AliasAutoStrong), cfg, nil, denySubscriptionQuota{}, time.Now(), token.EstimateRequest(simpleRequest(ir.AliasAutoStrong)))
 	if err == nil {
 		t.Fatal("缺少按量价格时不应接受 payg 候选")
 	}

@@ -256,6 +256,13 @@ llmgw agent snippet claude-code   # 生成客户端接入片段
 命令行需要管理令牌，来源依次是：环境变量 `GW_ADMIN_TOKEN` → `/etc/llmgw/config.yaml`
 里配置的 token 文件 → 用户级的 `~/.llmgw/admin-token`。
 
+**补丁（patches）**：`llmgw model disable/enable/pin`、给 Agent 或虚拟 Key 设 pin
+这类「只改一项」的操作，写进覆盖文件的 `patches` 段（`model_patches` /
+`agent_patches` / `key_patches`），而不是把整个 `models` 数组抄进覆盖文件。
+这样改一个模型后，`config.yaml` 与 `upstream.yaml` 里对同一数组的其它修改
+（加模型、调能力、换 Key）仍然生效。删掉一条补丁即恢复基线，不需要反向补丁。
+`llmgw config diff` 会标出哪些生效值是补丁造成的（`overridden`）。
+
 服务相关：
 
 ```bash

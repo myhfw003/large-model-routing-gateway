@@ -327,6 +327,12 @@ func overridesCoversPath(overrides map[string]any, path string) bool {
 	if len(overrides) == 0 || path == "" {
 		return false
 	}
+	// 补丁造成的差异：路径是目标数组（如 models），但差异来自补丁段。
+	if section := config.PatchSectionFor(path); section != "" {
+		if overridesCoversPath(overrides, section) {
+			return true
+		}
+	}
 	cur := overrides
 	for _, seg := range strings.Split(path, ".") {
 		v, ok := cur[seg]
@@ -471,27 +477,15 @@ func (s *Server) handleModelToggle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	arr, err := toAnyList(cfg.Models)
-	if err != nil {
-		writeAdminError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	for _, raw := range arr {
-		m, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
-		if m["id"] == id && m["provider"] == provider {
-			m["enabled"] = *body.Enabled
-		}
-	}
-
 	overrides, err := config.ReadOverrides(s.deps.OverridesPath)
 	if err != nil {
 		writeAdminError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if err := config.SetPath(overrides, "models", arr); err != nil {
+	// 写补丁而不是整个 models 数组：数组在合并时是整体替换的，
+	// 把整个数组固化进 overrides 会让配置文件里对 models 的后续修改全部失效。
+	if err := config.SetPatch(overrides, config.PatchSectionModels, "id", id,
+		map[string]any{"enabled": *body.Enabled}); err != nil {
 		writeAdminError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -509,21 +503,9 @@ func (s *Server) handleModelToggle(w http.ResponseWriter, r *http.Request) {
 	})
 	writeAdminJSON(w, http.StatusOK, map[string]any{
 		"ref": provider + "/" + id, "enabled": *body.Enabled,
-		"warning": arraySnapshotWarning("models",
-			"之后在 config.yaml / upstream.yaml 里修改 models 不会生效"),
+		"note": "已写入补丁（" + config.PatchSectionModels + "），只改这一项；" +
+			"配置文件里对 models 的其它修改仍然生效",
 	})
-}
-
-// arraySnapshotWarning 说明「整个数组被固化到 overrides」的后果。
-//
-// overrides 与配置合并时，数组是整体替换的（映射才逐键合并）。
-// CLI 为了改一项，只能把当前生效的整个数组写进 overrides——于是那次之后，
-// 配置文件里对同一数组的修改（加模型、调能力、轮换虚拟 Key）都不会再生效。
-// 这类「改了配置不生效」没有任何提示，是最难自查的一类问题，所以要明确说出来。
-func arraySnapshotWarning(array, consequence string) string {
-	return "注意：本次操作把整个 " + array + " 数组固化到 overrides 文件，" +
-		consequence + "（数组在合并时是整体替换的）。" +
-		"如需恢复，请删除 overrides 文件里对应的 " + array + " 项，或直接改配置文件后重载。"
 }
 
 func (s *Server) handlePinGet(w http.ResponseWriter, r *http.Request) {
@@ -543,7 +525,7 @@ func (s *Server) handlePinSet(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusBadRequest, "model 不能为空；取消固定请用 DELETE")
 		return
 	}
-	warning, err := s.setPin(body.Scope, body.Model)
+	note, err := s.setPin(body.Scope, body.Model)
 	if err != nil {
 		s.audit.write(auditEntry{
 			Remote: r.RemoteAddr, Command: "pin set", Path: body.Scope,
@@ -557,8 +539,8 @@ func (s *Server) handlePinSet(w http.ResponseWriter, r *http.Request) {
 		New: body.Model, Result: "成功",
 	})
 	out := pinResult(s.deps.Config.Get())
-	if warning != "" {
-		out["warning"] = warning
+	if note != "" {
+		out["note"] = note
 	}
 	writeAdminJSON(w, http.StatusOK, out)
 }
@@ -569,7 +551,7 @@ func (s *Server) handlePinDelete(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusBadRequest, "scope 不能为空")
 		return
 	}
-	warning, err := s.setPin(scope, "")
+	note, err := s.setPin(scope, "")
 	if err != nil {
 		writeAdminError(w, http.StatusBadRequest, err.Error())
 		return
@@ -578,8 +560,8 @@ func (s *Server) handlePinDelete(w http.ResponseWriter, r *http.Request) {
 		Remote: r.RemoteAddr, Command: "pin delete", Path: scope, Result: "成功",
 	})
 	out := pinResult(s.deps.Config.Get())
-	if warning != "" {
-		out["warning"] = warning
+	if note != "" {
+		out["note"] = note
 	}
 	writeAdminJSON(w, http.StatusOK, out)
 }
@@ -601,9 +583,9 @@ func (s *Server) setPin(scope, model string) (string, error) {
 		return "", err
 	}
 
-	// warning 非空表示本次操作把整个数组固化到了 overrides，
-	// 之后配置文件里对同一数组的修改不会再生效（数组合并是整体替换）。
-	var warning string
+	// note 非空表示本次操作写了一条补丁，说明改的是哪一项。
+	// 补丁只描述要改的那一项，配置文件里对同一数组的其它修改仍然生效。
+	var note string
 	switch {
 	case scope == "global":
 		if err := config.SetPath(overrides, "routing.pin.model", model); err != nil {
@@ -611,61 +593,61 @@ func (s *Server) setPin(scope, model string) (string, error) {
 		}
 	case strings.HasPrefix(scope, "agent:"):
 		name := strings.TrimPrefix(scope, "agent:")
-		arr, err := toAnyList(cfg.Agents.Profiles)
-		if err != nil {
-			return "", err
-		}
-		found := false
-		for _, raw := range arr {
-			m, ok := raw.(map[string]any)
-			if !ok {
-				continue
-			}
-			if m["name"] == name {
-				m["pin"] = model
-				found = true
-			}
-		}
-		if !found {
+		if !hasAgentProfile(cfg, name) {
 			return "", fmt.Errorf("Agent Profile %q 不存在", name)
 		}
-		if err := config.SetPath(overrides, "agents.profiles", arr); err != nil {
+		// 取消固定 = 删掉这条补丁，恢复配置文件里的值。
+		if model == "" {
+			if _, err := config.RemovePatch(overrides, config.PatchSectionAgents, "name", name); err != nil {
+				return "", err
+			}
+		} else if err := config.SetPatch(overrides, config.PatchSectionAgents, "name", name,
+			map[string]any{"pin": model}); err != nil {
 			return "", err
 		}
-		warning = arraySnapshotWarning("agents.profiles",
-			"之后在 config.yaml 里修改 agents.profiles 不会生效")
+		note = "已写入补丁（" + config.PatchSectionAgents + "），只改这一项"
 	case strings.HasPrefix(scope, "client:"):
 		name := strings.TrimPrefix(scope, "client:")
-		arr, err := toAnyList(cfg.Server.APIKeys)
-		if err != nil {
-			return "", err
-		}
-		found := false
-		for _, raw := range arr {
-			m, ok := raw.(map[string]any)
-			if !ok {
-				continue
-			}
-			if m["name"] == name {
-				m["pin"] = model
-				found = true
-			}
-		}
-		if !found {
+		if !hasAPIKey(cfg, name) {
 			return "", fmt.Errorf("虚拟 Key %q 不存在", name)
 		}
-		if err := config.SetPath(overrides, "server.api_keys", arr); err != nil {
+		if model == "" {
+			if _, err := config.RemovePatch(overrides, config.PatchSectionKeys, "name", name); err != nil {
+				return "", err
+			}
+		} else if err := config.SetPatch(overrides, config.PatchSectionKeys, "name", name,
+			map[string]any{"pin": model}); err != nil {
 			return "", err
 		}
-		warning = arraySnapshotWarning("server.api_keys",
-			"之后在 config.yaml 里修改 server.api_keys 不会生效（例如轮换虚拟 Key 会不生效）")
+		note = "已写入补丁（" + config.PatchSectionKeys + "），只改这一项；" +
+			"配置文件里轮换虚拟 Key 仍然会生效"
 	default:
 		return "", fmt.Errorf("scope 必须是 global / agent:<name> / client:<name>")
 	}
 	if err := s.commitOverrides(overrides, true); err != nil {
 		return "", err
 	}
-	return warning, nil
+	return note, nil
+}
+
+// hasAgentProfile 判断 Agent Profile 是否存在。
+func hasAgentProfile(cfg *config.Config, name string) bool {
+	for _, p := range cfg.Agents.Profiles {
+		if p.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// hasAPIKey 判断虚拟 Key 是否存在。
+func hasAPIKey(cfg *config.Config, name string) bool {
+	for _, k := range cfg.Server.APIKeys {
+		if k.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleQuota(w http.ResponseWriter, r *http.Request) {

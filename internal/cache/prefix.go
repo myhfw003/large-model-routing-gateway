@@ -1,9 +1,6 @@
 package cache
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"sync"
 	"time"
 
@@ -146,45 +143,62 @@ func (t *Tracker) Len() int {
 	return len(t.sessions)
 }
 
-func hashJSON(v any) string {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return ""
-	}
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:16])
-}
+// 前缀追踪的逐项指纹改用流式摘要：原来每条消息都要序列化成 JSON 再哈希，
+// 一段 30k 字的会话要 30ms、几百次分配，而它只是「比对上一轮有没有变」的辅助信息。
 
+// hashParts 是 system 部分的指纹。
+//
+// thinking 片段不计入（它会作为 reasoning_content 单独转发，不属于稳定前缀），
+// 计数也要按过滤后的份数算，否则「多了一段 thinking」会被误判成前缀变化。
 func hashParts(parts []ir.Part) string {
-	out := make([]canonicalPart, 0, len(parts))
+	d := newDigest()
+	d.num(countForwarded(parts))
 	for _, p := range parts {
 		if p.Kind == ir.PartThinking {
 			continue
 		}
-		out = append(out, canonPart(p))
+		digestPart(d, p)
 	}
-	return hashJSON(out)
+	return d.sum()
 }
 
+// hashMessage 是单条消息的指纹。
 func hashMessage(m ir.Message) string {
-	msg := canonicalMessage{Role: string(m.Role), Name: m.Name}
+	d := newDigest()
+	d.str(string(m.Role))
+	d.str(m.Name)
+	d.num(countForwarded(m.Parts))
 	for _, p := range m.Parts {
 		if p.Kind == ir.PartThinking {
 			continue
 		}
-		msg.Parts = append(msg.Parts, canonPart(p))
+		digestPart(d, p)
 	}
-	return hashJSON(msg)
+	return d.sum()
 }
 
-func hashTools(tools []ir.Tool) string {
-	out := make([]canonicalTool, 0, len(tools))
-	for _, t := range tools {
-		out = append(out, canonicalTool{
-			Name: t.Name, Description: t.Description, Parameters: canonicalJSON(t.Parameters),
-		})
+// countForwarded 数一算参与指纹的片段数（不含 thinking）。
+func countForwarded(parts []ir.Part) int {
+	n := 0
+	for _, p := range parts {
+		if p.Kind == ir.PartThinking {
+			continue
+		}
+		n++
 	}
-	return hashJSON(out)
+	return n
+}
+
+// hashTools 是工具定义的指纹。
+func hashTools(tools []ir.Tool) string {
+	d := newDigest()
+	d.num(len(tools))
+	for _, t := range tools {
+		d.str(t.Name)
+		d.str(t.Description)
+		d.bytes(canonicalJSONBytes(t.Parameters))
+	}
+	return d.sum()
 }
 
 // conversationFingerprint 用首条 user 消息的哈希区分对话；没有 user 消息时退到首条消息。

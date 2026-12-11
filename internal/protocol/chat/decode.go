@@ -31,6 +31,24 @@ type responseFormatJSON struct {
 	Type string `json:"type"`
 }
 
+// knownTopLevel 是 Chat Completions 规范里的顶层字段。
+//
+// 不在表里的顶层字段会被记入「已吸收」（客户端发了但网关不支持的字段），
+// 让用户知道它被静默忽略了。表里包含网关没有使用的规范字段（如 n、user），
+// 它们是协议的一部分，不算「网关不支持」。
+var knownTopLevel = map[string]bool{
+	"model": true, "messages": true, "tools": true, "tool_choice": true,
+	"functions": true, "function_call": true, "parallel_tool_calls": true,
+	"temperature": true, "top_p": true, "n": true, "stream": true,
+	"stream_options": true, "stop": true, "max_tokens": true,
+	"max_completion_tokens": true, "presence_penalty": true,
+	"frequency_penalty": true, "logit_bias": true, "user": true, "seed": true,
+	"response_format": true, "logprobs": true, "top_logprobs": true,
+	"service_tier": true, "metadata": true, "store": true,
+	"reasoning_effort": true, "modalities": true, "audio": true,
+	"prediction": true,
+}
+
 type messageJSON struct {
 	Role       string          `json:"role"`
 	Content    json.RawMessage `json:"content"`
@@ -100,6 +118,8 @@ func Decode(body []byte) (*ir.Request, error) {
 
 	for _, t := range in.Tools {
 		if t.Type != "" && t.Type != "function" {
+			// 非 function 类型的工具网关不支持，要记下来而不是静默跳过。
+			addAbsorbed(&req.Absorbed, "tool.type:"+t.Type)
 			continue
 		}
 		params := t.Function.Parameters
@@ -115,16 +135,21 @@ func Decode(body []byte) (*ir.Request, error) {
 
 	req.Params.Temperature = in.Temperature
 	req.Params.TopP = in.TopP
-	switch {
-	case in.MaxCompletionTokens != nil:
+	// 两个字段都要校验：只校验先命中的那个，另一个传负数会被漏过去。
+	if in.MaxCompletionTokens != nil {
 		if err := ir.ValidateMaxTokens(*in.MaxCompletionTokens); err != nil {
 			return nil, err
 		}
-		req.Params.MaxOutputTokens = *in.MaxCompletionTokens
-	case in.MaxTokens != nil:
+	}
+	if in.MaxTokens != nil {
 		if err := ir.ValidateMaxTokens(*in.MaxTokens); err != nil {
 			return nil, err
 		}
+	}
+	switch {
+	case in.MaxCompletionTokens != nil:
+		req.Params.MaxOutputTokens = *in.MaxCompletionTokens
+	case in.MaxTokens != nil:
 		req.Params.MaxOutputTokens = *in.MaxTokens
 	}
 	req.Params.ReasoningEffort = in.ReasoningEffort
@@ -137,6 +162,15 @@ func Decode(body []byte) (*ir.Request, error) {
 		return nil, err
 	}
 	req.Params.StopSequences = stops
+
+	// 探测未知顶层字段：只扫顶层键，不把整个 body 再反序列化一遍。
+	// 与 messages / responses 两个协议保持一致——
+	// 客户端发了网关不支持的字段时，要明确告诉它，而不是静默忽略。
+	for _, k := range ir.TopLevelKeysOrNil(body) {
+		if !knownTopLevel[k] {
+			addAbsorbed(&req.Absorbed, "field:"+k)
+		}
+	}
 
 	return req, nil
 }
@@ -312,4 +346,14 @@ func decodeStop(raw json.RawMessage) ([]string, error) {
 	default:
 		return nil, fmt.Errorf("stop 必须是字符串或字符串数组")
 	}
+}
+
+// addAbsorbed 记录一条「客户端发了但网关没有采用」的信息。
+func addAbsorbed(list *[]string, item string) {
+	for _, s := range *list {
+		if s == item {
+			return
+		}
+	}
+	*list = append(*list, item)
 }

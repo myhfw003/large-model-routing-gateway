@@ -10,7 +10,6 @@ import (
 	"github.com/myhfw003/large-model-routing-gateway/internal/config"
 	"github.com/myhfw003/large-model-routing-gateway/internal/cost"
 	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
-	"github.com/myhfw003/large-model-routing-gateway/internal/token"
 )
 
 // Decision 是一次路由决策的可解释结果（§5.5）。
@@ -75,8 +74,9 @@ func (e *Engine) Schedule(cfg *config.Config) *cost.Schedule {
 // Decide 执行五步流水线中的「复杂度分档 → 硬过滤 → 效用打分 → 决策输出」。
 //
 // req.Model 必须是 Resolve 解析后的档位；req.Pin 非 nil 时走固定模型直连。
-func (e *Engine) Decide(req *ir.Request, cfg *config.Config, h Health, q QuotaGate, now time.Time) (*Decision, error) {
-	est := token.EstimateRequest(req)
+// est 是调用方在裁剪历史后统一估算的输入 token 数，与 TPM 预扣、额度预扣、
+// 用量估算、影子流量共用同一份，避免各环节重复估算出不同结果。
+func (e *Engine) Decide(req *ir.Request, cfg *config.Config, h Health, q QuotaGate, now time.Time, est int) (*Decision, error) {
 	exp := expectedOutput(req)
 	schedule := e.scheduleFor(cfg.Pricing.PeakHours)
 

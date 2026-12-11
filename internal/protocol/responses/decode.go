@@ -158,12 +158,10 @@ func Decode(body []byte) (*Decoded, error) {
 		addAbsorbed(&req.Absorbed, "tool_choice")
 	}
 
-	var rawTop map[string]json.RawMessage
-	if err := json.Unmarshal(body, &rawTop); err == nil {
-		for k := range rawTop {
-			if !knownTopLevel[k] {
-				addAbsorbed(&req.Absorbed, "field:"+k)
-			}
+	// 探测未知顶层字段：只扫顶层键，不把整个 body 再反序列化一遍。
+	for _, k := range ir.TopLevelKeysOrNil(body) {
+		if !knownTopLevel[k] {
+			addAbsorbed(&req.Absorbed, "field:"+k)
 		}
 	}
 

@@ -44,6 +44,11 @@ func LoadLayeredMulti(basePaths, upstreamPaths []string, overridesPath string) (
 		return nil, fmt.Errorf("没有指定配置文件")
 	}
 
+	// layered 标记合并结果里是否混入了上游或覆盖层。为 true 时，解析/校验错误
+	// 无法再精确归因到某个文件，报错应诚实说明是「合并后的配置」，而不是
+	// 一律甩给基线文件（改了 overrides 却报 config.yaml 是最难自查的误导）。
+	layered := false
+
 	for _, p := range upstreamPaths {
 		data, err := os.ReadFile(p)
 		if err != nil {
@@ -57,6 +62,7 @@ func LoadLayeredMulti(basePaths, upstreamPaths []string, overridesPath string) (
 		if err != nil {
 			return nil, fmt.Errorf("合并上游配置 %s: %w", p, err)
 		}
+		layered = true
 	}
 
 	if overridesPath != "" {
@@ -67,6 +73,7 @@ func LoadLayeredMulti(basePaths, upstreamPaths []string, overridesPath string) (
 			if err != nil {
 				return nil, fmt.Errorf("合并 overrides %s: %w", overridesPath, err)
 			}
+			layered = true
 		case errors.Is(err, os.ErrNotExist):
 			// 没有覆盖文件：使用基线。
 		default:
@@ -75,10 +82,16 @@ func LoadLayeredMulti(basePaths, upstreamPaths []string, overridesPath string) (
 	}
 	cfg, err := parse(merged)
 	if err != nil {
+		if layered {
+			return nil, fmt.Errorf("合并后的配置（含上游/覆盖层）解析失败: %w", err)
+		}
 		return nil, fmt.Errorf("配置 %s: %w", basePath, err)
 	}
 	// 合并之后再做完整校验：模型池与厂商可能来自上游文件。
 	if err := cfg.Validate(); err != nil {
+		if layered {
+			return nil, fmt.Errorf("合并后的配置（含上游/覆盖层）校验失败:\n%w", err)
+		}
 		return nil, fmt.Errorf("配置 %s: 校验失败:\n%w", basePath, err)
 	}
 	return cfg, nil
@@ -86,11 +99,12 @@ func LoadLayeredMulti(basePaths, upstreamPaths []string, overridesPath string) (
 
 // MergeYAML 把 overrides 深度合并到 base 上（overrides 优先，数组整体替换）。
 func MergeYAML(base, overrides []byte) ([]byte, error) {
-	var b, o map[string]any
-	if err := yaml.Unmarshal(base, &b); err != nil {
+	b, err := unmarshalMap(base)
+	if err != nil {
 		return nil, err
 	}
-	if err := yaml.Unmarshal(overrides, &o); err != nil {
+	o, err := unmarshalMap(overrides)
+	if err != nil {
 		return nil, err
 	}
 	if b == nil {
@@ -98,6 +112,44 @@ func MergeYAML(base, overrides []byte) ([]byte, error) {
 	}
 	deepMerge(b, o)
 	return yaml.Marshal(b)
+}
+
+// unmarshalMap 解析 YAML 为通用 map，并把嵌套的 map[any]any 归一化为 map[string]any。
+//
+// yaml.v3 在某个映射里出现非字符串键（如整数键 100:）时，会把该层解码成
+// map[interface{}]interface{}；本包的合并逻辑统一假设 map[string]any，
+// 不归一化的话 deepMerge 会把这一层当叶子整体替换，深合并静默失效。
+func unmarshalMap(data []byte) (map[string]any, error) {
+	var m map[string]any
+	if err := yaml.Unmarshal(data, &m); err != nil {
+		return nil, err
+	}
+	normalize(m)
+	return m, nil
+}
+
+// normalize 递归把 map[any]any 转成 map[string]any，其余原样返回。
+func normalize(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, val := range x {
+			x[k] = normalize(val)
+		}
+		return x
+	case map[any]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[fmt.Sprint(k)] = normalize(val)
+		}
+		return out
+	case []any:
+		for i, val := range x {
+			x[i] = normalize(val)
+		}
+		return x
+	default:
+		return v
+	}
 }
 
 func deepMerge(dst, src map[string]any) {
@@ -123,8 +175,8 @@ func ReadOverrides(path string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	var m map[string]any
-	if err := yaml.Unmarshal(data, &m); err != nil {
+	m, err := unmarshalMap(data)
+	if err != nil {
 		return nil, fmt.Errorf("解析 overrides: %w", err)
 	}
 	if m == nil {
@@ -179,6 +231,11 @@ func SetPath(m map[string]any, path string, value any) error {
 		seg := segs[i]
 		next, ok := cur[seg]
 		if !ok || next == nil {
+			// 下一段是下标，说明 seg 应当是个数组；数组尚不存在时不能自动
+			// 按下标创建元素，否则会产出 models: {"0": {...}} 这类坏配置。
+			if _, err := strconv.Atoi(segs[i+1]); err == nil {
+				return fmt.Errorf("路径 %q 用下标 %q 定位数组 %q，但该数组尚未创建；数组元素不能通过下标自动创建", path, segs[i+1], seg)
+			}
 			child := map[string]any{}
 			cur[seg] = child
 			cur = child
@@ -208,6 +265,10 @@ func SetPath(m map[string]any, path string, value any) error {
 		}
 	}
 	last := segs[len(segs)-1]
+	// 末段是下标：数组元素只能按下标定位后继续往下写，不能把下标当对象键赋值。
+	if _, err := strconv.Atoi(last); err == nil {
+		return fmt.Errorf("路径 %q 的末段 %q 是数组下标，不能作为对象键赋值", path, last)
+	}
 	// 最后一段落在数组上时不能整体赋值。
 	if _, ok := cur[last].([]any); ok {
 		return fmt.Errorf("路径 %q 的 %q 是数组，不能整体赋值；请用下标定位元素", path, last)
@@ -264,11 +325,7 @@ func ToMap(c *Config) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	var m map[string]any
-	if err := yaml.Unmarshal(data, &m); err != nil {
-		return nil, err
-	}
-	return m, nil
+	return unmarshalMap(data)
 }
 
 func splitPath(path string) ([]string, error) {
