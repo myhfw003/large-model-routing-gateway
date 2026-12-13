@@ -116,7 +116,10 @@ type UIConfig struct {
 	Enabled    *bool    `yaml:"enabled"`     // 省略视为启用
 	Addr       string   `yaml:"addr"`        // 监听地址；绑非回环地址时启动会打高危告警
 	SessionTTL Duration `yaml:"session_ttl"` // 登录会话有效期
-	ReadOnly   *bool    `yaml:"read_only"`   // 省略视为只读；关闭后开放配置写接口
+	// SessionFile 是会话表落盘路径：写了这个文件，看板登录状态跨重启保留，
+	// 升级或改配置重启后不用重新输令牌。留空则纯内存（重启即失效）。
+	SessionFile string `yaml:"session_file"`
+	ReadOnly    *bool  `yaml:"read_only"` // 省略视为只读；关闭后开放配置写接口
 }
 
 // UIEnabled 判断看板是否显式启用（默认启用）。

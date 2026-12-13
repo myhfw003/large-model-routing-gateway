@@ -46,7 +46,8 @@ admin:
 ui:
   enabled: true
   addr: "0.0.0.0:10009"        # 局域网浏览器访问；须用管理令牌登录
-  session_ttl: 12h
+  session_ttl: 720h            # 登录有效期；活跃使用会自动续期
+  session_file: /var/lib/llmgw/ui-sessions.json   # 会话存档：重启后不用重新输令牌
   read_only: true              # 只读看板；不开放配置写接口
 
 isolation:

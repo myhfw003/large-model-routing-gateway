@@ -131,6 +131,12 @@ func (c *Config) applyDefaults() {
 		a.MaxBodyBytes = 1 << 20
 	}
 
+	// 看板会话表默认与管理令牌同目录落盘：登录状态跨重启保留，
+	// 升级或改配置重启后不用重新输令牌。
+	if c.UI.SessionFile == "" && a.TokenFile != "" {
+		c.UI.SessionFile = filepath.Join(filepath.Dir(a.TokenFile), "ui-sessions.json")
+	}
+
 	u := &c.UI
 	if u.Addr == "" {
 		u.Addr = "127.0.0.1:10009"

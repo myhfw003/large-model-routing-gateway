@@ -96,6 +96,8 @@ func SplitForDeploy(cfg *Config, opts SplitOptions) (confYAML, upstreamYAML []by
 		conf.Admin.TokenFile = opts.StateDir + "/admin-token"
 		conf.Admin.OverridesFile = opts.StateDir + "/overrides.yaml"
 		conf.Telemetry.UsageDB = opts.StateDir + "/usage.db"
+		// 看板会话存档跟着状态目录走，登录状态才能跨重启保留。
+		conf.UI.SessionFile = opts.StateDir + "/ui-sessions.json"
 	}
 	if opts.LogDir != "" {
 		conf.Admin.AuditLog = opts.LogDir + "/admin-audit.jsonl"

@@ -263,6 +263,10 @@ llmgw agent snippet claude-code   # 生成客户端接入片段
 （加模型、调能力、换 Key）仍然生效。删掉一条补丁即恢复基线，不需要反向补丁。
 `llmgw config diff` 会标出哪些生效值是补丁造成的（`overridden`）。
 
+**看板登录状态**：会话表按 `ui.session_file` 落盘（默认与管理令牌同目录），
+网关重启、升级、改配置之后不用重新输令牌；`ui.session_ttl` 是登录有效期，
+活跃使用会自动续期。想立刻作废所有看板会话，换掉管理令牌即可。
+
 服务相关：
 
 ```bash

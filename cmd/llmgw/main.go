@@ -338,15 +338,16 @@ func cmdServe(args []string) error {
 			uiUsage = usageStore
 		}
 		uiSrv, err := webui.New(webui.Deps{
-			Config:     store,
-			Usage:      uiUsage,
-			Quota:      quotaManager,
-			Health:     breaker,
-			Token:      token,
-			Version:    version,
-			Addr:       cfg.UI.Addr,
-			SessionTTL: cfg.UI.SessionTTL.Std(),
-			Start:      startedAt,
+			Config:      store,
+			Usage:       uiUsage,
+			Quota:       quotaManager,
+			Health:      breaker,
+			Token:       token,
+			Version:     version,
+			Addr:        cfg.UI.Addr,
+			SessionTTL:  cfg.UI.SessionTTL.Std(),
+			SessionFile: cfg.UI.SessionFile,
+			Start:       startedAt,
 		})
 		if err != nil {
 			return fmt.Errorf("启动看板: %w", err)

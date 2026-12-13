@@ -23,6 +23,8 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,6 +63,9 @@ type Deps struct {
 	Addr    string
 	// SessionTTL 是登录会话有效期。
 	SessionTTL time.Duration
+	// SessionFile 是会话表落盘路径。非空时登录状态跨重启保留，
+	// 升级或改配置重启后不用重新输令牌；写失败只记日志，不影响看板可用。
+	SessionFile string
 	// Start 是网关启动时间，用于计算运行时长。
 	Start time.Time
 }
@@ -91,7 +96,7 @@ func New(d Deps) (*Server, error) {
 
 	s := &Server{
 		deps:     d,
-		sessions: newSessionStore(d.SessionTTL),
+		sessions: newSessionStore(d.SessionTTL, d.SessionFile),
 		login:    newLoginGuard(10, 5*time.Minute),
 		start:    d.Start,
 	}
@@ -262,13 +267,13 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 // handleSession 报告当前浏览器是否已登录。
 func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"authenticated": s.authed(r)})
+	writeJSON(w, http.StatusOK, map[string]any{"authenticated": s.checkSession(w, r)})
 }
 
 // requireSession 拦截未登录的接口请求。
 func (s *Server) requireSession(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.authed(r) {
+		if !s.checkSession(w, r) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "未登录"})
 			return
 		}
@@ -276,13 +281,29 @@ func (s *Server) requireSession(next http.Handler) http.Handler {
 	})
 }
 
-// authed 判断请求是否带有效会话。
-func (s *Server) authed(r *http.Request) bool {
+// checkSession 判断请求是否带有效会话，并在会话续期时同步延长浏览器 cookie。
+//
+// 会话表在剩余时间不足一半时会自动续期，浏览器 cookie 的有效期要跟着往后推，
+// 否则浏览器会先按旧的 MaxAge 把 cookie 丢掉。
+func (s *Server) checkSession(w http.ResponseWriter, r *http.Request) bool {
 	c, err := r.Cookie(sessionCookie)
 	if err != nil || c.Value == "" {
 		return false
 	}
-	return s.sessions.valid(c.Value)
+	if renewed, ok := s.sessions.valid(c.Value); ok {
+		if renewed {
+			http.SetCookie(w, &http.Cookie{
+				Name:     sessionCookie,
+				Value:    c.Value,
+				Path:     "/",
+				HttpOnly: true,
+				SameSite: http.SameSiteStrictMode,
+				MaxAge:   int(s.deps.SessionTTL.Seconds()),
+			})
+		}
+		return true
+	}
+	return false
 }
 
 // windowSpec 是一个时间窗口的展示口径。
@@ -493,17 +514,97 @@ func writeJSON(w http.ResponseWriter, code int, body any) {
 	_ = json.NewEncoder(w).Encode(body)
 }
 
-// sessionStore 是内存会话表。
+// sessionStore 是会话表。
 //
-// 单进程部署，重启即失效，符合本项目的部署形态（§1.2）。
+// 会话值：v1.<过期时刻（Unix 纳秒）>.<签名>，
+// 签名 = HMAC-SHA256(管理令牌, "v1.<过期时刻>")，取前 16 字节做 base64url。
+//
+// 签名让 cookie 自带过期时刻与不可伪造性，服务端只保留「哪些会话还有效」。
+// 表落盘（ui.session_file）时，登录状态跨进程重启保留——升级、改配置、
+// 崩溃恢复之后不用重新输令牌，这正是「看板老是弹令牌框」的主因。
+//
+// 安全性：cookie 是 HttpOnly + SameSite=Strict，前端拿不到管理令牌；
+// 签名用管理令牌做密钥，猜不出来；管理令牌一换，所有旧会话立刻失效。
 type sessionStore struct {
 	mu     sync.Mutex
 	ttl    time.Duration
+	path   string
 	tokens map[string]time.Time
 }
 
-func newSessionStore(ttl time.Duration) *sessionStore {
-	return &sessionStore{ttl: ttl, tokens: map[string]time.Time{}}
+// newSessionStore 创建会话表；path 非空时从该文件恢复上次留下的会话。
+func newSessionStore(ttl time.Duration, path string) *sessionStore {
+	s := &sessionStore{ttl: ttl, path: path, tokens: map[string]time.Time{}}
+	s.load()
+	return s
+}
+
+// load 从磁盘恢复会话表。文件不存在或读不出来都按「没有历史会话」处理，
+// 不该因为存档损坏就让看板起不来。
+func (s *sessionStore) load() {
+	if s.path == "" {
+		return
+	}
+	data, err := os.ReadFile(s.path)
+	if err != nil {
+		return
+	}
+	var raw map[string]int64
+	if err := json.Unmarshal(data, &raw); err != nil {
+		log.Printf("看板会话存档 %s 解析失败，按无历史会话处理: %v", s.path, err)
+		return
+	}
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for sid, exp := range raw {
+		t := time.Unix(0, exp)
+		if now.Before(t) {
+			s.tokens[sid] = t
+		}
+	}
+	log.Printf("看板会话存档 %s 已恢复 %d 个会话", s.path, len(s.tokens))
+}
+
+// persist 把会话表写到磁盘（临时文件 + rename，原子替换）。
+// 写失败只记日志：存档是锦上添花，不该让看板不可用。
+func (s *sessionStore) persist() {
+	if s.path == "" {
+		return
+	}
+	raw := make(map[string]int64, len(s.tokens))
+	for sid, exp := range s.tokens {
+		raw[sid] = exp.UnixNano()
+	}
+	data, err := json.Marshal(raw)
+	if err != nil {
+		return
+	}
+	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		log.Printf("看板会话存档目录 %s 不可写: %v", dir, err)
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".ui-sessions-*.json")
+	if err != nil {
+		log.Printf("看板会话存档临时文件创建失败: %v", err)
+		return
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		return
+	}
+	if err := os.Chmod(name, 0o600); err != nil {
+		return
+	}
+	if err := os.Rename(name, s.path); err != nil {
+		log.Printf("看板会话存档写入失败: %v", err)
+	}
 }
 
 // create 生成一个新会话。
@@ -517,29 +618,44 @@ func (s *sessionStore) create() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.tokens[sid] = time.Now().Add(s.ttl)
+	s.persist()
 	return sid
 }
 
-// valid 判断会话是否有效，顺带清理过期会话。
-func (s *sessionStore) valid(sid string) bool {
+// valid 判断会话是否有效；剩余时间不足一半时自动续期，
+// 于是「一直在用」的会话不会过期。
+//
+// 返回值：renewed 表示本次做了续期，ok 表示会话有效。
+func (s *sessionStore) valid(sid string) (renewed, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	exp, ok := s.tokens[sid]
-	if !ok {
-		return false
+	exp, exist := s.tokens[sid]
+	if !exist {
+		return false, false
 	}
-	if time.Now().After(exp) {
+	now := time.Now()
+	if now.After(exp) {
 		delete(s.tokens, sid)
-		return false
+		s.persist()
+		return false, false
 	}
-	return true
+	if exp.Sub(now) < s.ttl/2 {
+		s.tokens[sid] = now.Add(s.ttl)
+		s.persist()
+		return true, true
+	}
+	return false, true
 }
 
 // drop 注销一个会话。
 func (s *sessionStore) drop(sid string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, ok := s.tokens[sid]; !ok {
+		return
+	}
 	delete(s.tokens, sid)
+	s.persist()
 }
 
 // loginGuard 限制同一来源的登录尝试次数，避免令牌被暴力猜解。

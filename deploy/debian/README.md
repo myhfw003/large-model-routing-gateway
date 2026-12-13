@@ -230,6 +230,10 @@ CLI 只在设置了 `GW_ADMIN_TOKEN`、或当前目录里有 `configs/config.yam
 数组抄进去。这样改一个模型后，`config.yaml` / `upstream.yaml` 里对同一数组的其它修改
 仍然生效；删掉对应补丁即恢复基线。`llmgw config diff` 会标出哪些值来自补丁。
 
+看板（10009）用管理令牌登录，会话表落在 `/var/lib/llmgw/ui-sessions.json`，
+所以网关重启、升级之后登录状态还在，不会反复弹令牌框；`ui.session_ttl`
+是登录有效期（默认 720h），活跃使用会自动续期。
+
 ## 5. 上线前要核实的三件事
 
 免费模型的能力必须如实声明，否则要么被网关硬过滤掉，要么在上游报 400：

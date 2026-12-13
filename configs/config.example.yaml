@@ -33,7 +33,8 @@ admin:                       # 管理面：CLI 与 loopback 管理 API，见 §1
 ui:                           # Web 看板：浏览器里看用量、额度、模型池，见 §10.8
   enabled: true
   addr: "127.0.0.1:10009"    # 绑 0.0.0.0 可在局域网用手机访问；须用管理令牌登录
-  session_ttl: 12h
+  session_ttl: 720h          # 登录有效期；活跃使用会自动续期
+  session_file: ~/.llmgw/ui-sessions.json   # 会话存档：重启后不用重新输令牌
   read_only: true            # 只读看板；暂不开放配置写接口
 
 isolation:                   # 多 Agent 并发共存，见 §4.14
