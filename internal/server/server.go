@@ -68,6 +68,8 @@ type Server struct {
 	taskStore tasks.Store
 	usage     UsageRecorder
 	prefix    *cache.Tracker
+	// sticky 记住每个会话上一轮实际调用的模型（§7）。
+	sticky *stickyTracker
 
 	shadowStats    shadowCounters
 	shadowInflight atomic.Int64
@@ -99,6 +101,7 @@ func New(d Deps) (*Server, error) {
 		taskStore: d.TaskStore,
 		usage:     d.Usage,
 		prefix:    cache.NewTracker(),
+		sticky:    newStickyTracker(256, 0),
 		now:       time.Now,
 	}
 	s.keys.Store(d.Keys)

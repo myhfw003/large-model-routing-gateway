@@ -551,10 +551,13 @@ func printQuota(data json.RawMessage) {
 			Plan     string `json:"plan"`
 			Mode     string `json:"mode"`
 			Snapshot *struct {
-				PctRemaining float64   `json:"pct_remaining"`
-				WindowStart  time.Time `json:"window_start"`
-				ResetAt      time.Time `json:"reset_at"`
-				SyncedAt     time.Time `json:"synced_at"`
+				PctRemaining   float64   `json:"pct_remaining"`
+				WeeklyPct      float64   `json:"weekly_pct_remaining"`
+				IntervalStatus int       `json:"interval_status"`
+				WeeklyStatus   int       `json:"weekly_status"`
+				WindowStart    time.Time `json:"window_start"`
+				ResetAt        time.Time `json:"reset_at"`
+				SyncedAt       time.Time `json:"synced_at"`
 			} `json:"snapshot"`
 			InflightPct float64            `json:"inflight_pct"`
 			Cooldown    *time.Time         `json:"cooldown_until"`
@@ -579,6 +582,8 @@ func printQuota(data json.RawMessage) {
 				p.Snapshot.WindowStart.Local().Format("01-02 15:04"),
 				p.Snapshot.ResetAt.Local().Format("01-02 15:04"),
 				p.Snapshot.SyncedAt.Local().Format("15:04:05"))
+			fmt.Printf("  周额度 %.0f%%，官方状态 窗口 %d / 周 %d\n",
+				p.Snapshot.WeeklyPct, p.Snapshot.IntervalStatus, p.Snapshot.WeeklyStatus)
 		} else {
 			fmt.Println("  尚无官方余量快照")
 		}
@@ -854,6 +859,9 @@ type usageRow struct {
 	Cost            float64 `json:"cost"`
 	AvgTTFTMs       float64 `json:"avg_ttft_ms"`
 	AvgDurationMs   float64 `json:"avg_duration_ms"`
+	// Switched 是换了模型的请求数；SwitchedUncached 是这些请求未命中缓存的输入 token。
+	Switched         int64 `json:"switched"`
+	SwitchedUncached int64 `json:"switched_uncached"`
 }
 
 // isNaturalDay 判断时间窗是否是「某个自然日的 00:00:00 ~ 23:59:59」。
@@ -940,14 +948,14 @@ func cmdUsage(args []string) error {
 	var rows [][]string
 	var footer []string
 	if resp.Period != "" {
-		header = []string{"PERIOD", "KEY", "CALLS", "OK", "ERR", "CANCEL", "HITS",
+		header = []string{"PERIOD", "KEY", "CALLS", "OK", "ERR", "CANCEL", "HITS", "SWITCH",
 			"IN", "OUT", "CACHE", "TOTAL", "COST", "AVG_TTFT", "AVG_MS"}
 		for _, row := range resp.Rows {
 			rows = append(rows, append([]string{row.Period, orNone(row.Key)}, usageCells(row.usageRow)...))
 		}
 		footer = append([]string{"合计", ""}, usageCells(resp.Total)...)
 	} else {
-		header = []string{"KEY", "CALLS", "OK", "ERR", "CANCEL", "HITS",
+		header = []string{"KEY", "CALLS", "OK", "ERR", "CANCEL", "HITS", "SWITCH",
 			"IN", "OUT", "CACHE", "TOTAL", "COST", "AVG_TTFT", "AVG_MS"}
 		for _, row := range resp.Rows {
 			rows = append(rows, append([]string{orNone(row.Key)}, usageCells(row.usageRow)...))
@@ -996,6 +1004,7 @@ func usageCells(row usageRow) []string {
 	return []string{
 		formatWan(row.Calls), formatWan(row.OK), formatWan(row.Errors),
 		formatWan(row.Cancelled), formatWan(row.CacheHits),
+		formatWan(row.Switched),
 		formatWan(row.InputTokens), formatWan(row.OutputTokens),
 		formatWan(row.CacheReadTokens), formatWan(row.TotalTokens),
 		fmt.Sprintf("%.6f", row.Cost),

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"log"
 	"time"
 
 	"github.com/myhfw003/large-model-routing-gateway/internal/config"
@@ -83,15 +84,46 @@ func (s *Server) settleIfUsed(ctx context.Context, res *reservation, usage ir.Us
 	s.releaseReservation(ctx, res)
 }
 
-// markQuotaExhausted 把额度耗尽类 429 标记为窗口冷却。
+// markQuotaExhausted 把额度耗尽类 429 标记为窗口冷却（§6.5）。
+//
+// 顺序很重要：先立即同步一次官方余量，再按最新读数决定冷却时长。
+//
+// 只看上游那句「额度耗尽」就冷却到窗口重置，风险太大：一旦厂商把限速
+// 也用同一句文案返回，整个订阅会被封到下一个窗口。反过来不冷却也不行，
+// 官方快照每 30 秒才更新一次，窗口见底的那几十秒里请求会继续照发并被拒。
+//
+// 所以以同步回来的官方读数为准：窗口确实空了才冷却到重置，
+// 额度仍然充足说明触发的是速率，短冷却即可。
 func (s *Server) markQuotaExhausted(ctx context.Context, m config.ModelConfig, err error) {
 	if s.quota == nil || m.Plan == "" || !provider.IsQuotaExhausted(err) {
 		return
 	}
 	cctx, cancel := cleanupCtx(ctx)
 	defer cancel()
-	s.quota.MarkExhausted(cctx, m.Plan, time.Now())
+
+	syncErr := s.quota.SyncNow(cctx, m.Plan)
+	if syncErr != nil {
+		log.Printf("额度耗尽后立即同步失败（套餐 %s）: %v", m.Plan, syncErr)
+		// 同步不成时按额度耗尽处理：宁可少用一段时间，也不要继续撞上游。
+		s.quota.MarkExhausted(cctx, m.Plan, time.Now())
+		return
+	}
+	exhausted, err := s.quota.Exhausted(cctx, m.Plan)
+	if err != nil {
+		log.Printf("额度耗尽后读取快照失败（套餐 %s）: %v", m.Plan, err)
+		s.quota.MarkExhausted(cctx, m.Plan, time.Now())
+		return
+	}
+	if exhausted {
+		s.quota.MarkExhausted(cctx, m.Plan, time.Now())
+		return
+	}
+	// 官方读数显示额度充足：按限速处理，短冷却后恢复。
+	s.quota.MarkThrottled(cctx, m.Plan, time.Now(), throttleCooldown)
 }
+
+// throttleCooldown 是「上游报额度耗尽、但官方读数显示额度充足」时的冷却时长。
+const throttleCooldown = 30 * time.Second
 
 func isQuotaDenied(err error) bool {
 	_, ok := err.(*quotaDeniedError)

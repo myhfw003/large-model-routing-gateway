@@ -105,10 +105,18 @@ func (c *Config) applyDefaults() {
 	}
 
 	if c.Routing.MaxAttempts == 0 {
-		c.Routing.MaxAttempts = 2
+		// 3 次：首选失败后，同套餐的模型被跳过（额度是套餐级的），
+		// 兜底链上至少还有一个别的厂商可试（§6.5）。
+		c.Routing.MaxAttempts = 3
 	}
 	if c.Routing.OnSubscriptionExhausted == "" {
 		c.Routing.OnSubscriptionExhausted = SubscriptionExhaustedRoute
+	}
+	if c.Routing.Sticky.Bonus == 0 {
+		c.Routing.Sticky.Bonus = 0.02
+	}
+	if c.Routing.Sticky.TTL == 0 {
+		c.Routing.Sticky.TTL = Duration(30 * time.Minute)
 	}
 
 	a := &c.Admin

@@ -17,10 +17,17 @@ import (
 
 // Snapshot 是官方余量接口的一次快照。
 type Snapshot struct {
-	PctRemaining float64   `json:"pct_remaining"` // 0~100，官方整数百分比
-	WindowStart  time.Time `json:"window_start"`
-	ResetAt      time.Time `json:"reset_at"`
-	SyncedAt     time.Time `json:"synced_at"`
+	PctRemaining float64 `json:"pct_remaining"` // 0~100，官方整数百分比
+	// WeeklyPct 是周额度剩余百分比。订阅套餐的周额度可能是无限的（返回 100），
+	// 但余量接口同时给出它与两个状态码，留着才能判断官方到底在按哪条线判定。
+	WeeklyPct float64 `json:"weekly_pct_remaining"`
+	// IntervalStatus 与 WeeklyStatus 是官方给的两个状态码，语义未公开，
+	// 原样保留供排查（曾经见过窗口已空而周额度仍为 100 的组合）。
+	IntervalStatus int       `json:"interval_status"`
+	WeeklyStatus   int       `json:"weekly_status"`
+	WindowStart    time.Time `json:"window_start"`
+	ResetAt        time.Time `json:"reset_at"`
+	SyncedAt       time.Time `json:"synced_at"`
 }
 
 // Backend 是额度状态的存储后端：Redis（生产）或内存（单进程/测试）。
@@ -58,8 +65,13 @@ type Manager struct {
 	mu       sync.Mutex
 	lastSnap map[string]Snapshot
 	pending  map[string]map[string]int64
-	syncErr  map[string]string
-	lastSync map[string]time.Time
+	// pendingDrop 是 pending 同一区间内累计的百分比跌幅。
+	//
+	// 待结算 token 是跨多个同步周期累计的（只有跌幅够大才取样），
+	// 除数必须用同一区间的累计跌幅；只除最后一个周期的跌幅会把窗口规模算大。
+	pendingDrop map[string]float64
+	syncErr     map[string]string
+	lastSync    map[string]time.Time
 
 	// syncMu 保护同步循环的启停。
 	// syncCancel 是每个套餐同步循环的取消函数，热加载时用它停掉旧循环。
@@ -87,10 +99,11 @@ func NewManager(cfg *config.Store, backend Backend, mode string, getenv func(str
 	}
 	return &Manager{
 		cfg: cfg, backend: backend, mode: mode, getenv: getenv, http: client,
-		lastSnap: make(map[string]Snapshot),
-		pending:  make(map[string]map[string]int64),
-		syncErr:  make(map[string]string),
-		lastSync: make(map[string]time.Time),
+		lastSnap:    make(map[string]Snapshot),
+		pending:     make(map[string]map[string]int64),
+		pendingDrop: make(map[string]float64),
+		syncErr:     make(map[string]string),
+		lastSync:    make(map[string]time.Time),
 	}
 }
 
@@ -99,6 +112,11 @@ func (m *Manager) Mode() string { return m.mode }
 
 // Allowed 是路由硬过滤使用的额度闸门（§6.2）。
 func (m *Manager) Allowed(model config.ModelConfig, estTokens int, now time.Time) (bool, string) {
+	if m == nil {
+		// 没有额度子系统（未接线）：不做限制。
+		// 额度存储不可用的情况由 backend == nil 分支拒绝，两者是不同的故障。
+		return true, ""
+	}
 	if model.Plan == "" {
 		return true, ""
 	}
@@ -147,6 +165,47 @@ func (m *Manager) Allowed(model config.ModelConfig, estTokens int, now time.Time
 	return true, ""
 }
 
+// Exhausted 报告官方快照里的窗口额度是否已经用尽。
+//
+// 官方百分比是整数，1 表示「不超过 1%」也算见底：上游已经在拒绝，
+// 余下这点额度不足以支撑一次请求。
+func (m *Manager) Exhausted(ctx context.Context, plan string) (bool, error) {
+	if m.backend == nil {
+		return false, fmt.Errorf("额度存储不可用")
+	}
+	snap, ok, err := m.backend.GetSnapshot(ctx, plan)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, nil
+	}
+	return snap.PctRemaining <= 1, nil
+}
+
+// SyncNow 立即同步一次指定套餐的余量，不等后台轮询。
+//
+// 上游报额度耗尽时用（§6.5）：官方快照每 30 秒才更新一次，
+// 窗口见底的那几十秒里请求会继续照发并被上游拒绝。
+// 先同步一次再决定冷却时长，判断依据才是最新的官方读数。
+func (m *Manager) SyncNow(ctx context.Context, name string) error {
+	if m.backend == nil {
+		return fmt.Errorf("额度存储不可用")
+	}
+	plan, ok := m.planConfig(name)
+	if !ok {
+		return fmt.Errorf("套餐 %s 未配置", name)
+	}
+	if !plan.Sync.Enabled {
+		return nil
+	}
+	key := m.getenv(plan.Sync.KeyEnv)
+	if key == "" {
+		return fmt.Errorf("环境变量 %s 未设置", plan.Sync.KeyEnv)
+	}
+	return m.syncOnce(ctx, name, plan, key)
+}
+
 // WindowPct 把一次实际用量折算成订阅窗口百分比，供影子对比等报表使用。
 // 按量模型、缺少校准值或额度后端不可用时返回 0。
 func (m *Manager) WindowPct(ctx context.Context, model config.ModelConfig, totalTokens int) float64 {
@@ -166,6 +225,9 @@ func (m *Manager) WindowPct(ctx context.Context, model config.ModelConfig, total
 
 // Reserve 原子检查并预扣在途额度。失败返回原因，调用方应顺延兜底链（§3.2 第 5 步）。
 func (m *Manager) Reserve(ctx context.Context, model config.ModelConfig, estTokens int, now time.Time) (token, reason string, ok bool) {
+	if m == nil {
+		return "", "", true
+	}
 	if model.Plan == "" {
 		return "", "", true
 	}
@@ -175,6 +237,13 @@ func (m *Manager) Reserve(ctx context.Context, model config.ModelConfig, estToke
 	}
 	if m.backend == nil {
 		return "", "额度存储不可用（Redis）", false
+	}
+	// 冷却期内不再放行：额度耗尽后同套餐的其它模型同样用不了，
+	// 这里再放行只会继续撞上游（§6.5）。
+	if until, ok, err := m.backend.GetCooldown(ctx, model.Plan); err != nil {
+		return "", "读取额度冷却失败: " + err.Error(), false
+	} else if ok && now.Before(until) {
+		return "", fmt.Sprintf("额度冷却至 %s", until.Format(time.RFC3339)), false
 	}
 	snap, found, err := m.backend.GetSnapshot(ctx, model.Plan)
 	if err != nil {
@@ -246,13 +315,32 @@ func (m *Manager) Release(ctx context.Context, plan, token string) {
 }
 
 // MarkExhausted 在上游返回额度耗尽类 429 时把窗口标记为冷却（§6.5）。
+//
+// 冷却到窗口重置为止：额度是套餐级的，同套餐的其它模型同样用不了，
+// 冷却期内不再重复撞上游。
 func (m *Manager) MarkExhausted(ctx context.Context, plan string, now time.Time) {
+	m.markCooldown(ctx, plan, now, 0)
+}
+
+// MarkThrottled 标记一个短冷却。
+//
+// 用于「上游报了额度类 429，但官方快照显示额度仍然充足」的情况：
+// 触发的是速率而不是总量，短冷却即可，不该把整个窗口封到重置。
+func (m *Manager) MarkThrottled(ctx context.Context, plan string, now time.Time, d time.Duration) {
+	m.markCooldown(ctx, plan, now, d)
+}
+
+// markCooldown 写冷却。max 大于 0 时冷却时长封顶为 max。
+func (m *Manager) markCooldown(ctx context.Context, plan string, now time.Time, max time.Duration) {
 	if m.backend == nil {
 		return
 	}
 	until := now.Add(5 * time.Minute)
 	if snap, ok, err := m.backend.GetSnapshot(ctx, plan); err == nil && ok && snap.ResetAt.After(now) {
 		until = snap.ResetAt
+	}
+	if max > 0 && until.After(now.Add(max)) {
+		until = now.Add(max)
 	}
 	_ = m.backend.SetCooldown(ctx, plan, until)
 }
@@ -354,12 +442,18 @@ func (m *Manager) ApplySnapshot(ctx context.Context, plan string, snap Snapshot)
 	prev, had := m.lastSnap[plan]
 	pending := m.pending[plan]
 	if !had || !prev.WindowStart.Equal(snap.WindowStart) {
+		// 窗口换了：之前的累计量与跌幅都不再可比，全部丢弃。
 		m.pending[plan] = make(map[string]int64)
+		m.pendingDrop[plan] = 0
 	} else {
-		delta := prev.PctRemaining - snap.PctRemaining
-		if delta >= 1 && len(pending) > 0 {
+		if delta := prev.PctRemaining - snap.PctRemaining; delta > 0 {
+			m.pendingDrop[plan] += delta
+		}
+		drop := m.pendingDrop[plan]
+		if drop >= 1 {
+			// 除数用累计跌幅：pending 里的 token 与这个跌幅覆盖同一区间。
 			for model, tokens := range pending {
-				observed := float64(tokens) / delta * 100
+				observed := float64(tokens) / drop * 100
 				current := m.configuredConsumption(plan, model)
 				if current > 0 {
 					observed = 0.3*observed + 0.7*current
@@ -367,6 +461,7 @@ func (m *Manager) ApplySnapshot(ctx context.Context, plan string, snap Snapshot)
 				_ = m.backend.SetConsumption(ctx, plan, model, observed)
 			}
 			m.pending[plan] = make(map[string]int64)
+			m.pendingDrop[plan] = 0
 		}
 	}
 	m.lastSnap[plan] = snap

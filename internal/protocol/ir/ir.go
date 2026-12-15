@@ -112,12 +112,15 @@ type Request struct {
 	ClientModel  string // Agent 原始模型名，响应中原样回写
 	Model        string // 别名解析后的目标：auto | auto:cheap | auto:strong | 模型 ID
 	Pin          *Pin   // 非 nil 表示固定模型
-	System       []Part
-	Messages     []Message
-	Tools        []Tool
-	Params       GenParams
-	Stream       bool
-	Beta         bool
+	// StickyModel 是会话粘性提示：上一轮实际调用的模型（provider/model）。
+	// 由网关填写，路由在打分时给它一点加成，以保住上游的前缀缓存（§7）。
+	StickyModel string
+	System      []Part
+	Messages    []Message
+	Tools       []Tool
+	Params      GenParams
+	Stream      bool
+	Beta        bool
 	// StoreResponse 为 Responses API 的 store 语义：成功后由服务端保存会话状态。
 	StoreResponse bool
 	Hints         Hints

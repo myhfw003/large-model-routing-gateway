@@ -19,9 +19,15 @@ type remainsResponse struct {
 		EndTime         int64   `json:"end_time"`
 		RemainsTime     int64   `json:"remains_time"`
 		IntervalPercent float64 `json:"current_interval_remaining_percent"`
+		IntervalTotal   int64   `json:"current_interval_total_count"`
+		IntervalUsage   int64   `json:"current_interval_usage_count"`
 		WeeklyStartTime int64   `json:"weekly_start_time"`
 		WeeklyEndTime   int64   `json:"weekly_end_time"`
 		WeeklyPercent   float64 `json:"current_weekly_remaining_percent"`
+		WeeklyTotal     int64   `json:"current_weekly_total_count"`
+		WeeklyUsage     int64   `json:"current_weekly_usage_count"`
+		IntervalStatus  int     `json:"current_interval_status"`
+		WeeklyStatus    int     `json:"current_weekly_status"`
 	} `json:"model_remains"`
 	BaseResp struct {
 		StatusCode int    `json:"status_code"`
@@ -57,10 +63,13 @@ func ParseRemains(plan config.PlanConfig, body []byte, now time.Time) (Snapshot,
 			pct = 100
 		}
 		return Snapshot{
-			PctRemaining: pct,
-			WindowStart:  time.UnixMilli(entry.StartTime),
-			ResetAt:      time.UnixMilli(entry.EndTime),
-			SyncedAt:     now,
+			PctRemaining:   pct,
+			WeeklyPct:      entry.WeeklyPercent,
+			IntervalStatus: entry.IntervalStatus,
+			WeeklyStatus:   entry.WeeklyStatus,
+			WindowStart:    time.UnixMilli(entry.StartTime),
+			ResetAt:        time.UnixMilli(entry.EndTime),
+			SyncedAt:       now,
 		}, nil
 	}
 	return Snapshot{}, fmt.Errorf("remains 响应中没有 model_name=%q 的条目", want)

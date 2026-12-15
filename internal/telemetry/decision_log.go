@@ -27,10 +27,16 @@ type DecisionRecord struct {
 	Cost           float64         `json:"cost"`
 	Status         string          `json:"status"` // ok | error | cancelled
 	Error          string          `json:"error,omitempty"`
-	PinConflict    bool            `json:"pin_conflict,omitempty"`
-	CacheHit       bool            `json:"cache_hit,omitempty"`
-	PrefixHash     string          `json:"prefix_hash,omitempty"`
-	Absorbed       []string        `json:"absorbed,omitempty"`
+	// AttemptErrors 记录每一次上游尝试的失败原因（模型名 + 错误摘要）。
+	//
+	// 兜底成功时最终错误为空，光看它无法判断第一跳错在哪：
+	// 「MiniMax-M3.1-Flash 失败、兜底到 MiniMax-M4 成功」这类记录
+	// 到底是 429、5xx 还是超时，只有这里能说清。
+	AttemptErrors []string `json:"attempt_errors,omitempty"`
+	PinConflict   bool     `json:"pin_conflict,omitempty"`
+	CacheHit      bool     `json:"cache_hit,omitempty"`
+	PrefixHash    string   `json:"prefix_hash,omitempty"`
+	Absorbed      []string `json:"absorbed,omitempty"`
 }
 
 // DecisionLogger 串行写入 JSON Lines 文件。并发安全。

@@ -20,6 +20,9 @@ const (
 	ctxClient
 	// ctxDeferredReplay 标记由延迟队列回放的请求，避免再次入队。
 	ctxDeferredReplay
+	// ctxStickyKey 保存本次请求的会话键：裁剪上下文会改变消息列表，
+	// 会话键必须在裁剪之前算好，后面才能按同一个键记粘性状态。
+	ctxStickyKey
 )
 
 func withRequestID(next http.Handler) http.Handler {

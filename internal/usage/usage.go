@@ -59,7 +59,9 @@ CREATE TABLE IF NOT EXISTS usage_records (
   prefix_state     TEXT NOT NULL DEFAULT '',
   prefix_break     TEXT NOT NULL DEFAULT '',
   shadow_model     TEXT NOT NULL DEFAULT '',
-  absorbed         TEXT NOT NULL DEFAULT ''
+  absorbed         TEXT NOT NULL DEFAULT '',
+  switched_from    TEXT NOT NULL DEFAULT '',   -- 换模型前的模型（provider/model）
+  sticky_hit       INTEGER NOT NULL DEFAULT 0  -- 本轮沿用了会话上一轮的模型
 );
 CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_records(ts);
 CREATE INDEX IF NOT EXISTS idx_usage_client_ts ON usage_records(client, ts);
@@ -110,6 +112,10 @@ func Open(path string, retention time.Duration) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("创建用量表: %w", err)
 	}
+	if err := migrateSchema(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("迁移用量表: %w", err)
+	}
 
 	roDB, err := openReadOnly(path)
 	if err != nil {
@@ -132,6 +138,46 @@ func Open(path string, retention time.Duration) (*Store, error) {
 	s.wg.Add(1)
 	go s.loop()
 	return s, nil
+}
+
+// migrateSchema 为已有的用量库补齐新增的列。
+//
+// CREATE TABLE IF NOT EXISTS 不会给已存在的表加列：老库直接跑新语句会因为
+// 列不存在而写入失败，用量明细会整批丢弃。补列只做加法，不动已有数据。
+func migrateSchema(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(usage_records)`)
+	if err != nil {
+		return err
+	}
+	have := map[string]bool{}
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, typ string
+		var dflt any
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		have[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	for _, col := range []struct{ name, ddl string }{
+		{"switched_from", "TEXT NOT NULL DEFAULT ''"},
+		{"sticky_hit", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		if have[col.name] {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE usage_records ADD COLUMN ` + col.name + ` ` + col.ddl); err != nil {
+			return fmt.Errorf("补齐列 %s: %w", col.name, err)
+		}
+	}
+	return nil
 }
 
 // openReadOnly 打开同一 SQLite 文件的只读连接。WAL 模式下读写可以并发，
@@ -246,8 +292,9 @@ func (s *Store) writeBatch(batch []telemetry.DecisionRecord) {
 	  request_id, ts, client, agent, protocol, requested_model, model, provider, tier, mode,
 	  complexity, input_tokens, output_tokens, cache_read_tokens, total_tokens, cost,
 	  status, error, ttft_ms, duration_ms, attempts, usage_estimated, cache_hit,
-	  prefix_hash, prefix_state, prefix_break, shadow_model, absorbed
-	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+	  prefix_hash, prefix_state, prefix_break, shadow_model, absorbed,
+	  switched_from, sticky_hit
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		_ = tx.Rollback()
 		log.Printf("用量库准备语句失败（丢弃 %d 条）: %v", len(batch), err)
@@ -264,6 +311,7 @@ func (s *Store) writeBatch(batch []telemetry.DecisionRecord) {
 			rec.Decision.Complexity, rec.InputTokens, rec.OutputTokens, rec.CacheRead, rec.TotalTokens, rec.Cost,
 			rec.Status, rec.Error, rec.TTFTMs, rec.DurationMs, rec.Attempts, boolInt(rec.UsageEstimated), boolInt(rec.CacheHit),
 			rec.PrefixHash, rec.Decision.PrefixState, rec.Decision.PrefixBreak, rec.Decision.ShadowModel, string(absorbed),
+			rec.Decision.SwitchedFrom, boolInt(rec.Decision.Sticky),
 		); err != nil {
 			log.Printf("用量库写入 %s 失败: %v", rec.RequestID, err)
 		}

@@ -76,6 +76,28 @@ func NewTrackerWith(max int, ttl time.Duration) *Tracker {
 	}
 }
 
+// SessionKey 返回会话键：client + agent + 首条 user 消息的指纹。
+//
+// chat / messages 协议没有会话 ID，用首条用户消息区分对话。
+// 前缀追踪与会话粘性共用这个键：同一段对话的两份状态必须落在同一个键上，
+// 否则会出现「前缀判定是同一会话、粘性记到别的会话去」这种错位。
+func SessionKey(client, agent string, req *ir.Request) string {
+	return client + "\x00" + agent + "\x00" + sessionFingerprint(req.Messages)
+}
+
+// sessionFingerprint 用首条 user 消息的指纹区分对话；没有 user 消息时退到首条消息。
+func sessionFingerprint(msgs []ir.Message) string {
+	for _, m := range msgs {
+		if m.Role == ir.RoleUser {
+			return hashMessage(m)
+		}
+	}
+	if len(msgs) > 0 {
+		return hashMessage(msgs[0])
+	}
+	return "empty"
+}
+
 // Check 比对本次请求与该会话上一轮的前缀，并把这轮记为新的基线。
 //
 // trimmed 为 true 表示网关裁剪了上下文：裁剪必然改变前缀，直接记为 changed/trimmed。
@@ -86,8 +108,7 @@ func (t *Tracker) Check(client, agent string, req *ir.Request, trimmed bool) Pre
 	for i, m := range req.Messages {
 		messages[i] = hashMessage(m)
 	}
-	fingerprint := conversationFingerprint(messages, req.Messages)
-	key := client + "\x00" + agent + "\x00" + fingerprint
+	key := SessionKey(client, agent, req)
 	now := t.now()
 
 	t.mu.Lock()
@@ -199,17 +220,4 @@ func hashTools(tools []ir.Tool) string {
 		d.bytes(canonicalJSONBytes(t.Parameters))
 	}
 	return d.sum()
-}
-
-// conversationFingerprint 用首条 user 消息的哈希区分对话；没有 user 消息时退到首条消息。
-func conversationFingerprint(hashes []string, msgs []ir.Message) string {
-	for i, m := range msgs {
-		if m.Role == ir.RoleUser {
-			return hashes[i]
-		}
-	}
-	if len(hashes) > 0 {
-		return hashes[0]
-	}
-	return "empty"
 }

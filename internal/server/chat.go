@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -96,6 +97,13 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 	req.Model = res.Target
 	req.Pin = res.Pin
 
+	// 会话粘性：记下上一轮实际调用的模型，路由据此给它一点加成，
+	// 保住上游的自动前缀缓存（换模型要把整段上下文按全价重发）。
+	// 会话键在裁剪上下文之前算：裁剪会丢掉最旧的消息，键会跟着变。
+	sessionKey := cache.SessionKey(clientName(r), req.AgentProfile, req)
+	r = r.WithContext(context.WithValue(r.Context(), ctxStickyKey, sessionKey))
+	req.StickyModel = s.sticky.Get(sessionKey)
+
 	// 上下文超限时裁剪历史，而不是把长会话误判为不可服务（§4.13）。
 	trimmed := s.trimForContext(req, cfg)
 
@@ -184,10 +192,22 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Reques
 	var resp *ir.Response
 	var used config.ModelConfig
 	var lastErr error
+	var attemptErrs []string
+	// deadPlans 记录因额度耗尽而作废的套餐。
+	//
+	// 额度是套餐级的：MiniMax-M3.1-Flash 被判额度耗尽时，同套餐的
+	// MiniMax-M4 必然同样被拒。不跳过它，这一次请求就会把两次尝试
+	// 都浪费在同一个耗尽的套餐上，兜底链上的 deepseek 永远轮不到。
+	deadPlans := map[string]bool{}
 
 	for _, at := range attemptModels(cfg, decision) {
 		m := at.model
-		attempts++
+		if m.Plan != "" && deadPlans[m.Plan] {
+			continue
+		}
+		if attempts >= maxAttempts(cfg) {
+			break
+		}
 		var res *reservation
 		var err error
 		if !at.payg {
@@ -210,6 +230,7 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Reques
 			lastErr = err
 			continue
 		}
+		attempts++
 		resp, err = s.providers.Chat(ctx, up, req)
 		if err == nil {
 			s.settleReservation(ctx, res, resp.Usage)
@@ -218,8 +239,12 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Reques
 			break
 		}
 		lastErr = err
+		attemptErrs = append(attemptErrs, attemptErrorLine(m.ID, err))
 		s.releaseReservation(ctx, res)
 		s.markQuotaExhausted(ctx, m, err)
+		if provider.IsQuotaExhausted(err) && m.Plan != "" {
+			deadPlans[m.Plan] = true
+		}
 		if ctx.Err() == nil {
 			s.healthFailure(m.ID)
 		} else {
@@ -232,7 +257,7 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Reques
 	}
 
 	if resp == nil {
-		s.logFailure(r, req, decision, started, attempts, lastErr)
+		s.logFailure(r, req, decision, started, attempts, lastErr, attemptErrs...)
 		switch {
 		case isQuotaDenied(lastErr):
 			// 额度明细（剩余百分比、在途占比）只进决策日志：
@@ -249,6 +274,7 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Reques
 	}
 
 	applyActualModel(decision, used)
+	s.noteModelSwitch(r, req, decision)
 	w.Header().Set("X-GW-Decision", decisionHeader(decision, req.Hints.Trace))
 	w.Header().Set("X-GW-Attempt", strconv.Itoa(attempts))
 
@@ -285,7 +311,7 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Reques
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
 
-	s.logSuccess(r, req, decision, started, resp.Usage, attempts, 0)
+	s.logSuccess(r, req, decision, started, resp.Usage, attempts, 0, attemptErrs...)
 	return outputMessages, responseID
 }
 
@@ -304,10 +330,18 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 	var used config.ModelConfig
 	var lastErr error
 	var res *reservation
+	var attemptErrs []string
+	// deadPlans 记录因额度耗尽而作废的套餐，理由同 complete（§6.5）。
+	deadPlans := map[string]bool{}
 
 	for _, at := range attemptModels(cfg, decision) {
 		m := at.model
-		attempts++
+		if m.Plan != "" && deadPlans[m.Plan] {
+			continue
+		}
+		if attempts >= maxAttempts(cfg) {
+			break
+		}
 		if at.payg {
 			// 按量兜底不使用订阅额度，跳过预扣（§6.5）。
 			res = nil
@@ -332,6 +366,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 			lastErr = err
 			continue
 		}
+		attempts++
 		ch, err = s.providers.ChatStream(streamCtx, up, req)
 		if err == nil {
 			used = m
@@ -340,7 +375,11 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 		s.releaseReservation(streamCtx, res)
 		res = nil
 		lastErr = err
+		attemptErrs = append(attemptErrs, attemptErrorLine(m.ID, err))
 		s.markQuotaExhausted(streamCtx, m, err)
+		if provider.IsQuotaExhausted(err) && m.Plan != "" {
+			deadPlans[m.Plan] = true
+		}
 		if r.Context().Err() == nil {
 			s.healthFailure(m.ID)
 		} else {
@@ -352,7 +391,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 	}
 
 	if ch == nil {
-		s.logFailure(r, req, decision, started, attempts, lastErr)
+		s.logFailure(r, req, decision, started, attempts, lastErr, attemptErrs...)
 		switch {
 		case isQuotaDenied(lastErr):
 			// 额度明细（剩余百分比、在途占比）只进决策日志：
@@ -369,6 +408,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 	}
 
 	applyActualModel(decision, used)
+	s.noteModelSwitch(r, req, decision)
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		// 上游已经开流、预扣与探测名额都已占用，退出前必须还回去，
@@ -460,7 +500,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 				}
 				s.settleReservation(streamCtx, res, usage)
 				s.healthSuccess(used.ID, time.Since(started))
-				s.logSuccess(r, req, decision, started, usage, attempts, ttft)
+				s.logSuccess(r, req, decision, started, usage, attempts, ttft, attemptErrs...)
 				job.setPrimary(s.shadowSide(streamCtx, cfg, used, usage, collector.Output(), time.Since(started), true))
 				if info, ok := enc.(interface {
 					ResponseID() string
@@ -566,14 +606,15 @@ type attempt struct {
 	payg  bool
 }
 
-// attemptModels 生成「首选 + 兜底链」，并按 max_attempts 截断。
+// attemptModels 生成「首选 + 兜底链」。
+//
+// 这里不按 max_attempts 截断：被跳过的候选（同套餐额度耗尽、熔断打开、
+// 预扣失败）并不消耗真正的上游调用次数，截在候选上会让兜底链够不着
+// 下一个可用的厂商。次数上限由调用方按实际调用数控制（见 maxAttempts）。
+//
 // 只有首选可能带 payg 标记；兜底链一律按正常计费方式调用。
 func attemptModels(cfg *config.Config, decision *router.Decision) []attempt {
 	refs := append([]string{decision.Provider + "/" + decision.Model}, decision.Fallback...)
-	max := cfg.Routing.MaxAttempts
-	if max < 1 {
-		max = 1
-	}
 	out := make([]attempt, 0, len(refs))
 	seen := make(map[string]bool, len(refs))
 	for i, ref := range refs {
@@ -587,11 +628,39 @@ func attemptModels(cfg *config.Config, decision *router.Decision) []attempt {
 		}
 		seen[m.Ref()] = true
 		out = append(out, attempt{model: m, payg: i == 0 && decision.Payg})
-		if len(out) >= max {
-			break
-		}
 	}
 	return out
+}
+
+// maxAttempts 返回一次请求允许的最大上游调用次数。
+func maxAttempts(cfg *config.Config) int {
+	if cfg.Routing.MaxAttempts < 1 {
+		return 1
+	}
+	return cfg.Routing.MaxAttempts
+}
+
+// attemptErrorLine 汇总一次上游尝试的失败原因。
+//
+// 兜底成功时决策日志原本只记最终结果，第一跳错在哪完全看不见：
+// 2026-12-14 15:55 到 16:01 那一段（MiniMax-M3.1-Flash 连续失败、
+// MiniMax-M4 兜底成功）就因此无法判断第一跳报的是 429 还是超时。
+// 带上模型名与上游响应头里的限速信息，才能定位到具体是哪条限制。
+func attemptErrorLine(modelID string, err error) string {
+	if err == nil {
+		return ""
+	}
+	line := modelID + ": " + err.Error()
+	var ue *provider.UpstreamError
+	if errors.As(err, &ue) {
+		if info := ue.RateLimitInfo(); info != "" {
+			line += " [" + info + "]"
+		}
+	}
+	if len(line) > 300 {
+		line = line[:300] + "…"
+	}
+	return line
 }
 
 func applyActualModel(decision *router.Decision, used config.ModelConfig) {
@@ -669,26 +738,27 @@ func pinForClient(cfg *config.Config, client string) string {
 }
 
 func (s *Server) logSuccess(r *http.Request, req *ir.Request, decision *router.Decision,
-	started time.Time, usage ir.Usage, attempts int, ttft time.Duration) {
-	s.logOutcome(r, req, decision, started, usage, attempts, ttft, "ok", "")
+	started time.Time, usage ir.Usage, attempts int, ttft time.Duration, attemptErrs ...string) {
+	s.logOutcome(r, req, decision, started, usage, attempts, ttft, "ok", "", attemptErrs...)
 }
 
 func (s *Server) logFailure(r *http.Request, req *ir.Request, decision *router.Decision,
-	started time.Time, attempts int, err error) {
+	started time.Time, attempts int, err error, attemptErrs ...string) {
 	msg := ""
 	if err != nil {
 		msg = err.Error()
 	}
-	s.logOutcome(r, req, decision, started, ir.Usage{}, attempts, 0, "error", msg)
+	s.logOutcome(r, req, decision, started, ir.Usage{}, attempts, 0, "error", msg, attemptErrs...)
 }
 
 func (s *Server) logCancelled(r *http.Request, req *ir.Request, decision *router.Decision,
-	started time.Time, attempts int, usage ir.Usage, ttft time.Duration) {
-	s.logOutcome(r, req, decision, started, usage, attempts, ttft, "cancelled", "client cancelled")
+	started time.Time, attempts int, usage ir.Usage, ttft time.Duration, attemptErrs ...string) {
+	s.logOutcome(r, req, decision, started, usage, attempts, ttft, "cancelled", "client cancelled", attemptErrs...)
 }
 
 func (s *Server) logOutcome(r *http.Request, req *ir.Request, decision *router.Decision,
-	started time.Time, usage ir.Usage, attempts int, ttft time.Duration, status, errMsg string) {
+	started time.Time, usage ir.Usage, attempts int, ttft time.Duration, status, errMsg string,
+	attemptErrs ...string) {
 
 	if decision == nil {
 		decision = &router.Decision{RequestedModel: req.ClientModel, Reason: errMsg}
@@ -724,6 +794,7 @@ func (s *Server) logOutcome(r *http.Request, req *ir.Request, decision *router.D
 		Cost:           costYuan,
 		Status:         status,
 		Error:          errMsg,
+		AttemptErrors:  attemptErrs,
 		PinConflict:    decision.PinConflict,
 		PrefixHash:     cache.PrefixHash(req),
 		Absorbed:       req.Absorbed,

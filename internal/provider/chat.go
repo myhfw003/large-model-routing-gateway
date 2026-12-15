@@ -21,10 +21,41 @@ type UpstreamError struct {
 	Status     int
 	Body       []byte
 	RetryAfter time.Duration
+	// Header 保留上游响应头。限流类错误里往往带着限速维度（剩余额度、
+	// 重试等待秒数、每分钟上限），丢掉之后就无法判断触发的是哪一条限制。
+	Header http.Header
 }
 
 func (e *UpstreamError) Error() string {
 	return fmt.Sprintf("上游返回 %d: %s", e.Status, truncate(e.Body, 300))
+}
+
+// RateLimitInfo 汇总上游响应里的限速相关头，用于决策日志。
+//
+// 只挑与限速有关的键，避免把整份响应头写进日志：限流类错误常带着
+// 剩余额度、重试等待秒数、每分钟上限这些信息，没有它们就无法判断
+// 触发的是速率限制还是额度耗尽。
+func (e *UpstreamError) RateLimitInfo() string {
+	if e == nil || len(e.Header) == 0 {
+		return ""
+	}
+	keys := []string{
+		"Retry-After",
+		"X-RateLimit-Limit",
+		"X-RateLimit-Remaining",
+		"X-RateLimit-Reset",
+		"Ratelimit-Limit",
+		"Ratelimit-Remaining",
+		"Ratelimit-Reset",
+		"X-RateLimit-Policy",
+	}
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if v := e.Header.Get(k); v != "" {
+			parts = append(parts, k+"="+v)
+		}
+	}
+	return strings.Join(parts, " ")
 }
 
 // IsRetryable 判断错误是否值得换渠道重试：只重试未产出输出 token 的失败（§5.6）。
@@ -47,14 +78,35 @@ func IsRetryable(err error) bool {
 }
 
 // IsQuotaExhausted 判断 429 是否属于套餐额度耗尽（不重试、应标记冷却）。
-// M0 尚未拿到两家厂商的额度耗尽错误体，先按关键词保守识别，M4 用真实响应校准。
+//
+// 只认「额度用尽」的措辞，不认厂商统一的 rate_limit_error 类型字段：
+// MiniMax 的额度耗尽错误体里 type 同样是 rate_limit_error，
+// 按类型判会把普通限流也当成额度耗尽，白白冷却到窗口重置。
+//
+// 已知文案：
+//   - MiniMax：已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)
+//   - OpenAI 兼容：insufficient_quota / You exceeded your current quota
+//   - Anthropic：Your credit balance is too low
 func IsQuotaExhausted(err error) bool {
 	var ue *UpstreamError
 	if !errors.As(err, &ue) || ue.Status != http.StatusTooManyRequests {
 		return false
 	}
 	body := strings.ToLower(string(ue.Body))
-	for _, kw := range []string{"insufficient_quota", "quota_exhausted", "额度不足", "余额不足", "usage limit"} {
+	for _, kw := range []string{
+		"insufficient_quota",
+		"quota_exhausted",
+		"exceeded your current quota",
+		"exceeded your quota",
+		"credit balance is too low",
+		"额度不足",
+		"余额不足",
+		"用量上限",
+		"补充用量",
+		"token plan",
+		"(2056)",
+		"usage limit",
+	} {
 		if strings.Contains(body, kw) {
 			return true
 		}
@@ -265,6 +317,7 @@ func (r *Registry) post(ctx context.Context, up *Upstream, req *ir.Request, stre
 			Status:     resp.StatusCode,
 			Body:       errBody,
 			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
+			Header:     resp.Header.Clone(),
 		}
 	}
 	if cancel != nil {

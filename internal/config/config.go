@@ -315,9 +315,23 @@ type RoutingConfig struct {
 	Weights     ScoreWeights     `yaml:"weights"`
 	Fallback    []string         `yaml:"fallback"`
 	MaxAttempts int              `yaml:"max_attempts"`
+	// Sticky 是会话粘性（§7）：同一段对话优先继续用上一轮实际调用的模型，
+	// 保住上游的自动前缀缓存，避免每次换模型都要把整段上下文按全价重发。
+	Sticky StickyConfig `yaml:"sticky"`
 	// OnSubscriptionExhausted 是订阅额度不可用时的策略（§6.5）：
 	// route（默认，硬过滤掉订阅模型、改选其他模型）| payg（同模型改用按量 Key）。
 	OnSubscriptionExhausted string `yaml:"on_subscription_exhausted"`
+}
+
+// StickyConfig 是会话粘性的参数。
+//
+// 粘性只加一点效用加成，不改档位与付费属性的硬规则：
+// 订阅模型跨档位（M4 与 M3.1-Flash 之间）会差 10 倍窗口消耗，
+// 那不是缓存能换回来的；档位内的切换则几乎不花钱，缓存值得保。
+type StickyConfig struct {
+	Enabled bool     `yaml:"enabled"`
+	Bonus   float64  `yaml:"bonus"` // 效用加成，默认 0.02
+	TTL     Duration `yaml:"ttl"`   // 会话记忆时长，默认 30 分钟
 }
 
 // PinConfig 是全局固定模型（§5.7）。

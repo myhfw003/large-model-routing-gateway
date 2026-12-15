@@ -327,10 +327,23 @@ function renderSubstats(d) {
   const cacheRate = t.calls > 0 ? (t.cache_hits / t.calls) * 100 : 0;
   const items = [
     { label: '失败率', value: fmtPct(errRate), note: fmtInt(t.errors) + ' 次失败' },
-    { label: '缓存命中率', value: fmtPct(cacheRate), note: 'L1 精确缓存命中 ' + fmtInt(t.cache_hits) + ' 次' },
+    {
+      label: 'L1 缓存命中',
+      value: fmtPct(cacheRate),
+      note: 'L1 精确缓存命中 ' + fmtInt(t.cache_hits) + ' 次（只覆盖非流式请求；Claude Code 全流式，这里长期为 0 属正常）',
+    },
     { label: '平均耗时', value: fmtInt(t.avg_duration_ms), unit: 'ms', note: '请求从进入到完成' },
     { label: '平均首包', value: fmtInt(t.avg_ttft_ms), unit: 'ms', note: '流式响应首个数据块' },
   ];
+  // 换模型的代价：上游的前缀缓存按模型存，换一次就要把整段上下文按全价重发。
+  if (t.switched > 0) {
+    items.push({
+      label: '模型切换',
+      value: fmtInt(t.switched),
+      unit: '次',
+      note: '换模型重发上下文，未命中缓存 ' + fmtInt(t.switched_uncached) + ' token',
+    });
+  }
   items.forEach((it) => {
     host.appendChild(h('div', { class: 'substat' }, [
       h('div', { class: 'label', text: it.label }),
@@ -782,7 +795,7 @@ function renderByModel(d) {
   clear(tbody);
   const u = d.usage;
   if (!u || !u.available || !u.by_model || !u.by_model.length) {
-    tbody.appendChild(h('tr', null, [h('td', { class: 'empty', colSpan: 9, text: '统计范围内没有数据' })]));
+    tbody.appendChild(h('tr', null, [h('td', { class: 'empty', colSpan: 10, text: '统计范围内没有数据' })]));
     return;
   }
   const maxCalls = Math.max.apply(null, u.by_model.map((r) => r.calls).concat([1]));
@@ -798,6 +811,7 @@ function renderByModel(d) {
         ]),
       ]),
       h('td', { class: 'num', text: fmtInt(r.errors) }),
+      h('td', { class: 'num', text: fmtInt(r.switched || 0) }),
       h('td', { class: 'num', text: fmtInt(r.input_tokens) }),
       h('td', { class: 'num', text: fmtInt(r.output_tokens) }),
       h('td', { class: 'num', text: fmtInt(r.cache_read_tokens) }),

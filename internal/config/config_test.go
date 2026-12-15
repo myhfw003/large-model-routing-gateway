@@ -63,8 +63,11 @@ func TestParseAppliesDefaults(t *testing.T) {
 	if cfg.Server.WriteTimeout != 0 {
 		t.Errorf("write_timeout 默认值 = %v, 期望 0", cfg.Server.WriteTimeout.Std())
 	}
-	if got, want := cfg.Routing.MaxAttempts, 2; got != want {
+	if got, want := cfg.Routing.MaxAttempts, 3; got != want {
 		t.Errorf("max_attempts 默认值 = %d, 期望 %d", got, want)
+	}
+	if got, want := cfg.Routing.Sticky.Bonus, 0.02; got != want {
+		t.Errorf("sticky.bonus 默认值 = %v, 期望 %v", got, want)
 	}
 	if got, want := cfg.Agents.UnknownModel, UnknownRoute; got != want {
 		t.Errorf("unknown_model 默认值 = %q, 期望 %q", got, want)

@@ -37,6 +37,14 @@ type Decision struct {
 	PrefixBreak string `json:"prefix_break,omitempty"`
 	// Payg 表示订阅额度不可用，本次改用同模型的按量 Key（§6.5）。
 	Payg bool `json:"payg,omitempty"`
+	// StickyModel 是本会话上一轮实际调用的模型（provider/model），空表示没有。
+	StickyModel string `json:"sticky_model,omitempty"`
+	// Sticky 表示本轮沿用了会话上一轮的模型（粘性加成生效）。
+	Sticky bool `json:"sticky,omitempty"`
+	// Switched 表示本轮实际调用的模型与上一轮不同（换模型要重发整段上下文）。
+	Switched bool `json:"switched,omitempty"`
+	// SwitchedFrom 是上一轮实际调用的模型，换模型时记录。
+	SwitchedFrom string `json:"switched_from,omitempty"`
 }
 
 // Engine 是无状态路由引擎的实现；唯一缓存是解析后的峰谷时段表。
@@ -149,6 +157,12 @@ func (e *Engine) decideAuto(req *ir.Request, cfg *config.Config, h Health, q Quo
 	c := constraints{
 		EstTokens: est, ExpectedOutput: exp, MaxCost: req.Hints.MaxCost,
 		PaygFallback: cfg.Routing.OnSubscriptionExhausted == config.SubscriptionExhaustedPayg,
+	}
+	// 会话粘性：上一轮用过的模型加一点分，保住上游的前缀缓存（§7）。
+	// 只影响排序，档位与硬过滤照常生效。
+	if cfg.Routing.Sticky.Enabled && req.StickyModel != "" {
+		c.Sticky = req.StickyModel
+		c.StickyBonus = cfg.Routing.Sticky.Bonus
 	}
 
 	mode := cfg.Routing.Mode

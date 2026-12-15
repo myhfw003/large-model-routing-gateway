@@ -35,6 +35,8 @@ type ModelScore struct {
 	RejectReason string  `json:"reject_reason,omitempty"`
 	// Payg 表示该候选因订阅额度不可用而改用按量 Key。
 	Payg bool `json:"payg,omitempty"`
+	// Sticky 表示该候选是本会话上一轮用过的模型，享受了粘性加成（§7）。
+	Sticky bool `json:"sticky,omitempty"`
 }
 
 // constraints 是硬过滤与打分的输入。
@@ -46,6 +48,10 @@ type constraints struct {
 	MaxCost        float64
 	// PaygFallback 允许订阅额度耗尽的模型改用按量 Key 继续参与（§6.5）。
 	PaygFallback bool
+	// Sticky 是本会话上一轮实际用过的模型（provider/model），空表示没有。
+	Sticky string
+	// StickyBonus 是粘性加成：保住上游前缀缓存，少一次整段上下文的全价重发。
+	StickyBonus float64
 }
 
 // evaluate 对模型池做硬过滤与效用打分（§5.3 / §5.4）。
@@ -100,10 +106,17 @@ func evaluate(req *ir.Request, cfg *config.Config, c constraints, h Health, q Qu
 			w.Subscription*sub -
 			w.Latency*normalizeLatency(latency)
 
+		// 会话粘性：上一轮用过的模型加一点分，保住上游的前缀缓存（§7）。
+		// 加成只影响排序，不绕过任何硬过滤（额度、熔断、质量下限都照常生效）。
+		sticky := c.Sticky != "" && c.Sticky == m.Ref()
+		if sticky {
+			utility += c.StickyBonus
+		}
+
 		accepted = append(accepted, ModelScore{
 			Model: m.ID, Provider: m.Provider, Tier: m.Tier,
 			Utility: utility, Cost: est, Quality: m.Quality,
-			LatencyMS: latency.Milliseconds(), Payg: payg,
+			LatencyMS: latency.Milliseconds(), Payg: payg, Sticky: sticky,
 		})
 	}
 

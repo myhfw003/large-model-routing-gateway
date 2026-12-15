@@ -36,6 +36,11 @@ type SummaryRow struct {
 	Cost            float64 `json:"cost"`
 	AvgTTFTMs       float64 `json:"avg_ttft_ms"`
 	AvgDurationMs   float64 `json:"avg_duration_ms"`
+	// Switched 是换了模型的请求数；换模型要把整段上下文按全价重发。
+	Switched int64 `json:"switched"`
+	// SwitchedUncached 是这些请求里没命中上游缓存的输入 token。
+	// 它是「因为换模型而多付的钱」的量级。
+	SwitchedUncached int64 `json:"switched_uncached"`
 }
 
 // SummaryResult 是按时间窗聚合后的汇总结果。
@@ -70,6 +75,9 @@ type PeriodRow struct {
 	Cost            float64 `json:"cost"`
 	AvgTTFTMs       float64 `json:"avg_ttft_ms"`
 	AvgDurationMs   float64 `json:"avg_duration_ms"`
+	// Switched 是换了模型的请求数；SwitchedUncached 是这些请求未命中缓存的输入 token。
+	Switched         int64 `json:"switched"`
+	SwitchedUncached int64 `json:"switched_uncached"`
 }
 
 // PeriodResult 是按日历周期聚合后的结果，Rows 按周期倒序、周期内按调用数倒序。
@@ -96,6 +104,9 @@ type SeriesRow struct {
 	CacheReadTokens int64   `json:"cache_read_tokens"`
 	TotalTokens     int64   `json:"total_tokens"`
 	Cost            float64 `json:"cost"`
+	// Switched 是换了模型的请求数；SwitchedUncached 是这些请求未命中缓存的输入 token。
+	Switched         int64 `json:"switched"`
+	SwitchedUncached int64 `json:"switched_uncached"`
 }
 
 // SeriesResult 是时间序列查询结果。
@@ -288,7 +299,8 @@ func (s *Store) Summary(ctx context.Context, since time.Time, groupBy string, un
 		if err := rows.Scan(
 			&row.Key, &row.Calls, &row.OK, &row.Errors, &row.Cancelled, &row.CacheHits,
 			&row.InputTokens, &row.OutputTokens, &row.CacheReadTokens, &row.TotalTokens,
-			&row.Cost, &row.AvgTTFTMs, &row.AvgDurationMs,
+			&row.Cost, &row.Switched, &row.SwitchedUncached,
+			&row.AvgTTFTMs, &row.AvgDurationMs,
 		); err != nil {
 			return res, fmt.Errorf("读取用量汇总: %w", err)
 		}
@@ -316,7 +328,8 @@ func (s *Store) totalSince(ctx context.Context, since time.Time) (SummaryRow, er
 	if err := s.roDB.QueryRowContext(ctx, query, since.UnixMilli()).Scan(
 		&total.Calls, &total.OK, &total.Errors, &total.Cancelled, &total.CacheHits,
 		&total.InputTokens, &total.OutputTokens, &total.CacheReadTokens, &total.TotalTokens,
-		&total.Cost, &total.AvgTTFTMs, &total.AvgDurationMs,
+		&total.Cost, &total.Switched, &total.SwitchedUncached,
+		&total.AvgTTFTMs, &total.AvgDurationMs,
 	); err != nil && err != sql.ErrNoRows {
 		return total, fmt.Errorf("查询用量合计: %w", err)
 	}
@@ -332,7 +345,8 @@ func (s *Store) totalRange(ctx context.Context, since, until time.Time) (Summary
 	if err := s.roDB.QueryRowContext(ctx, query, since.UnixMilli(), until.UnixMilli()).Scan(
 		&total.Calls, &total.OK, &total.Errors, &total.Cancelled, &total.CacheHits,
 		&total.InputTokens, &total.OutputTokens, &total.CacheReadTokens, &total.TotalTokens,
-		&total.Cost, &total.AvgTTFTMs, &total.AvgDurationMs,
+		&total.Cost, &total.Switched, &total.SwitchedUncached,
+		&total.AvgTTFTMs, &total.AvgDurationMs,
 	); err != nil && err != sql.ErrNoRows {
 		return total, fmt.Errorf("查询用量合计: %w", err)
 	}
@@ -350,7 +364,9 @@ const periodAggregates = `
 	COALESCE(SUM(output_tokens), 0) AS output_tokens,
 	COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
 	COALESCE(SUM(total_tokens), 0) AS total_tokens,
-	COALESCE(SUM(cost), 0) AS cost`
+	COALESCE(SUM(cost), 0) AS cost,
+	COALESCE(SUM(CASE WHEN switched_from != '' THEN 1 ELSE 0 END), 0) AS switched,
+	COALESCE(SUM(CASE WHEN switched_from != '' THEN input_tokens - cache_read_tokens ELSE 0 END), 0) AS switched_uncached`
 
 // avgAggregates 是汇总与周期共用的平均值列；首包耗时只统计有值的请求。
 const avgAggregates = `,
@@ -389,7 +405,7 @@ func (s *Store) Period(ctx context.Context, since time.Time, period, groupBy str
 		if err := rows.Scan(
 			&row.Period, &row.Key, &row.Calls, &row.OK, &row.Errors, &row.Cancelled, &row.CacheHits,
 			&row.InputTokens, &row.OutputTokens, &row.CacheReadTokens, &row.TotalTokens, &row.Cost,
-			&row.AvgTTFTMs, &row.AvgDurationMs,
+			&row.Switched, &row.SwitchedUncached, &row.AvgTTFTMs, &row.AvgDurationMs,
 		); err != nil {
 			return res, fmt.Errorf("读取周期用量: %w", err)
 		}
@@ -436,6 +452,7 @@ func (s *Store) Series(ctx context.Context, since time.Time, bucket time.Duratio
 		if err := rows.Scan(
 			&row.Bucket, &row.Key, &row.Calls, &row.OK, &row.Errors, &row.Cancelled, &row.CacheHits,
 			&row.InputTokens, &row.OutputTokens, &row.CacheReadTokens, &row.TotalTokens, &row.Cost,
+			&row.Switched, &row.SwitchedUncached,
 		); err != nil {
 			return res, fmt.Errorf("读取用量时间序列: %w", err)
 		}

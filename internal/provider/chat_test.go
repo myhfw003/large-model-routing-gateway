@@ -217,6 +217,31 @@ func TestUpstreamErrorClassification(t *testing.T) {
 	}
 }
 
+// TestMiniMaxQuotaExhaustedRecognized 验证 MiniMax 的 2056 额度耗尽能被识别。
+//
+// 实测响应体（2026-12-14 10:37 窗口见底时）：
+//
+//	{"type":"error","error":{"type":"rate_limit_error","message":"已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)","http_code":"429"}}
+//
+// 注意 error.type 也是 rate_limit_error，所以只能按文案判定；
+// 按类型判会把普通限流也当成额度耗尽，把整个订阅冷却到窗口重置。
+func TestMiniMaxQuotaExhaustedRecognized(t *testing.T) {
+	body := `{"type":"error","error":{"type":"rate_limit_error",` +
+		`"message":"已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)","http_code":"429"}}`
+	err := &UpstreamError{Status: 429, Body: []byte(body)}
+	if !IsQuotaExhausted(err) {
+		t.Error("MiniMax 2056 应被识别为额度耗尽")
+	}
+	if !IsRetryable(err) {
+		t.Error("额度耗尽类 429 仍应可重试到下一个厂商")
+	}
+
+	rate := &UpstreamError{Status: 429, Body: []byte(`{"error":{"type":"rate_limit_error","message":"请求过于频繁，请稍后重试"}}`)}
+	if IsQuotaExhausted(rate) {
+		t.Error("普通限流不应被识别为额度耗尽")
+	}
+}
+
 func TestRegistryKeySelection(t *testing.T) {
 	cfg := &config.Config{Providers: map[string]config.ProviderConfig{
 		"minimax": {

@@ -237,6 +237,78 @@ func TestOnlineCalibration(t *testing.T) {
 	}
 }
 
+// TestOnlineCalibrationUsesAccumulatedDrop 验证校准用的除数是累计跌幅。
+//
+// 官方百分比是整数，跌幅往往一次不到 1 个点。待结算 token 跨多个周期累计，
+// 除数也必须用同一区间的累计跌幅：只用最后一个周期的跌幅会把窗口规模算大，
+// 网关就会高估额度、多放行，最后撞上上游的额度耗尽。
+func TestOnlineCalibrationUsesAccumulatedDrop(t *testing.T) {
+	m, backend := testManager(t)
+	now := time.Now()
+	prev := seedSnapshot(t, backend, 50, now)
+	m.ApplySnapshot(context.Background(), "plan", prev)
+
+	// 第一次：结算 5 万 token，官方掉 0.6 个点，不够取样阈值。
+	token, _, ok := m.Reserve(context.Background(), testModel(), 100_000, now)
+	if !ok {
+		t.Fatal("预扣失败")
+	}
+	m.Settle(context.Background(), "plan", "m1", token, 50_000)
+	m.ApplySnapshot(context.Background(), "plan", Snapshot{
+		PctRemaining: 49.4, WindowStart: prev.WindowStart,
+		ResetAt: prev.ResetAt, SyncedAt: now.Add(time.Minute),
+	})
+	if _, ok, _ := backend.GetConsumption(context.Background(), "plan", "m1"); ok {
+		t.Fatal("累计跌幅不足 1 个点时不应取样")
+	}
+
+	// 第二次：再结算 5 万 token，累计跌幅 1.2 个点。
+	token2, _, ok := m.Reserve(context.Background(), testModel(), 100_000, now.Add(time.Minute))
+	if !ok {
+		t.Fatal("预扣失败")
+	}
+	m.Settle(context.Background(), "plan", "m1", token2, 50_000)
+	m.ApplySnapshot(context.Background(), "plan", Snapshot{
+		PctRemaining: 48.8, WindowStart: prev.WindowStart,
+		ResetAt: prev.ResetAt, SyncedAt: now.Add(2 * time.Minute),
+	})
+
+	got, ok, err := backend.GetConsumption(context.Background(), "plan", "m1")
+	if err != nil || !ok {
+		t.Fatalf("校准值未写入: ok=%v err=%v", ok, err)
+	}
+	// 10 万 token 对应累计 1.2 个点 → 观测窗口 833 万；EWMA 0.3*833万 + 0.7*100万 = 320 万。
+	if got < 3_100_000 || got > 3_300_000 {
+		t.Errorf("校准值 = %.0f，期望约 320 万", got)
+	}
+}
+
+// TestReserveHonorsCooldown 验证冷却期内不再预扣。
+func TestReserveHonorsCooldown(t *testing.T) {
+	m, backend := testManager(t)
+	now := time.Now()
+	seedSnapshot(t, backend, 50, now)
+	m.MarkExhausted(context.Background(), "plan", now)
+	if _, _, ok := m.Reserve(context.Background(), testModel(), 100, now); ok {
+		t.Fatal("冷却期内不应预扣成功")
+	}
+}
+
+// TestMarkThrottledShortCooldown 验证短冷却不会把整个窗口封到重置。
+func TestMarkThrottledShortCooldown(t *testing.T) {
+	m, backend := testManager(t)
+	now := time.Now()
+	seedSnapshot(t, backend, 50, now)
+	m.MarkThrottled(context.Background(), "plan", now, 30*time.Second)
+	until, ok, err := backend.GetCooldown(context.Background(), "plan")
+	if err != nil || !ok {
+		t.Fatalf("短冷却应写入: ok=%v err=%v", ok, err)
+	}
+	if until.After(now.Add(time.Minute)) {
+		t.Errorf("冷却时间 = %v，应在 1 分钟内", until)
+	}
+}
+
 func TestUnavailableBackendDeniesSubscription(t *testing.T) {
 	m := NewManager(testStore(), nil, "unavailable", nil, nil)
 	if ok, reason := m.Allowed(testModel(), 100, time.Now()); ok || reason == "" {
