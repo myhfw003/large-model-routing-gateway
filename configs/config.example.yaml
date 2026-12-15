@@ -116,6 +116,7 @@ providers:
     subscription_key_env: MINIMAX_SUB_KEY   # 订阅 Key，用于套餐额度与 remains 接口
     payg_key_env: MINIMAX_PAYG_KEY          # 按量 Key，用于额度耗尽后的按量调用；两者不可互换
     timeout: 120s
+    text_tool_call: true                    # MiniMax 有时把工具调用写成正文文本；打开后由网关转回结构化工具调用（默认 false）
 
 pricing:                     # 2026-12-07 与 DeepSeek 官方定价页核对一致；单位 元/百万 token
   peak_hours: "Mon-Fri 09:00-12:00,14:00-18:00 Asia/Shanghai"   # 不含中国法定节假日

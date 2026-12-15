@@ -108,6 +108,7 @@ providers:
 {{else}}    subscription_key_env: MINIMAX_SUB_KEY
     payg_key_env: MINIMAX_PAYG_KEY
 {{end}}    timeout: 120s
+    text_tool_call: true                    # MiniMax 有时把工具调用写成正文文本；打开后由网关转回结构化工具调用
 {{end}}{{if .Custom}}  {{.CustomName}}:
     base_url: "{{.CustomBaseURL}}"
     api_key_env: {{.CustomKeyEnv}}

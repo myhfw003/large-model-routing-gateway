@@ -23,6 +23,9 @@ type Upstream struct {
 	// 流式调用只在「等响应头」阶段受约束，长连接本身不设上限。
 	// 0 表示不设超时（保持旧行为）。
 	Timeout time.Duration
+	// TextToolCall 打开后，上游把工具调用吐成正文文本时由网关转成结构化工具调用
+	// （providers.<name>.text_tool_call）。默认关闭。
+	TextToolCall bool
 }
 
 // 连接与响应头超时。上游黑洞（TCP 连上但不回响应头）会永久占住并发槽，
@@ -106,11 +109,12 @@ func (r *Registry) UpstreamFor(m config.ModelConfig, preferSubscription bool) (*
 		return nil, err
 	}
 	return &Upstream{
-		Provider: m.Provider,
-		BaseURL:  strings.TrimRight(p.BaseURL, "/"),
-		APIKey:   key,
-		Model:    m.ID,
-		Timeout:  p.Timeout.Std(),
+		Provider:     m.Provider,
+		BaseURL:      strings.TrimRight(p.BaseURL, "/"),
+		APIKey:       key,
+		Model:        m.ID,
+		Timeout:      p.Timeout.Std(),
+		TextToolCall: p.TextToolCall,
 	}, nil
 }
 

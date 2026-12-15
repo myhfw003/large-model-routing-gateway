@@ -227,6 +227,9 @@ type ProviderConfig struct {
 	SubscriptionKeyEnv string   `yaml:"subscription_key_env"`
 	PaygKeyEnv         string   `yaml:"payg_key_env"`
 	Timeout            Duration `yaml:"timeout"`
+	// TextToolCall 打开后，上游把工具调用写成正文文本（MiniMax 文本模式）时，
+	// 由网关转成结构化工具调用，Agent 循环才不会断。默认关闭，见 internal/provider/texttool.go。
+	TextToolCall bool `yaml:"text_tool_call"`
 }
 
 // PricingConfig 是按量计费模型的定价表，单位为元 / 百万 token。
@@ -420,6 +423,14 @@ type TelemetryConfig struct {
 	MetricsAddr        string   `yaml:"metrics_addr"`
 	UsageDB            string   `yaml:"usage_db"`
 	UsageRetention     Duration `yaml:"usage_retention"` // 用量明细保留期；0 表示永久保留
+	// RawUpstream 打开后把上游的原始 SSE 行逐条落盘（默认关闭）。
+	//
+	// 用途是排查「模型把工具调用吐成正文文本」这类问题：决策日志与用量明细
+	// 都不含正文，只看它们无法判断乱码来自上游还是网关。打开后每个响应一行，
+	// 文件含完整 prompt 与输出，按敏感文件对待（§12）。
+	RawUpstream bool `yaml:"raw_upstream"`
+	// RawUpstreamPath 是原始上游流的落盘路径；为空时用 logs/upstream-raw.jsonl。
+	RawUpstreamPath string `yaml:"raw_upstream_path"`
 	// LogRotation 是三处 JSONL 日志（决策 / 影子 / 审计）的统一轮转与保留策略。
 	LogRotation LogRotationConfig `yaml:"log_rotation"`
 }

@@ -498,6 +498,10 @@ Agent 会发送它自己认定的模型名，网关**不能**返回 404。解析
 
 > **对所有 Agent 都成立**：既然上游是自动前缀缓存，客户端打不打 `cache_control` 都不影响命中。网关必须自己保证 system prompt / 工具定义逐字不变且置于最前（§7 稳定前缀），并在决策日志记录 `prefix_hash` 与实际 `cache_read_tokens`；否则享受不到 flash 输入 2 元 → 0.04 元/百万（高峰）的 50 倍价差。Claude Code 的 system 归因块自 v2.1.181 起在同一会话内稳定，可以作为前缀的一部分。
 
+> **上游把工具调用吐成正文文本时的转换（2026-12-15 实测，v0.7.11）**：MiniMax-M3.1-Flash 在长会话 + 多工具的场景下，有时不返回结构化 `tool_calls`，而是把整次调用写成正文：元素之间夹着形如 `]<]<U+200B>minimax[>[` 的特殊标记，工具名在 `<invoke name="X">` 里，参数名当标签用（`<old_string>…</old_string>`），收尾标签还经常与开标签对不上。Claude Code 收到的是普通 assistant 文本，照原样显示，回合以 `stop_reason=stop` 结束，**Agent 循环直接断掉**。
+>
+> 网关侧的处理（`internal/provider/texttool.go`，开关 `providers.<name>.text_tool_call`，默认关闭）：流式正文只压住末尾一小段（可能是「标记 + 工具名标签」开头的那几个字符），确认后缓冲到流结束再解析；正常文本逐字立刻转发，不受影响。转换门槛有意设高，缺一不可：正文里有 MiniMax 特殊标记、工具名在请求的 `tools` 声明里、至少解析出一个声明过的参数。任一不满足就原样当文本返回——误转的代价是客户端真的去执行一次没打算执行的调用，转不出来只是维持现状。参数值不去首尾空白（`old_string` / `new_string` 要与文件逐字相同），参数值里的 XML 与泛型尖括号（`Func<RunInstance, Task>`）原样保留；`replace_all` 这类按 schema 转成布尔。转换后补一个合成的调用 ID，结束原因改为 `tool_use`，并记一行日志「文本形态工具调用已转换」。
+
 ### 4.12 主流 Agent 接入矩阵（验收清单）
 
 | Agent | 协议 | base_url 形状 | 客户端配置要点 | 网关侧要点 |
@@ -1079,6 +1083,7 @@ providers:
     subscription_key_env: MINIMAX_SUB_KEY   # 订阅 Key，用于套餐额度与 remains 接口
     payg_key_env: MINIMAX_PAYG_KEY          # 按量 Key，用于额度耗尽后的按量调用；两者不可互换
     timeout: 120s
+    text_tool_call: true                    # 上游把工具调用写成正文文本时由网关转回结构化工具调用（默认 false）
 
 pricing:                     # 2026-12-07 与 DeepSeek 官方定价页核对一致；单位 元/百万 token
   peak_hours: "Mon-Fri 09:00-12:00,14:00-18:00 Asia/Shanghai"   # 不含中国法定节假日

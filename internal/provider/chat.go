@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -135,7 +137,51 @@ func (r *Registry) Chat(ctx context.Context, up *Upstream, req *ir.Request) (*ir
 	if len(out.Choices) == 0 {
 		return nil, fmt.Errorf("上游响应没有 choices")
 	}
-	return responseFromJSON(&out), nil
+	resp := responseFromJSON(&out)
+	if converted := convertTextToolCalls(&resp.Messages[0], req.Tools, up.TextToolCall); converted > 0 {
+		resp.FinishReason = ir.FinishToolUse
+		log.Printf("文本形态工具调用已转换 request_id=%s model=%s calls=%d", req.RequestID, up.Model, converted)
+	}
+	return resp, nil
+}
+
+// rawCapture 打开原始上游流的落盘文件；未开启时返回 nil。
+//
+// 排查「模型把工具调用吐成正文文本」这类问题时用：决策日志与用量明细都不含正文，
+// 只看它们分不清乱码来自上游还是网关。文件含完整 prompt 与输出，按敏感文件对待。
+func (r *Registry) rawCapture() *os.File {
+	cfg := r.cfg.Load()
+	if !cfg.Telemetry.RawUpstream {
+		return nil
+	}
+	path := cfg.Telemetry.RawUpstreamPath
+	if path == "" {
+		path = "logs/upstream-raw.jsonl"
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		log.Printf("原始上游流落盘失败（%s）: %v", path, err)
+		return nil
+	}
+	return f
+}
+
+// writeRawChunk 落盘一行上游原文。
+func writeRawChunk(f *os.File, requestID, model, raw string) {
+	if f == nil {
+		return
+	}
+	rec := map[string]any{
+		"ts":         time.Now().Format(time.RFC3339Nano),
+		"request_id": requestID,
+		"model":      model,
+		"raw":        raw,
+	}
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return
+	}
+	_, _ = f.Write(append(data, '\n'))
 }
 
 // ChatStream 执行一次流式上游调用，返回 IR 事件通道。
@@ -146,10 +192,18 @@ func (r *Registry) ChatStream(ctx context.Context, up *Upstream, req *ir.Request
 		return nil, err
 	}
 
+	// 原始上游流落盘（默认关闭）：排查模型把工具调用吐成正文文本的问题。
+	// 文件由读取 SSE 的 goroutine 关闭：它比 ChatStream 返回得晚，
+	// 在这里关掉会把后续写入静默丢掉。
+	raw := r.rawCapture()
+
 	ch := make(chan ir.Event, 16)
 	go func() {
 		defer close(ch)
 		defer body.Close()
+		if raw != nil {
+			defer raw.Close()
+		}
 
 		send := func(ev ir.Event) bool {
 			select {
@@ -169,6 +223,8 @@ func (r *Registry) ChatStream(ctx context.Context, up *Upstream, req *ir.Request
 
 		var data strings.Builder
 		finish := ""
+		sniffer := newTextToolSniffer(req.Tools, up.TextToolCall)
+		sawToolCalls := false
 		// sawDone 记录是否收到过 [DONE]：上一上游在传输中途「正常」关闭连接
 		// （HTTP 完整但 SSE 没有结束标记）时，EOF 与正常结束无法区分，
 		// 不检查就会把截断的回复当成功交给客户端。
@@ -201,8 +257,12 @@ func (r *Registry) ChatStream(ctx context.Context, up *Upstream, req *ir.Request
 			}
 			choice := chunk.Choices[0]
 			if choice.Delta.Content != nil && *choice.Delta.Content != "" {
-				if !send(ir.Event{Kind: ir.EventTextDelta, Text: *choice.Delta.Content}) {
-					return false
+				// 正文先过嗅探器：正常文本原样立刻转发，只有末尾可能是
+				// 「标记 + 工具名标签」开头的那一小段会被压住（见 texttool.go）。
+				if out := sniffer.feed(*choice.Delta.Content); out != "" {
+					if !send(ir.Event{Kind: ir.EventTextDelta, Text: out}) {
+						return false
+					}
 				}
 			}
 			if choice.Delta.ReasoningContent != nil && *choice.Delta.ReasoningContent != "" {
@@ -211,6 +271,7 @@ func (r *Registry) ChatStream(ctx context.Context, up *Upstream, req *ir.Request
 				}
 			}
 			for _, tc := range choice.Delta.ToolCalls {
+				sawToolCalls = true
 				if !send(ir.Event{
 					Kind:       ir.EventToolDelta,
 					ToolIndex:  tc.Index,
@@ -229,6 +290,9 @@ func (r *Registry) ChatStream(ctx context.Context, up *Upstream, req *ir.Request
 
 		for scanner.Scan() {
 			line := scanner.Text()
+			if raw != nil {
+				writeRawChunk(raw, req.RequestID, up.Model, line)
+			}
 			switch {
 			case line == "":
 				if !dispatch(data.String()) {
@@ -264,6 +328,32 @@ func (r *Registry) ChatStream(ctx context.Context, up *Upstream, req *ir.Request
 		}
 		if finish == "" {
 			finish = ir.FinishStop
+		}
+		// 上游已经给了结构化工具调用时不再转换：正文与工具调用混在一起时，
+		// 强行再转一次只会让客户端执行两遍。解析不出来时也原样交还正文。
+		calls, converted := sniffer.parse()
+		converted = converted && !sawToolCalls
+		if tail := sniffer.flush(); tail != "" && !converted {
+			send(ir.Event{Kind: ir.EventTextDelta, Text: tail})
+		}
+		if converted {
+			for i, c := range calls {
+				args, err := json.Marshal(c.Args)
+				if err != nil {
+					continue
+				}
+				if !send(ir.Event{
+					Kind:       ir.EventToolDelta,
+					ToolIndex:  i,
+					ToolCallID: newToolCallID(),
+					ToolName:   c.Name,
+					ArgsDelta:  string(args),
+				}) {
+					return
+				}
+			}
+			finish = ir.FinishToolUse
+			log.Printf("文本形态工具调用已转换 request_id=%s model=%s calls=%d", req.RequestID, up.Model, len(calls))
 		}
 		send(ir.Event{Kind: ir.EventDone, FinishReason: finish})
 	}()
