@@ -17,7 +17,8 @@ import (
 // 估算规则（读 internal/token/estimate.go 得出）：
 //  1. 按 rune 遍历文本：r < 0x80 记 other；Han / Hiragana / Katakana / Hangul 记 cjk；
 //     其余（含全角标点、emoji、拉丁扩展、西里尔）记 other。
-//  2. tokens = cjk + ceil(other / 4)，即 (other+3)/4 的整数除法。
+//  2. tokens = ceil(cjk * 3/5) + ceil(other / 4)，即 (cjk*3+4)/5 与 (other+3)/4 的整数除法。
+//     汉字按 1 字 ≈ 0.6 token 计（2026-12-16 对着 MiniMax 实测校准）。
 //  3. 空串得 0；非空串至少 1（代码里 tokens == 0 && s != "" 的兜底分支）。
 //  4. EstimatePart：text / thinking 走 EstimateText；image 固定 1024；
 //     tool_use = EstimateText(ToolName) + len(Input)/4 + 8；tool_result = len(Output)/4 + 8；
@@ -30,18 +31,18 @@ import (
 //
 // 手算各部分：
 //
-//	system          : "abcd"=1 + "系统提示"=4                       = 5
+//	system          : "abcd"=1 + "系统提示"=3                       = 4
 //	msg[system]     : 4 + thinking "思考"=2                          = 6
-//	msg[user]       : 4 + text "你好，世界"=5 + thinking "abcd"=1     = 10
-//	msg[assistant]  : 4 + thinking "推理过程"=4 + text "abcdefgh"=2
+//	msg[user]       : 4 + text "你好，世界"=4 + thinking "abcd"=1     = 9
+//	msg[assistant]  : 4 + thinking "推理过程"=3 + text "abcdefgh"=2
 //	                    + tool_use(read_file, 15 字节入参)=3+3+8=14
-//	                    + image=1024                                 = 1048
+//	                    + image=1024                                 = 1047
 //	msg[tool]       : 4 + tool_result(11 字节输出)=2+8=10
-//	                    + thinking "工具思考"=4                      = 18
-//	tools[0]        : read_file=3 + "读取文件内容"=6 + 17/4=4 + 8    = 21
+//	                    + thinking "工具思考"=3                      = 17
+//	tools[0]        : read_file=3 + "读取文件内容"=4 + 17/4=4 + 8    = 19
 //	tools[1]        : "abcd"=1 + ""=0 + 0/4=0 + 8                    = 9
 //
-// 合计 = 5 + 6 + 10 + 1048 + 18 + 21 + 9 = 1117
+// 合计 = 4 + 6 + 9 + 1047 + 17 + 19 + 9 = 1111
 func contractRequest() *ir.Request {
 	return &ir.Request{
 		System: []ir.Part{
@@ -108,16 +109,16 @@ func TestEstimateTextExpectedValues(t *testing.T) {
 		{"五个 ASCII 进位", "abcde", 2},
 		{"八个 ASCII 仍是两个", "abcdefgh", 2},
 		{"九个 ASCII 进位到三个", "abcdefghi", 3},
-		{"纯汉字按字计", "中文测试", 4},
-		{"汉字加全角逗号", "你好，世界", 5},
+		{"纯汉字按 0.6 字计", "中文测试", 3},
+		{"汉字加全角逗号", "你好，世界", 4},
 		{"英文句子 13 字符", "Hello, world!", 4},
 		{"纯数字 5 字符", "12345", 2},
 		{"带千分位的数字 8 字符", "1,000.00", 2},
 		{"中英数字混合", "Go语言1.21", 4},
-		{"平假名", "ひらがな", 4},
-		{"片假名", "カタカナ", 4},
-		{"韩文", "한국어", 3},
-		{"CJK 扩展 B 汉字", "𠮷野家", 3},
+		{"平假名", "ひらがな", 3},
+		{"片假名", "カタカナ", 3},
+		{"韩文", "한국어", 2},
+		{"CJK 扩展 B 汉字", "𠮷野家", 2},
 		{"带重音的拉丁字母", "café", 1},
 		{"西里尔字母 6 字符", "Привет", 2},
 		{"单个 emoji", "😀", 1},
@@ -132,7 +133,7 @@ func TestEstimateTextExpectedValues(t *testing.T) {
 		{"破折号", "——", 1},
 		{"全角空格", "　", 1},
 		{"400 个 ASCII", strings.Repeat("a", 400), 100},
-		{"100 个汉字", strings.Repeat("中", 100), 100},
+		{"100 个汉字", strings.Repeat("中", 100), 60},
 		{"2 个汉字加 400 个 ASCII", "中文" + strings.Repeat("a", 400), 102},
 		{"非法 UTF-8 按字节逐个计", "\xff\xfe", 1},
 	}
@@ -218,7 +219,7 @@ func TestEstimateTextMonotonicOnAppend(t *testing.T) {
 
 // TestEstimateRequestMatchesHandComputed 性质 3：整请求估算等于手算值。
 func TestEstimateRequestMatchesHandComputed(t *testing.T) {
-	const want = 5 + 6 + 10 + 1048 + 18 + 21 + 9 // = 1117
+	const want = 4 + 6 + 9 + 1047 + 17 + 19 + 9 // = 1111
 	if got := EstimateRequest(contractRequest()); got != want {
 		t.Errorf("EstimateRequest = %d，期望 %d", got, want)
 	}
@@ -273,8 +274,8 @@ func TestEstimateRequestIsSumOfParts(t *testing.T) {
 	}
 
 	// 手算值也要对得上，防止「用实现自证」。
-	if gotSys != 5 || gotMsg != 1082 || gotTool != 30 {
-		t.Errorf("分部分手算值不符：system=%d(期望 5) messages=%d(期望 1082) tools=%d(期望 30)",
+	if gotSys != 4 || gotMsg != 1079 || gotTool != 28 {
+		t.Errorf("分部分手算值不符：system=%d(期望 4) messages=%d(期望 1079) tools=%d(期望 28)",
 			gotSys, gotMsg, gotTool)
 	}
 }
@@ -282,8 +283,8 @@ func TestEstimateRequestIsSumOfParts(t *testing.T) {
 // TestEstimateRequestThinkingPerRole 性质 3：各角色的 thinking 段同口径，
 // 且角色名本身不计入估算（只有每条消息 4 的固定开销）。
 func TestEstimateRequestThinkingPerRole(t *testing.T) {
-	const text = "推理过程 abcd" // 4 cjk + 5 other => 4 + 2 = 6
-	const wantPart = 6
+	const text = "推理过程 abcd" // 4 cjk + 5 other => 3 + 2 = 5
+	const wantPart = 5
 	if got := EstimateText(text); got != wantPart {
 		t.Fatalf("夹具文本估算 %d，期望 %d", got, wantPart)
 	}
@@ -429,20 +430,20 @@ func TestEstimateRequestMonotonicWithMoreMessages(t *testing.T) {
 // TestEstimateRequestIndependentOfMapIterationOrder 性质 6：map 遍历顺序不同，估算不变。
 func TestEstimateRequestIndependentOfMapIterationOrder(t *testing.T) {
 	systemTexts := map[string]string{
-		"sys-a": "第一个系统提示",              // 7 cjk => 7
+		"sys-a": "第一个系统提示",              // 7 cjk => 5
 		"sys-b": "second system prompt", // 20 other => 5
-		"sys-c": "第三个系统提示 abcd",         // 7 cjk + 5 other => 9
+		"sys-c": "第三个系统提示 abcd",         // 7 cjk + 5 other => 7
 		"sys-d": "fourth",               // 6 other => 2
 	}
 	messageTexts := map[ir.Role]string{
-		ir.RoleSystem:    "系统消息",       // 4  => 4 + 4 = 8
-		ir.RoleUser:      "用户消息 hello", // 4 cjk + 6 other = 6 => 4 + 6 = 10
-		ir.RoleAssistant: "助手消息",       // 4  => 4 + 4 = 8
-		ir.RoleTool:      "工具消息 12345", // 4 cjk + 6 other = 6 => 4 + 6 = 10
+		ir.RoleSystem:    "系统消息",       // 4  => 4 + 3 = 7
+		ir.RoleUser:      "用户消息 hello", // 4 cjk + 6 other = 5 => 4 + 5 = 9
+		ir.RoleAssistant: "助手消息",       // 4  => 4 + 3 = 7
+		ir.RoleTool:      "工具消息 12345", // 4 cjk + 6 other = 5 => 4 + 5 = 9
 	}
 	toolTexts := map[string]string{
-		"read_file":  "读取文件内容",      // 3 + 6 + 8 = 17
-		"write_file": "写入文件内容 abcd", // 3 + 8 + 8 = 19
+		"read_file":  "读取文件内容",      // 3 + 4 + 8 = 15
+		"write_file": "写入文件内容 abcd", // 3 + 6 + 8 = 17
 		"search":     "搜索",          // 2 + 2 + 8 = 12
 	}
 
@@ -464,8 +465,8 @@ func TestEstimateRequestIndependentOfMapIterationOrder(t *testing.T) {
 		return req
 	}
 
-	// 手算：system 7+5+9+2=23；messages 8+10+8+10=36；tools 17+19+12=48；合计 107。
-	const want = 107
+	// 手算：system 5+5+7+2=19；messages 7+9+7+9=32；tools 15+17+12=44；合计 95。
+	const want = 95
 	first := EstimateRequest(build())
 	if first != want {
 		t.Fatalf("首次构造估算 %d，手算期望 %d", first, want)

@@ -102,6 +102,22 @@ func (l *Limiter) AllowTokens(key string, tpm int, tokens int, now time.Time) bo
 	return true
 }
 
+// TokensUsed 返回该键最近一分钟已计入的 token 量。
+//
+// 供拒绝时说明「这一分钟已经用了多少」，让限流原因在日志里一目了然。
+func (l *Limiter) TokensUsed(key string, now time.Time) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	cutoff := now.Add(-time.Minute)
+	log := pruneTokens(l.tokenLog[key], cutoff)
+	l.tokenLog[key] = log
+	sum := 0
+	for _, e := range log {
+		sum += e.tokens
+	}
+	return sum
+}
+
 func pruneTimes(log []time.Time, cutoff time.Time) []time.Time {
 	i := 0
 	for i < len(log) && log[i].Before(cutoff) {

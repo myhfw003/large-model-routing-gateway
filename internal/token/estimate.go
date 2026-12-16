@@ -12,9 +12,17 @@ import (
 	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
 )
 
+// cjkTokenWeight 是中日韩文字的 token 权重：1 字 ≈ 0.6 token。
+//
+// 口径来自 2026-12-16 的实测：同一份 9 万汉字的请求体，网关估算 85,504，
+// 上游 MiniMax 实报 51,074，比例 1.67。原来按「1 字 1 token」算，高估了六成。
+// 这个估算同时用于 TPM 闸门、额度预扣与复杂度特征：高估会让网关在真实用量
+// 远未到上限时就误拒请求（2026-12-15 在 247 上就因此把正常请求挡在闸门外）。
+const cjkTokenWeight = 3 / 5
+
 // EstimateText 估算一段文本的 token 数。
 //
-// 中日韩文字与全角标点按 1 字符 ≈ 1 token；ASCII 与其他文字按 4 字符 ≈ 1 token。
+// 中日韩文字按 1 字 ≈ 0.6 token；ASCII 与其他文字按 4 字符 ≈ 1 token。
 func EstimateText(s string) int {
 	var cjk, other int
 	for _, r := range s {
@@ -30,7 +38,8 @@ func EstimateText(s string) int {
 			other++
 		}
 	}
-	tokens := cjk + (other+3)/4
+	// 向上取整，保证短文本不会被估成 0。
+	tokens := (cjk*3+4)/5 + (other+3)/4
 	if tokens == 0 && s != "" {
 		return 1
 	}

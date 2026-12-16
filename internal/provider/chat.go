@@ -11,11 +11,11 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
 	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
+	"github.com/myhfw003/large-model-routing-gateway/internal/telemetry"
 )
 
 // UpstreamError 是上游返回的非 2xx 响应，保留状态码与原始 body 供错误映射和分类。
@@ -145,43 +145,17 @@ func (r *Registry) Chat(ctx context.Context, up *Upstream, req *ir.Request) (*ir
 	return resp, nil
 }
 
-// rawCapture 打开原始上游流的落盘文件；未开启时返回 nil。
-//
-// 排查「模型把工具调用吐成正文文本」这类问题时用：决策日志与用量明细都不含正文，
-// 只看它们分不清乱码来自上游还是网关。文件含完整 prompt 与输出，按敏感文件对待。
-func (r *Registry) rawCapture() *os.File {
-	cfg := r.cfg.Load()
-	if !cfg.Telemetry.RawUpstream {
-		return nil
-	}
-	path := cfg.Telemetry.RawUpstreamPath
-	if path == "" {
-		path = "logs/upstream-raw.jsonl"
-	}
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		log.Printf("原始上游流落盘失败（%s）: %v", path, err)
-		return nil
-	}
-	return f
-}
-
 // writeRawChunk 落盘一行上游原文。
-func writeRawChunk(f *os.File, requestID, model, raw string) {
-	if f == nil {
+func writeRawChunk(w *telemetry.JSONLWriter, requestID, model, raw string) {
+	if w == nil {
 		return
 	}
-	rec := map[string]any{
+	_ = w.Write(map[string]any{
 		"ts":         time.Now().Format(time.RFC3339Nano),
 		"request_id": requestID,
 		"model":      model,
 		"raw":        raw,
-	}
-	data, err := json.Marshal(rec)
-	if err != nil {
-		return
-	}
-	_, _ = f.Write(append(data, '\n'))
+	})
 }
 
 // ChatStream 执行一次流式上游调用，返回 IR 事件通道。
@@ -193,17 +167,12 @@ func (r *Registry) ChatStream(ctx context.Context, up *Upstream, req *ir.Request
 	}
 
 	// 原始上游流落盘（默认关闭）：排查模型把工具调用吐成正文文本的问题。
-	// 文件由读取 SSE 的 goroutine 关闭：它比 ChatStream 返回得晚，
-	// 在这里关掉会把后续写入静默丢掉。
-	raw := r.rawCapture()
+	raw := r.rawWriter()
 
 	ch := make(chan ir.Event, 16)
 	go func() {
 		defer close(ch)
 		defer body.Close()
-		if raw != nil {
-			defer raw.Close()
-		}
 
 		send := func(ev ir.Event) bool {
 			select {

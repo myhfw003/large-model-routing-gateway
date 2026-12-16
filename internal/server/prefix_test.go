@@ -430,7 +430,7 @@ func TestPrefixStateTrimmed(t *testing.T) {
 	srv, _, _ := newServer(t, cfg)
 
 	body := `{"model":"auto","messages":[
-	  {"role":"user","content":"` + strings.Repeat("很长的第一轮问题", 300) + `"},
+	  {"role":"user","content":"` + strings.Repeat("很长的第一轮问题", 600) + `"},
 	  {"role":"assistant","content":"第一轮回答"},
 	  {"role":"user","content":"第二轮问题"}]}`
 	rec := postChat(t, srv.Handler(), body, "sk-test", nil)

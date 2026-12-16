@@ -5,12 +5,15 @@ package provider
 import (
 	"crypto/tls"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/myhfw003/large-model-routing-gateway/internal/config"
+	"github.com/myhfw003/large-model-routing-gateway/internal/telemetry"
 )
 
 // Upstream 是一次上游调用的目标。
@@ -42,6 +45,12 @@ type Registry struct {
 	getenv       func(string) string
 	client       *http.Client
 	streamClient *http.Client
+	// rawMu 保护原始上游流落盘文件的打开与切换。
+	rawMu sync.Mutex
+	// raw 是原始上游流的写入器；nil 表示还没打开过。
+	raw *telemetry.JSONLWriter
+	// rawPath 是 raw 对应的文件路径；配置改了路径就重新打开。
+	rawPath string
 }
 
 // newBaseTransport 基于 DefaultTransport 复制一份，保留它自带的拨号超时
@@ -61,6 +70,35 @@ func newBaseTransport() *http.Transport {
 	t.MaxIdleConnsPerHost = 64
 	t.IdleConnTimeout = 90 * time.Second
 	return t
+}
+
+// rawWriter 返回原始上游流的落盘写入器；开关没打开时返回 nil。
+//
+// 排查「模型把工具调用吐成正文文本」这类问题时用：决策日志与用量明细都不含正文，
+// 只看它们分不清乱码来自上游还是网关。这个文件含完整的模型输出，按敏感文件对待
+// （0600，且按影子日志的短保留期轮转）。
+func (r *Registry) rawWriter() *telemetry.JSONLWriter {
+	cfg := r.cfg.Load()
+	if !cfg.Telemetry.RawUpstream {
+		return nil
+	}
+	path := cfg.Telemetry.RawUpstreamPath
+	if path == "" {
+		path = "logs/upstream-raw.jsonl"
+	}
+	r.rawMu.Lock()
+	defer r.rawMu.Unlock()
+	if r.raw != nil && r.rawPath == path {
+		return r.raw
+	}
+	w, err := telemetry.NewJSONLWriterWithOptions(path, telemetry.RawUpstreamOptions(cfg.Telemetry.LogRotation))
+	if err != nil {
+		log.Printf("原始上游流落盘失败（%s）: %v", path, err)
+		return nil
+	}
+	r.raw = w
+	r.rawPath = path
+	return w
 }
 
 // NewRegistry 按配置创建注册表，并返回密钥缺失之类的启动告警。

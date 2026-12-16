@@ -234,6 +234,9 @@ telemetry:
   metrics_addr: ":9090"
   usage_db: "data/usage.db"
   usage_retention: 0
+  # 原始上游流落盘（排查用，含完整模型输出，属敏感文件）
+  raw_upstream: false
+  raw_upstream_path: "logs/upstream-raw.jsonl"
   log_rotation:
     max_bytes: 67108864
     max_files: 5

@@ -175,7 +175,9 @@ func complexityRequest() *ir.Request {
 	req := simpleRequest(ir.AliasAuto)
 	req.Tools = []ir.Tool{{Name: "read_file", Description: "读取文件"}}
 	req.Messages[0].Parts = []ir.Part{
-		{Kind: ir.PartText, Text: strings.Repeat("需求说明", 150) + "请给出方案。"},
+		// 220 次重复 = 887 个汉字，按 1 字 ≈ 0.6 token 估算约 533 token，
+		// 落在 prompt_token 特征的 512~4096 区间（估算口径见 internal/token/estimate.go）。
+		{Kind: ir.PartText, Text: strings.Repeat("需求说明", 220) + "请给出方案。"},
 		{Kind: ir.PartToolResult, ToolName: "read_file", Output: []byte(`"ok"`)},
 	}
 	return req

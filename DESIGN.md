@@ -567,7 +567,11 @@ HTTP 请求 → Identify(Profile) → Auth(ClientIdentity) → 独立 IR Request
 | 决策日志 / 指标 | 并发写串行化 | 单 goroutine 落盘或带锁 writer；Prometheus 客户端本身并发安全 |
 | SSE 长连接 | 全局写超时 / 共享缓冲互相阻塞 | `write_timeout=0`；每连接独立 `Flusher` + 独立缓冲；客户端 A 断开不得影响 B |
 
-**限流与公平性**：按 `(clientID, agent, model)` 三维滑动窗口限流（RPM / TPM / 并发数），避免某个 Agent 的循环把订阅额度打满后其余 Agent 集体降级。`model` 维度分两段：准入阶段按客户端请求的模型名（含别名）限流，结算阶段按实际调用的模型回写（§3.2）；可选 `agents.profiles[].quota_share` 为关键 Agent 预留订阅额度比例（默认不预留，先到先得）。额度耗尽时**所有 Agent 一致回落** DeepSeek，不出现「部分 Agent 能用 MiniMax、部分不能」的不确定状态。
+**限流与公平性**：按 `(clientID, agent, model)` 三维滑动窗口限流（RPM / TPM / 并发数），避免某个 Agent 的循环把订阅额度打满后其余 Agent 集体降级。
+
+> **TPM 按「新增 token」计（2026-12-16 实现）**：Agent 每轮把整段对话重发一次，一次请求 30 万输入 token 里 99% 是上一轮已经算过的内容，上游按缓存价计费、也不产生新的推理成本。TPM 若按整段请求计，闸门会在真实用量远没到上限时就误拒——2026-12-15 在 247 上就是这么把正常请求挡掉的（8 次请求、实际 250 万 token，第 9 次被拒）。现在的口径是：`新增 = 估算输入 − 上一轮被上游缓存命中的部分`，且**只有前缀稳定时**（上一轮的 system、工具定义、历史逐字未变）才抵扣；前缀变了缓存必然失效，整段都算新增。抵扣用的缓存命中量取自上游 `usage.prompt_cache_hit_tokens`（实测口径，不是估算值），按会话记住 30 分钟。
+
+> **token 估算口径已按上游校准（2026-12-16）**：估算器原按「1 个汉字 1 个 token」算，实测同一份 9 万汉字的请求体网关估 85,504、上游实报 51,074，高估 1.67 倍。改成「1 字 ≈ 0.6 token」后与上游基本对齐。这个估算同时用于 TPM 闸门、额度预扣与复杂度特征，高估会让网关提前误拒，也会让额度预扣多占在途额度。`model` 维度分两段：准入阶段按客户端请求的模型名（含别名）限流，结算阶段按实际调用的模型回写（§3.2）；可选 `agents.profiles[].quota_share` 为关键 Agent 预留订阅额度比例（默认不预留，先到先得）。额度耗尽时**所有 Agent 一致回落** DeepSeek，不出现「部分 Agent 能用 MiniMax、部分不能」的不确定状态。
 
 **归因**：决策日志、`/admin/stats` 与 Prometheus label 均带 `agent` / `client` 维度，可回答「本月 Codex 与 Claude Code 各消耗多少订阅额度、各命中多少次缓存」。
 
@@ -585,7 +589,7 @@ isolation:
   cache_key_include_client: true
   response_state_namespace: client
   limits:
-    per_agent: { rpm: 120, tpm: 200000, concurrent: 16 }
+    per_agent: { rpm: 120, tpm: 200000, concurrent: 16 }   # tpm 按「新增 token」计，见 §4.14
     global:    { concurrent: 64 }
 ```
 
@@ -1190,6 +1194,12 @@ telemetry:
   metrics_addr: ":9090"
   usage_db: "data/usage.db"                          # SQLite 用量明细；留空则关闭
   usage_retention: 0                                 # 保留期，如 720h；0 = 永久保留
+  # 原始上游流落盘：把上游返回的 SSE 原文逐行写下来（默认关闭）。
+  # 排查「模型把工具调用吐成正文文本」这类问题时用——决策日志与用量明细都不含正文，
+  # 只看它们分不清乱码来自上游还是网关。文件含完整模型输出，属敏感文件：
+  # 权限 0600，按影子日志的短保留期轮转。
+  raw_upstream: false
+  raw_upstream_path: "logs/upstream-raw.jsonl"
 ```
 
 ---

@@ -107,13 +107,30 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 	// 上下文超限时裁剪历史，而不是把长会话误判为不可服务（§4.13）。
 	trimmed := s.trimForContext(req, cfg)
 
+	// 前缀稳定性校验提前到 TPM 闸门之前：只有前缀稳定（上一轮的 system、工具定义、
+	// 历史逐字未变）时，上一轮被上游缓存命中的部分这一轮才仍然命中，
+	// TPM 才能按「新增 token」计（§4.14）。
+	prefix := s.prefix.Check(clientName(r), req.AgentProfile, req, trimmed > 0)
+
 	// 输入 token 只在裁剪后估算一次，TPM 预扣、额度预扣、用量估算与影子流量共用。
 	// 之前 TPM 在裁剪前、其余在裁剪后各算一遍，长会话会被 TPM 用「裁剪前」的量
 	// 误拒，而结算日志里记的却是「裁剪后」的量，两边对不上（§3.2 / §4.13）。
 	estTokens := token.EstimateRequest(req)
+	// TPM 按「新增 token」计：Claude Code 每轮重发整段对话，30 万输入 token 里
+	// 99% 是上一轮已算过的内容，按全量计会在真实用量远没到上限时误拒。
+	newTokens := estTokens
+	if prefix.State == cache.PrefixStable {
+		newTokens -= s.cached.Get(sessionKey)
+		if newTokens < 0 {
+			newTokens = 0
+		}
+	}
 	tpm := cfg.Isolation.Limits.PerAgent.TPM
-	if !s.limiter.AllowTokens(limitKey(clientName(r), req.AgentProfile), tpm, estTokens, time.Now()) {
-		err := fmt.Errorf("请求 token 超过每分钟限额")
+	tpmKey := limitKey(clientName(r), req.AgentProfile)
+	if !s.limiter.AllowTokens(tpmKey, tpm, newTokens, time.Now()) {
+		used := s.limiter.TokensUsed(tpmKey, time.Now())
+		err := fmt.Errorf("请求 token 超过每分钟限额：本轮新增 %d，最近一分钟已用 %d，上限 %d",
+			newTokens, used, tpm)
 		s.logFailure(r, req, nil, started, 0, err)
 		writeErrorFor(w, req.Protocol, http.StatusTooManyRequests, "rate_limit_exceeded",
 			err.Error(), "rate_limit_exceeded")
@@ -146,8 +163,7 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 		s.metrics.AutoRouteBypassed(clientName(r), req.AgentProfile, decision.Model)
 	}
 
-	// 稳定前缀校验：与该会话上一轮比对，结论写入决策日志（§7）。
-	prefix := s.prefix.Check(clientName(r), req.AgentProfile, req, trimmed > 0)
+	// 稳定前缀校验的结论写入决策日志（§7）。校验本身已在 TPM 闸门之前做过。
 	decision.PrefixState = prefix.State
 	decision.PrefixBreak = prefix.Reason
 	if prefix.State == cache.PrefixChanged {
@@ -773,6 +789,11 @@ func (s *Server) logOutcome(r *http.Request, req *ir.Request, decision *router.D
 				costYuan = v
 			}
 		}
+	}
+
+	// 记住本轮被上游缓存命中的 token 数：下一轮 TPM 按「新增 token」计时要用它抵扣。
+	if status == "ok" && usage.CacheReadTokens > 0 {
+		s.cached.Put(stickyKey(r), usage.CacheReadTokens)
 	}
 
 	rec := telemetry.DecisionRecord{

@@ -70,6 +70,9 @@ type Server struct {
 	prefix    *cache.Tracker
 	// sticky 记住每个会话上一轮实际调用的模型（§7）。
 	sticky *stickyTracker
+	// cached 记住每个会话上一轮被上游缓存命中的 token 数，
+	// TPM 闸门按「新增 token」计时要用它抵扣（§4.14）。
+	cached *cachedTokens
 
 	shadowStats    shadowCounters
 	shadowInflight atomic.Int64
@@ -102,6 +105,7 @@ func New(d Deps) (*Server, error) {
 		usage:     d.Usage,
 		prefix:    cache.NewTracker(),
 		sticky:    newStickyTracker(256, 0),
+		cached:    newCachedTokens(256, 0),
 		now:       time.Now,
 	}
 	s.keys.Store(d.Keys)

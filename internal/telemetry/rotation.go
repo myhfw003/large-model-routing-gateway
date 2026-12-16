@@ -44,6 +44,18 @@ func ShadowOptions(cfg config.LogRotationConfig) JSONLOptions {
 	}
 }
 
+// RawUpstreamOptions 返回原始上游流落盘文件的写入选项。
+//
+// 这个文件含完整的模型输出（含 prompt 与回复正文），按隐私敏感文件对待：
+// 权限 0600，保留期沿用影子日志的短保留期。
+func RawUpstreamOptions(cfg config.LogRotationConfig) JSONLOptions {
+	return JSONLOptions{
+		Policy:          RotationPolicy(cfg, cfg.Resolve().ShadowRetention),
+		CleanupInterval: cleanupInterval,
+		Mode:            0o600,
+	}
+}
+
 // AuditOptions 返回管理审计日志的写入选项。
 func AuditOptions(cfg config.LogRotationConfig) JSONLOptions {
 	return JSONLOptions{

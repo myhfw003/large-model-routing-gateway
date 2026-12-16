@@ -32,6 +32,8 @@ type JSONLWriter struct {
 	broken      bool
 	brokenErr   error
 	lastRecover time.Time
+	// mode 是新建与重新打开文件时用的权限。
+	mode os.FileMode
 }
 
 // JSONLOptions 是 JSONLWriter 的可选参数。
@@ -40,6 +42,10 @@ type JSONLOptions struct {
 	Policy rotate.Policy
 	// CleanupInterval 是两次清理之间的最小间隔；0 表示每次写入都检查。
 	CleanupInterval time.Duration
+	// Mode 是新建文件的权限；0 表示 0644。
+	//
+	// 含完整 prompt 与输出的文件（影子日志、原始上游流）要用 0600。
+	Mode os.FileMode
 }
 
 // NewJSONLWriter 打开（必要时创建）日志文件。
@@ -54,13 +60,17 @@ func NewJSONLWriterWithOptions(path string, opts JSONLOptions) (*JSONLWriter, er
 			return nil, err
 		}
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	mode := opts.Mode
+	if mode == 0 {
+		mode = 0o644
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, mode)
 	if err != nil {
 		return nil, err
 	}
 	w := &JSONLWriter{
 		f: f, path: path, pol: opts.Policy, now: time.Now,
-		cleanupInterval: opts.CleanupInterval,
+		cleanupInterval: opts.CleanupInterval, mode: mode,
 	}
 	w.lastCleanup = w.now()
 	return w, nil
@@ -121,7 +131,7 @@ func (w *JSONLWriter) rotateIfNeeded() error {
 		}
 		return err
 	}
-	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, w.mode)
 	if err != nil {
 		w.broken = true
 		w.brokenErr = err
@@ -133,7 +143,7 @@ func (w *JSONLWriter) rotateIfNeeded() error {
 
 // reopenLocked 重新打开当前日志文件。
 func (w *JSONLWriter) reopenLocked() error {
-	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, w.mode)
 	if err != nil {
 		return err
 	}
