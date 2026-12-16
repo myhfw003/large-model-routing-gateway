@@ -48,6 +48,9 @@ type constraints struct {
 	MaxCost        float64
 	// PaygFallback 允许订阅额度耗尽的模型改用按量 Key 继续参与（§6.5）。
 	PaygFallback bool
+	// AllowPayg 允许自动路由选按量计费的模型（Plan 为空，如 deepseek-v4-pro）。
+	// 默认关闭：订阅额度不可用时宁可返回「额度不足」，也不自动花钱。
+	AllowPayg bool
 	// Sticky 是本会话上一轮实际用过的模型（provider/model），空表示没有。
 	Sticky string
 	// StickyBonus 是粘性加成：保住上游前缀缓存，少一次整段上下文的全价重发。
@@ -63,10 +66,21 @@ func evaluate(req *ir.Request, cfg *config.Config, c constraints, h Health, q Qu
 	w := cfg.Routing.Weights
 	for _, m := range cfg.Models {
 		payg := false
+		// 按量计费的模型（没有订阅套餐、且 pricing 里配了非零价格）在自动路由里
+		// 默认不参与：订阅额度一不可用就自动切到 DeepSeek 这类按量端点，钱是悄悄
+		// 花掉的。免费模型池（无套餐、价格为 0）不受影响。
+		// 客户端点名或全局 pin 走的不是这条路径，不受影响（§6.5）。
+		if cost.BillablePayg(m, cfg.Pricing) && !c.AllowPayg {
+			rejected = append(rejected, ModelScore{
+				Model: m.ID, Provider: m.Provider, Tier: m.Tier,
+				RejectReason: "按量模型已禁用（routing.allow_payg_fallback=false）",
+			})
+			continue
+		}
 		reason := hardFilter(m, req, cfg, c, h, q, schedule, now)
 		if reason != "" {
 			// 订阅额度不可用但允许同模型按量：保留候选并标记 payg（§6.5）。
-			if c.PaygFallback && isQuotaReason(reason) && paygEligible(m, cfg) {
+			if c.PaygFallback && c.AllowPayg && isQuotaReason(reason) && paygEligible(m, cfg) {
 				payg = true
 			} else {
 				rejected = append(rejected, ModelScore{

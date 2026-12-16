@@ -153,6 +153,9 @@ func TestQuotaExhaustedSkipsSamePlanFallback(t *testing.T) {
 	})
 
 	cfg := quotaFailoverConfig(mm.server.URL, ds.server.URL)
+	// 这条用例要验证「跨厂商兜底到按量模型」，所以显式打开按量兜底开关；
+	// 默认关闭时的行为见 TestQuotaExhaustedNoPaygFallback。
+	cfg.Routing.AllowPaygFallback = true
 	srv, logPath := newServerWithEnv(t, cfg, map[string]string{
 		"GW_KEY": "sk-test", "DS_KEY": "ds-key", "MM_SUB_KEY": "mm-key",
 	})
@@ -191,6 +194,39 @@ func TestQuotaExhaustedSkipsSamePlanFallback(t *testing.T) {
 	line, _ := attemptErrs[0].(string)
 	if !strings.Contains(line, "plan-a") || !strings.Contains(line, "429") {
 		t.Errorf("attempt_errors[0] = %q，期望含模型名与 429", line)
+	}
+}
+
+// TestQuotaExhaustedNoPaygFallback 验证默认不自动用按量模型。
+//
+// 2026-12-15 实测：MiniMax 的 5 小时窗口一用完，网关就把流量自动切到
+// DeepSeek 的按量端点，十来天花掉七十多元，用户完全不知情。
+// 默认行为应是：额度用尽就把「额度不足」返回给客户端，按量端点一次都不碰。
+func TestQuotaExhaustedNoPaygFallback(t *testing.T) {
+	mm := newCountingUpstream(t, func(model string, w http.ResponseWriter) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		io.WriteString(w, minimaxQuotaBody)
+	})
+	ds := newCountingUpstream(t, func(model string, w http.ResponseWriter) {
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],
+		  "usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":10}}`)
+	})
+
+	cfg := quotaFailoverConfig(mm.server.URL, ds.server.URL)
+	cfg.Routing.AllowPaygFallback = false
+	srv, _ := newServerWithEnv(t, cfg, map[string]string{
+		"GW_KEY": "sk-test", "DS_KEY": "ds-key", "MM_SUB_KEY": "mm-key",
+	})
+
+	rec := postChat(t, srv.Handler(), basicBody, "sk-test", nil)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("状态码 = %d，期望 429；body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "quota_exhausted") {
+		t.Errorf("错误码 = %s", rec.Body.String())
+	}
+	if got := ds.count("model-c"); got != 0 {
+		t.Errorf("按量模型调用数 = %d，期望 0（默认不自动改用按量模型）", got)
 	}
 }
 

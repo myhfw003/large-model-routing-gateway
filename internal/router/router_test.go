@@ -55,6 +55,9 @@ func testConfig() *config.Config {
 			},
 			Fallback:    []string{"MiniMax-M4", "deepseek-v4-pro"},
 			MaxAttempts: 2,
+			// 这套夹具按「允许自动按量兜底」配置，方便验证路由机制本身；
+			// 默认关闭按量兜底的行为由 TestPaygFallback* 单独覆盖。
+			AllowPaygFallback: true,
 		},
 	}
 }
@@ -475,11 +478,72 @@ func TestSubscriptionExhaustedRouteByDefault(t *testing.T) {
 
 	_, err := NewEngine().Decide(simpleRequest(ir.AliasAutoStrong), cfg, nil, denySubscriptionQuota{}, time.Now(), token.EstimateRequest(simpleRequest(ir.AliasAutoStrong)))
 	if err == nil {
-		t.Fatal("默认策略下订阅额度耗尽应没有候选")
+		t.Fatal("订阅额度耗尽且没有别的候选时应报错")
 	}
 	var re *Error
-	if !errors.As(err, &re) || re.Code != CodeNoCandidate {
-		t.Fatalf("错误 = %v，期望 %s", err, CodeNoCandidate)
+	if !errors.As(err, &re) || re.Code != CodeQuotaExhausted {
+		t.Fatalf("错误 = %v，期望 %s", err, CodeQuotaExhausted)
+	}
+}
+
+// TestPaygFallbackDisabledByDefault 验证默认不自动用按量模型。
+//
+// 2026-12-15 实测：MiniMax 的 5 小时窗口一用完，网关就把流量自动切到
+// DeepSeek 的按量端点，十来天花掉七十多元，用户完全不知情。
+func TestPaygFallbackDisabledByDefault(t *testing.T) {
+	cfg := testConfig()
+	cfg.Routing.AllowPaygFallback = false
+	cfg.Routing.OnSubscriptionExhausted = config.SubscriptionExhaustedRoute
+
+	_, err := NewEngine().Decide(simpleRequest(ir.AliasAutoStrong), cfg, nil, denySubscriptionQuota{}, time.Now(), token.EstimateRequest(simpleRequest(ir.AliasAutoStrong)))
+	if err == nil {
+		t.Fatal("默认关闭按量兜底时，订阅额度耗尽不应选到按量模型")
+	}
+	var re *Error
+	if !errors.As(err, &re) || re.Code != CodeQuotaExhausted {
+		t.Fatalf("错误 = %v，期望 %s", err, CodeQuotaExhausted)
+	}
+	if !strings.Contains(re.Message, "allow_payg_fallback") {
+		t.Errorf("错误信息应说明按量兜底已关闭，实际 %s", re.Message)
+	}
+}
+
+// TestPaygFallbackEnabledUsesPaygModel 验证打开开关后恢复「额度用尽自动切按量」。
+func TestPaygFallbackEnabledUsesPaygModel(t *testing.T) {
+	cfg := testConfig()
+	cfg.Routing.AllowPaygFallback = true
+	cfg.Routing.OnSubscriptionExhausted = config.SubscriptionExhaustedRoute
+
+	d, err := NewEngine().Decide(simpleRequest(ir.AliasAutoStrong), cfg, nil, denySubscriptionQuota{}, time.Now(), token.EstimateRequest(simpleRequest(ir.AliasAutoStrong)))
+	if err != nil {
+		t.Fatalf("Decide: %v", err)
+	}
+	if d.Model != "deepseek-v4-pro" {
+		t.Errorf("打开按量兜底后应改选 deepseek-v4-pro，实际 %s（理由：%s）", d.Model, d.Reason)
+	}
+}
+
+// TestFreeModelsNotAffectedByPaygSwitch 验证免费模型池不受开关影响。
+//
+// 免费模型同样没有订阅套餐，但价格在 pricing 里是 0：不花钱的东西不该被拦。
+func TestFreeModelsNotAffectedByPaygSwitch(t *testing.T) {
+	cfg := testConfig()
+	cfg.Routing.AllowPaygFallback = false
+	cfg.Pricing.Models["deepseek-v4-pro"] = config.ModelPricing{
+		Peak: config.Price{}, Off: config.Price{},
+	}
+	cfg.Models = []config.ModelConfig{{
+		ID: "deepseek-v4-pro", Provider: "deepseek", Tier: config.TierStrong,
+		Quality: 0.95, Capabilities: []string{"tools"},
+		ContextLimit: 1_000_000,
+	}}
+
+	d, err := NewEngine().Decide(simpleRequest(ir.AliasAutoStrong), cfg, nil, nil, time.Now(), token.EstimateRequest(simpleRequest(ir.AliasAutoStrong)))
+	if err != nil {
+		t.Fatalf("Decide: %v", err)
+	}
+	if d.Model != "deepseek-v4-pro" {
+		t.Errorf("价格为 0 的模型不该被按量开关拦掉，实际 %s", d.Model)
 	}
 }
 

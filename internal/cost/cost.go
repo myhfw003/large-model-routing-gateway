@@ -209,6 +209,23 @@ func PriceFor(p config.ModelPricing, peak bool) config.Price {
 	return p.Off
 }
 
+// BillablePayg 判断模型是不是「按量计费」模型：没有订阅套餐，且 pricing 里配了非零价格。
+//
+// 没有套餐不等于花钱：免费模型池（如硅基流动的免费模型）同样没有套餐，
+// 只是价格为 0。真正会花钱的是「没有套餐 + 有价格」的那些（DeepSeek API 等）。
+// 自动路由按这个口径判断要不要避开它们（routing.allow_payg_fallback）。
+func BillablePayg(m config.ModelConfig, pricing config.PricingConfig) bool {
+	if m.Plan != "" {
+		return false
+	}
+	p, ok := pricing.Models[m.ID]
+	if !ok {
+		return false
+	}
+	return p.Peak.In != 0 || p.Peak.Out != 0 || p.Peak.CacheHit != 0 ||
+		p.Off.In != 0 || p.Off.Out != 0 || p.Off.CacheHit != 0
+}
+
 // EffectiveCost 计算一次请求的实际成本（元）。
 //
 // 订阅额度内的模型边际成本记为 0，只扣配额窗口（§5.4）。

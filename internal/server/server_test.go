@@ -67,6 +67,10 @@ func testConfig(upstreamURL string) *config.Config {
 			Weights:     config.ScoreWeights{Quality: 0.45, Cost: 0.25, Subscription: 0.20, Latency: 0.07, Risk: 0.03},
 			Fallback:    []string{"model-b"},
 			MaxAttempts: 2,
+			// 夹具里的 model-a / model-b 都是按量计费模型（没有套餐、pricing 非零）。
+			// 这套配置打开按量兜底，方便验证请求生命周期本身；
+			// 默认关闭按量兜底的行为由 TestPaygFallback* 单独覆盖。
+			AllowPaygFallback: true,
 		},
 	}
 }

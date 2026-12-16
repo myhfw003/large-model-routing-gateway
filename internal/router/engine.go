@@ -123,6 +123,7 @@ func (e *Engine) decidePinned(req *ir.Request, cfg *config.Config, h Health, q Q
 		accepted, _ := evaluate(req, cfg, constraints{
 			Tier: m.Tier, MinQuality: 0, EstTokens: est,
 			ExpectedOutput: exp, MaxCost: req.Hints.MaxCost,
+			AllowPayg: cfg.Routing.AllowPaygFallback,
 		}, h, q, schedule, now)
 		if len(accepted) == 0 {
 			return nil, pinError(reason + "；同档位没有可用兜底模型")
@@ -157,6 +158,7 @@ func (e *Engine) decideAuto(req *ir.Request, cfg *config.Config, h Health, q Quo
 	c := constraints{
 		EstTokens: est, ExpectedOutput: exp, MaxCost: req.Hints.MaxCost,
 		PaygFallback: cfg.Routing.OnSubscriptionExhausted == config.SubscriptionExhaustedPayg,
+		AllowPayg:    cfg.Routing.AllowPaygFallback,
 	}
 	// 会话粘性：上一轮用过的模型加一点分，保住上游的前缀缓存（§7）。
 	// 只影响排序，档位与硬过滤照常生效。
@@ -205,13 +207,22 @@ func (e *Engine) decideAuto(req *ir.Request, cfg *config.Config, h Health, q Quo
 
 	accepted, rejected := evaluate(req, cfg, c, h, q, schedule, now)
 	if len(accepted) == 0 {
+		reason := fmt.Sprintf("没有满足约束的候选模型：%s", summarizeRejects(rejected))
+		code := CodeNoCandidate
+		// 候选全被额度闸门挡掉时，报「额度不足」而不是「没有候选」：
+		// 前者是额度问题（客户端该退避），后者是配置问题（退避没用）。
+		if hasQuotaReject(rejected) {
+			code = CodeQuotaExhausted
+			reason = fmt.Sprintf("订阅额度不足，且未开启按量兜底（routing.allow_payg_fallback=false）：%s",
+				summarizeRejects(rejected))
+		}
 		return &Decision{
 			Mode: mode, RequestedModel: req.ClientModel,
 			Complexity: cx.Score, Bucket: cx.Bucket, TaskHint: cx.Task, Features: cx.Features,
-			Reason:          "没有满足约束的候选模型",
+			Reason:          reason,
 			Scores:          append(accepted, rejected...),
 			EstimatedTokens: est,
-		}, newError(CodeNoCandidate, "没有满足约束的候选模型：%s", summarizeRejects(rejected))
+		}, newError(code, "%s", reason)
 	}
 
 	// allAccepted 保留完整候选用于决策日志；accepted 收窄为最终可选的档位。
@@ -331,6 +342,16 @@ func pinError(reason string) *Error {
 	default:
 		return newError(CodeCapabilityMismatch, "%s", reason)
 	}
+}
+
+// hasQuotaReject 判断剔除原因里有没有额度闸门。
+func hasQuotaReject(rejected []ModelScore) bool {
+	for _, r := range rejected {
+		if strings.HasPrefix(r.RejectReason, "额度闸门未通过") {
+			return true
+		}
+	}
+	return false
 }
 
 func summarizeRejects(rejected []ModelScore) string {

@@ -639,6 +639,7 @@ flowchart LR
 4. **订阅额度**：按 §6.2 的闸门预检，`pct_remaining - inflight_pct - safety_pct < est_pct` 即剔除该订阅模型。
 5. **成本预算**：单次 `EstimatedCost > X-GW-Max-Cost` 或日预算耗尽则剔除。
 6. **兜底链同规则**：§5.6 的 fallback 链必须经过同一套 1~5 过滤，C2 任务不得 failover 到 `tier=light` 模型。
+7. **按量计费模型（默认剔除）**：`routing.allow_payg_fallback` 关闭时，「没有订阅套餐、且 `pricing` 里配了非零价格」的模型不参与自动路由（DeepSeek API 这类）。免费模型池同样没有套餐，但价格在 `pricing` 里是 0，不受影响。客户端点名某个模型、全局 pin 到按量模型走的不是自动路由，仍然照用（§6.5）。
 
 **成本优先的档位选择（2026-12-08）**：`mode: complexity` 且分档为 C0/C1 时，先不限定档位取全部候选，再按 tier 分区：light 有可用候选就选 light；light 全部被硬过滤才回退 strong。兜底链按「其余 light → strong」排列，首选失败仍可升档保质量。C2 始终 strong。`X-GW-Quality: high` 与 `auto:strong` 直接强制 strong，不受该规则影响。
 
@@ -865,6 +866,10 @@ return 1
 - `pct_remaining` 低且重置还远时，订阅额度应留给高价值请求：`auto:cheap` 走 light 档（M3.1 Flash，消耗速率约为 M4 的十分之一）；复杂度路由解锁后 C0/C1 也走 light 档。
 - `/admin/quota` 提供手动校准（把 `pct_remaining` 设为控制台读数）与冷却清除，写回 Redis 并记审计日志。
 - **同模型按量 Key 切换（已实现，2026-12-08）**：`routing.on_subscription_exhausted: payg` 时，额度闸门拒绝的订阅模型不会被硬过滤，而是带 `payg` 标记保留在候选集（不享受订阅加权、效用按按量成本计算）；执行层跳过订阅预扣，改用该厂商 `payg_key_env` 的 Key，成本按 `pricing` 下的按量价格计入决策日志与成本指标。默认值 `route` 保持原行为（改选其他模型）。启用 payg 时启动校验要求每个订阅模型的厂商都配置 `payg_key_env`、且模型有按量价格；固定模型仍按 `pin.on_quota_exhausted` 处理，不参与 payg。
+
+**默认不自动用按量模型（2026-12-16，`routing.allow_payg_fallback`）**：默认关闭。额度用尽时网关直接返回「订阅额度不足」，不自动改选 DeepSeek 这类按量端点；`on_subscription_exhausted: payg`（同模型改用按量 Key）同样属于自动花钱，一并关闭。上游回 2056（Token Plan 用量上限）时，客户端拿到的也是 `insufficient_quota`（429），而不是笼统的「上游限流」——按量兜底关着时，再重试也只是再撞一次同样的额度墙。
+
+> **为什么默认关闭**：2026-12-16 排查 DeepSeek 扣费时发现，MiniMax 的 5 小时窗口一用完，网关就把流量自动切到 DeepSeek 的按量端点——决策日志里 211 实例 12-08 到 12-14 有 1422 次 DeepSeek 调用、约 54 元，247 实例 12-11 到 12-16 有 464 次、约 22 元，全部是额度闸门硬过滤掉订阅模型后的自动改选，用户完全不知情。开关打开即恢复旧行为。
 
 **2026-12-15 补充（额度耗尽链路的实现细节）**：
 
@@ -1168,6 +1173,9 @@ routing:
     bonus: 0.02                                # 效用加成；只影响排序，档位与硬过滤照常生效
     ttl: 30m
   on_subscription_exhausted: route            # route（改选其他模型，默认）| payg（同模型改用按量 Key，§6.5）
+  allow_payg_fallback: false                 # 订阅额度用尽时是否自动改用按量计费模型（DeepSeek API 等）。
+                                            # 默认关闭：直接返回「订阅额度不足」，不自动花钱；
+                                            # 客户端点名某个按量模型不受影响（§6.5）
 
 cache:
   l1_exact: { enabled: true, ttl: 24h }

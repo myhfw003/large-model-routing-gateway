@@ -324,6 +324,16 @@ type RoutingConfig struct {
 	// OnSubscriptionExhausted 是订阅额度不可用时的策略（§6.5）：
 	// route（默认，硬过滤掉订阅模型、改选其他模型）| payg（同模型改用按量 Key）。
 	OnSubscriptionExhausted string `yaml:"on_subscription_exhausted"`
+	// AllowPaygFallback 控制自动路由能不能用按量计费的模型（DeepSeek API 等）。
+	//
+	// 默认关闭：订阅额度不可用时直接返回「订阅额度不足」，不自动改用按量模型花钱。
+	// 2026-12-15 实测：额度用尽后网关把流量自动切到 DeepSeek 按量端点，
+	// 十来天就花掉七十多元，而这类切换用户完全不知情。
+	//
+	// 关掉时按量兜底整体关闭，包括 on_subscription_exhausted=payg
+	// （同模型改用按量 Key）也算自动花钱。客户端点名某个按量模型、
+	// 或全局 pin 到按量模型不受影响——那是显式意图。
+	AllowPaygFallback bool `yaml:"allow_payg_fallback"`
 }
 
 // StickyConfig 是会话粘性的参数。

@@ -275,9 +275,14 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Reques
 	if resp == nil {
 		s.logFailure(r, req, decision, started, attempts, lastErr, attemptErrs...)
 		switch {
-		case isQuotaDenied(lastErr):
+		case isQuotaDenied(lastErr), provider.IsQuotaExhausted(lastErr):
 			// 额度明细（剩余百分比、在途占比）只进决策日志：
 			// 客户端拿到的只要知道「额度不足」即可。
+			//
+			// 上游回 2056（Token Plan 用量上限）同样归到这里：那是订阅额度耗尽，
+			// 客户端该退避到窗口重置，而不是马上重试。
+			// 没开按量兜底时这条尤其重要——按量端点不会被选中，
+			// 再重试也只是再撞一次同样的额度墙。
 			writeErrorFor(w, req.Protocol, http.StatusTooManyRequests, "insufficient_quota",
 				"订阅额度不足，请稍后重试", router.CodeQuotaExhausted)
 		case isBreakerOpen(lastErr):
@@ -409,9 +414,14 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 	if ch == nil {
 		s.logFailure(r, req, decision, started, attempts, lastErr, attemptErrs...)
 		switch {
-		case isQuotaDenied(lastErr):
+		case isQuotaDenied(lastErr), provider.IsQuotaExhausted(lastErr):
 			// 额度明细（剩余百分比、在途占比）只进决策日志：
 			// 客户端拿到的只要知道「额度不足」即可。
+			//
+			// 上游回 2056（Token Plan 用量上限）同样归到这里：那是订阅额度耗尽，
+			// 客户端该退避到窗口重置，而不是马上重试。
+			// 没开按量兜底时这条尤其重要——按量端点不会被选中，
+			// 再重试也只是再撞一次同样的额度墙。
 			writeErrorFor(w, req.Protocol, http.StatusTooManyRequests, "insufficient_quota",
 				"订阅额度不足，请稍后重试", router.CodeQuotaExhausted)
 		case isBreakerOpen(lastErr):
@@ -643,6 +653,11 @@ func attemptModels(cfg *config.Config, decision *router.Decision) []attempt {
 			continue
 		}
 		seen[m.Ref()] = true
+		// 自动兜底不走按量计费的模型：订阅额度用尽时不该自动花钱（§6.5）。
+		// 第一跳不受限——客户端点名或全局 pin 到按量模型是显式意图。
+		if i > 0 && cost.BillablePayg(m, cfg.Pricing) && !cfg.Routing.AllowPaygFallback {
+			continue
+		}
 		out = append(out, attempt{model: m, payg: i == 0 && decision.Payg})
 	}
 	return out
