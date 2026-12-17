@@ -151,7 +151,7 @@ models:                       # quality 全部是占位值，没有测量依据�
     tier: strong
     plan: minimax_tokenplan_max   # 消耗「通用」5 小时窗口；周额度无限制
     quality: 0.92             # 占位
-    capabilities: [reasoning, code, tools, json]   # 是否支持 vision 待核实
+    capabilities: [reasoning, code, tools, json, vision]   # 2026-12-17 实测：支持图片输入
     context_limit: 1000000    # 用户确认：1M
     max_output: 262144        # 第三方目录口径，待核实
   - id: MiniMax-M3.1-Flash
@@ -159,7 +159,7 @@ models:                       # quality 全部是占位值，没有测量依据�
     tier: light
     plan: minimax_tokenplan_max   # 同上；消耗速率约为 M4 的十分之一
     quality: 0.78             # 占位
-    capabilities: [tools, json]
+    capabilities: [tools, json, vision]
     context_limit: 1000000    # 待核实
   - id: deepseek-v4-pro
     provider: deepseek

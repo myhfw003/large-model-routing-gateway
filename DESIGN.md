@@ -639,6 +639,8 @@ flowchart LR
 4. **订阅额度**：按 §6.2 的闸门预检，`pct_remaining - inflight_pct - safety_pct < est_pct` 即剔除该订阅模型。
 5. **成本预算**：单次 `EstimatedCost > X-GW-Max-Cost` 或日预算耗尽则剔除。
 6. **兜底链同规则**：§5.6 的 fallback 链必须经过同一套 1~5 过滤，C2 任务不得 failover 到 `tier=light` 模型。
+> **能力声明必须实测确认（2026-12-17）**：`capabilities` 里有没有 `vision`，直接决定带图请求会不会落到按量模型。MiniMax-M3.1-Flash 与 MiniMax-M4 实测都接受 `image_url` 输入并能正确描述图片内容，但配置里一直没声明 `vision`（示例配置上还留着「是否支持 vision 待核实」），于是带图请求被硬过滤到唯一声明了 vision 的 deepseek-flash——也就是每次都在为订阅模型本可以做的事付按量的钱。**配置里的能力声明要拿真实请求验过**：一次失败的下标不足以定性，先确认请求本身是否合法（例如 1×1 的 PNG 会被上游以 `invalid params` 拒掉，那是图片本身的问题，不是能力问题）。
+
 7. **按量计费模型（默认剔除）**：`routing.allow_payg_fallback` 关闭时，「没有订阅套餐、且 `pricing` 里配了非零价格」的模型不参与自动路由（DeepSeek API 这类）。免费模型池同样没有套餐，但价格在 `pricing` 里是 0，不受影响。客户端点名某个模型、全局 pin 到按量模型走的不是自动路由，仍然照用（§6.5）。
 
 **成本优先的档位选择（2026-12-08）**：`mode: complexity` 且分档为 C0/C1 时，先不限定档位取全部候选，再按 tier 分区：light 有可用候选就选 light；light 全部被硬过滤才回退 strong。兜底链按「其余 light → strong」排列，首选失败仍可升档保质量。C2 始终 strong。`X-GW-Quality: high` 与 `auto:strong` 直接强制 strong，不受该规则影响。
@@ -1127,7 +1129,7 @@ models:                       # quality 全部是占位值，没有测量依据�
     tier: strong
     plan: minimax_tokenplan_max   # 消耗「通用」5 小时窗口；周额度无限制
     quality: 0.92             # 占位
-    capabilities: [reasoning, code, tools, json]   # 是否支持 vision 待核实
+    capabilities: [reasoning, code, tools, json, vision]   # 2026-12-17 实测：支持图片输入
     context_limit: 1000000    # 用户确认：1M
     max_output: 262144        # 第三方目录口径，待核实
   - id: MiniMax-M3.1-Flash
@@ -1135,7 +1137,7 @@ models:                       # quality 全部是占位值，没有测量依据�
     tier: light
     plan: minimax_tokenplan_max   # 同上；消耗速率约为 M4 的十分之一
     quality: 0.78             # 占位
-    capabilities: [tools, json]
+    capabilities: [tools, json, vision]
     context_limit: 1000000    # 待核实
   - id: deepseek-v4-pro
     provider: deepseek

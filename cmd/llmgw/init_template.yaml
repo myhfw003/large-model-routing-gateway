@@ -175,7 +175,7 @@ pricing:                     # 单位：元/百万 token；订阅套餐内模型
     tier: strong
 {{if ne .MiniMaxMode "payg"}}    plan: minimax_tokenplan_max
 {{end}}    quality: 0.92
-    capabilities: [reasoning, code, tools, json]
+    capabilities: [reasoning, code, tools, json, vision]
     context_limit: 1000000
     max_output: 262144
   - id: MiniMax-M3.1-Flash
@@ -183,7 +183,7 @@ pricing:                     # 单位：元/百万 token；订阅套餐内模型
     tier: light
 {{if ne .MiniMaxMode "payg"}}    plan: minimax_tokenplan_max
 {{end}}    quality: 0.78
-    capabilities: [tools, json]
+    capabilities: [tools, json, vision]
     context_limit: 1000000
 {{end}}{{if .Custom}}  - id: "{{.CustomModel}}"
     provider: {{.CustomName}}
