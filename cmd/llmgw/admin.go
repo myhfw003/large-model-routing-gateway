@@ -548,6 +548,17 @@ func cmdPayg(args []string) error {
 	return &exitError{Code: 1, Msg: "用法: llmgw payg on [时长] | off | status"}
 }
 
+// humanDuration 把时长说成人话：2 小时 5 分 / 30 分钟 / 不到 1 分钟。
+func humanDuration(d time.Duration) string {
+	if d < time.Minute {
+		return "不到 1 分钟"
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("%d 分钟", int(d.Minutes()))
+	}
+	return fmt.Sprintf("%d 小时 %d 分", int(d.Hours()), int(d.Minutes())%60)
+}
+
 // printPaygStatus 打印临时按量兜底开关的状态。
 func printPaygStatus(data []byte) {
 	var st struct {
@@ -569,7 +580,7 @@ func printPaygStatus(data []byte) {
 		return
 	}
 	fmt.Printf("按量兜底：已放行，剩余 %s（%s 到期）\n",
-		time.Duration(st.RemainingSecond)*time.Second, st.Until)
+		humanDuration(time.Duration(st.RemainingSecond)*time.Second), st.Until)
 }
 
 func cmdQuota(args []string) error {

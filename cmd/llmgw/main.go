@@ -87,7 +87,7 @@ func run(args []string) error {
 		return nil
 	case "doctor":
 		return cmdDoctor(args[1:])
-	case "status", "config", "model", "quota", "agent", "decision", "usage", "key":
+	case "status", "config", "model", "quota", "agent", "decision", "usage", "key", "payg":
 		return cmdAdmin(args)
 	case "-h", "--help", "help":
 		usage()
