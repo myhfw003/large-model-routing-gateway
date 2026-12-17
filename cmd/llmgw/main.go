@@ -291,7 +291,7 @@ func cmdServe(args []string) error {
 	uiEnabled := cfg.UI.UIEnabled()
 	var token string
 	if adminEnabled || uiEnabled {
-		t, terr := ensureAdminToken(cfg.Admin.TokenEnv, cfg.Admin.TokenFile)
+		t, terr := ensureAdminToken(cfg.Admin.TokenEnv, cfg.Admin.TokenFile, cfg.Admin.TokenSharedMode())
 		if terr != nil {
 			log.Printf("管理令牌不可用：%v（管理 API 与看板均不启动）", terr)
 		} else {

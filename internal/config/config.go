@@ -94,10 +94,22 @@ type APIKey struct {
 
 // AdminConfig 是管理面的监听与持久化参数（§10）。
 type AdminConfig struct {
-	Enabled          *bool  `yaml:"enabled"` // 省略视为启用；token 未设置且无法生成时仍不会启动
-	Addr             string `yaml:"addr"`
-	TokenEnv         string `yaml:"token_env"`
-	TokenFile        string `yaml:"token_file"` // 未通过 TokenEnv 提供时，serve 自动生成并落盘到此文件
+	Enabled   *bool  `yaml:"enabled"` // 省略视为启用；token 未设置且无法生成时仍不会启动
+	Addr      string `yaml:"addr"`
+	TokenEnv  string `yaml:"token_env"`
+	TokenFile string `yaml:"token_file"` // 未通过 TokenEnv 提供时，serve 自动生成并落盘到此文件
+	// TokenShared 决定 token 文件是否对所有本地用户可读。
+	//
+	// 默认共享（true）：网关是机器级服务，本机任何用户都应当能用 llmgw 命令
+	// 管理它（`llmgw payg on`、`llmgw config set` …），不必 sudo。
+	// token 文件 0644、所在目录 0755。
+	//
+	// 置 false 恢复私有模式：token 文件 0600、目录 0700，只有 root 与服务用户
+	// 能读，其他用户要用 CLI 得自己复制一份或设置 GW_ADMIN_TOKEN。
+	//
+	// 注意：共享模式下，本机任何用户都能拿到管理权限（改配置、开关模型、
+	// 读决策日志）。共享机器上要收紧就把它关掉。
+	TokenShared      *bool  `yaml:"token_shared"`
 	OverridesFile    string `yaml:"overrides_file"`
 	AuditLog         string `yaml:"audit_log"`
 	MaxBodyBytes     int64  `yaml:"max_body_bytes"`
@@ -106,6 +118,9 @@ type AdminConfig struct {
 
 // AdminEnabled 判断管理面是否显式启用（默认启用）。
 func (a AdminConfig) AdminEnabled() bool { return a.Enabled == nil || *a.Enabled }
+
+// TokenSharedMode 判断 token 文件是否对所有本地用户可读（默认共享）。
+func (a AdminConfig) TokenSharedMode() bool { return a.TokenShared == nil || *a.TokenShared }
 
 // UIConfig 是 Web 看板的监听与鉴权参数。
 //

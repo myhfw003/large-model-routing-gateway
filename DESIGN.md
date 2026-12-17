@@ -1005,6 +1005,8 @@ admin:                       # 管理面：CLI 与 loopback 管理 API，见 §1
   addr: "127.0.0.1:10008"     # 必须回环；不要暴露到 0.0.0.0
   token_env: GW_ADMIN_TOKEN  # 未设置时读 token_file，仍无则 serve 自动生成并落盘
   token_file: "~/.llmgw/admin-token"
+  token_shared: true          # 令牌文件对所有本地用户可读（默认）：本机任何用户都能用 llmgw 命令
+                              # 置 false 收紧为 0600/0700，此时其他用户需自己复制令牌或设 GW_ADMIN_TOKEN
   overrides_file: "data/overrides.yaml"   # CLI config set 的持久化覆盖
   audit_log: "logs/admin-audit.jsonl"
   max_body_bytes: 1048576
@@ -1262,6 +1264,8 @@ telemetry:
 | `llmgw payg off` | 关闭临时按量兜底 |
 | `llmgw payg status` | 查看临时按量兜底状态与剩余时长 |
 
+**CLI 的认证**：`llmgw` 命令连的是 loopback 上的管理 API，认证用 `admin.token_file` 里的令牌。令牌文件默认对所有本地用户可读（`admin.token_shared: true`），因此本机任何用户、任何目录执行 `llmgw status` / `llmgw payg on` 都不需要 sudo；令牌读不到时按 `环境变量 GW_ADMIN_TOKEN → 配置里的 token_file → 用户级 ~/.llmgw/admin-token` 的顺序回退。
+
 > `config set` 的 `<path>` 用点号路径（如 `routing.alpha`、`routing.pin.model`、`cache.l1_exact.enabled`）；`<value>` 按 YAML 标量/flow 解析。数组与多行结构建议用 `--base` 编辑基线文件，避免命令行转义问题。模型启停与 pin 有专用子命令，不需要手写路径。
 
 ### 10.3 配置分层与持久化
@@ -1463,6 +1467,7 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 - **原子性**：Reserve / Settle / Release 由 Lua 保证；`reserveToken` 带 TTL 自动回收，防止进程崩溃后额度永久占用；多 Agent 并发预扣不得超发。
 - **多 Agent 隔离**：缓存 key 与 Responses 会话 key 含 `clientID` 并校验归属；每连接独立 `http.Flusher` 与缓冲；不设全局写超时；路由引擎为无状态纯函数；配置用 `atomic.Pointer[Config]` 整体替换（§4.14）。
 - **管理面**：admin listener 只绑回环；admin token 常量时间比较；未设 token 不启动管理 API；变更先全量校验再原子落盘与替换；CLI 不打印密钥值；所有写操作落审计日志（§10）。
+- **管理令牌对本地用户可读（2026-12-17）**：网关是机器级服务，本机任何用户都应当能用 `llmgw` 命令管理它（不必 sudo）。令牌文件默认 0644、所在目录 0755；`admin.token_shared: false` 收回为 0600/0700。共享意味着本机任何用户都拿到了管理权限（改配置、开关模型、读决策日志），共享机器上要收紧就关掉它。
 - **固定模型**：pin 不绕过能力校验；`X-GW-Model` 不进上游请求；pin 在额度不足 / 熔断时的行为必须明确（默认 fail，不静默切模型）；`provider/model` 解析失败返回 400 而非悄悄回落（§5.7）。
 - **安全**：密钥只从环境变量读，配置仅存变量名；日志脱敏，不记录完整 prompt 与密钥；错误响应不泄露上游返回体；虚拟 Key 存哈希比对。
 - **验证**：`go test -race ./...` 必跑；`go vet` / `gofmt` / `golangci-lint` 纳入 CI。

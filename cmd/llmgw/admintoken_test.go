@@ -11,7 +11,7 @@ func TestEnsureAdminTokenGeneratesAndPersists(t *testing.T) {
 	t.Setenv("GW_ADMIN_TOKEN", "")
 	tokenFile := filepath.Join(t.TempDir(), "admin-token")
 
-	token, err := ensureAdminToken("GW_ADMIN_TOKEN", tokenFile)
+	token, err := ensureAdminToken("GW_ADMIN_TOKEN", tokenFile, false)
 	if err != nil {
 		t.Fatalf("ensureAdminToken: %v", err)
 	}
@@ -28,7 +28,7 @@ func TestEnsureAdminTokenGeneratesAndPersists(t *testing.T) {
 	}
 
 	// 二次调用应复用已落盘的 token，而不是重新生成。
-	again, err := ensureAdminToken("GW_ADMIN_TOKEN", tokenFile)
+	again, err := ensureAdminToken("GW_ADMIN_TOKEN", tokenFile, false)
 	if err != nil {
 		t.Fatalf("二次 ensureAdminToken: %v", err)
 	}
@@ -41,7 +41,7 @@ func TestEnsureAdminTokenPrefersEnv(t *testing.T) {
 	t.Setenv("GW_ADMIN_TOKEN", "env-token")
 	tokenFile := filepath.Join(t.TempDir(), "admin-token")
 
-	token, err := ensureAdminToken("GW_ADMIN_TOKEN", tokenFile)
+	token, err := ensureAdminToken("GW_ADMIN_TOKEN", tokenFile, false)
 	if err != nil {
 		t.Fatalf("ensureAdminToken: %v", err)
 	}
@@ -61,7 +61,7 @@ func TestEnsureAdminTokenPrefersEnv(t *testing.T) {
 func TestReadAdminTokenFromFile(t *testing.T) {
 	t.Setenv("GW_ADMIN_TOKEN", "")
 	tokenFile := filepath.Join(t.TempDir(), "admin-token")
-	if err := persistAdminToken(tokenFile, "file-token"); err != nil {
+	if err := persistAdminToken(tokenFile, "file-token", false); err != nil {
 		t.Fatalf("persistAdminToken: %v", err)
 	}
 
@@ -77,7 +77,7 @@ func TestReadAdminTokenFromFile(t *testing.T) {
 func TestReadAdminTokenPrefersEnv(t *testing.T) {
 	t.Setenv("GW_ADMIN_TOKEN", "env-token")
 	tokenFile := filepath.Join(t.TempDir(), "admin-token")
-	if err := persistAdminToken(tokenFile, "file-token"); err != nil {
+	if err := persistAdminToken(tokenFile, "file-token", false); err != nil {
 		t.Fatalf("persistAdminToken: %v", err)
 	}
 
@@ -141,5 +141,64 @@ func TestReadAdminTokenFallsBackToUserFile(t *testing.T) {
 	}
 	if token != "user-token" {
 		t.Fatalf("token = %q，期望 user-token", token)
+	}
+}
+
+// TestEnsureAdminTokenSharedMode 验证共享模式下的权限。
+//
+// 网关是机器级服务，本机任何用户都应当能用 llmgw 命令管理它，
+// 不必 sudo：token 文件 0644、所在目录 0755。
+func TestEnsureAdminTokenSharedMode(t *testing.T) {
+	t.Setenv("GW_ADMIN_TOKEN", "")
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "admin-token")
+
+	if _, err := ensureAdminToken("GW_ADMIN_TOKEN", tokenFile, true); err != nil {
+		t.Fatalf("ensureAdminToken: %v", err)
+	}
+	info, err := os.Stat(tokenFile)
+	if err != nil {
+		t.Fatalf("token 文件未落盘: %v", err)
+	}
+	if info.Mode().Perm() != 0o644 {
+		t.Errorf("共享模式 token 文件权限 = %o，期望 0644", info.Mode().Perm())
+	}
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("token 目录: %v", err)
+	}
+	if dirInfo.Mode().Perm() != 0o755 {
+		t.Errorf("共享模式 token 目录权限 = %o，期望 0755", dirInfo.Mode().Perm())
+	}
+}
+
+// TestEnsureAdminTokenModeFollowsConfig 验证改了配置重启后权限会被校正。
+func TestEnsureAdminTokenModeFollowsConfig(t *testing.T) {
+	t.Setenv("GW_ADMIN_TOKEN", "")
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "admin-token")
+
+	// 先按私有模式生成。
+	if _, err := ensureAdminToken("GW_ADMIN_TOKEN", tokenFile, false); err != nil {
+		t.Fatalf("ensureAdminToken: %v", err)
+	}
+	// 再按共享模式启动：权限应被校正，token 不变。
+	token, err := ensureAdminToken("GW_ADMIN_TOKEN", tokenFile, true)
+	if err != nil {
+		t.Fatalf("ensureAdminToken: %v", err)
+	}
+	info, err := os.Stat(tokenFile)
+	if err != nil {
+		t.Fatalf("token 文件: %v", err)
+	}
+	if info.Mode().Perm() != 0o644 {
+		t.Errorf("权限未被校正 = %o，期望 0644", info.Mode().Perm())
+	}
+	again, err := ensureAdminToken("GW_ADMIN_TOKEN", tokenFile, true)
+	if err != nil {
+		t.Fatalf("ensureAdminToken: %v", err)
+	}
+	if again != token {
+		t.Errorf("token 变了：%q != %q", again, token)
 	}
 }

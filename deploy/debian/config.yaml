@@ -39,6 +39,8 @@ admin:
   addr: "127.0.0.1:10008"      # 必须回环；配置校验会拒绝非回环地址（§9 admin.addr）
   token_env: GW_ADMIN_TOKEN    # 由 systemd 从 /etc/llmgw/llmgw.env 注入
   token_file: "/var/lib/llmgw/admin-token"
+  token_shared: true           # 令牌文件对所有本地用户可读：本机任何用户都能用 llmgw 命令，不必 sudo
+                              # 置 false 收紧为 0600/0700（只有 root 与服务用户能读）
   overrides_file: "/var/lib/llmgw/overrides.yaml"   # CLI config set 的持久化覆盖
   audit_log: "/var/log/llmgw/admin-audit.jsonl"
   max_body_bytes: 1048576

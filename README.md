@@ -258,6 +258,11 @@ llmgw payg off                    # 关回去
 命令行需要管理令牌，来源依次是：环境变量 `GW_ADMIN_TOKEN` → `/etc/llmgw/config.yaml`
 里配置的 token 文件 → 用户级的 `~/.llmgw/admin-token`。
 
+令牌文件默认对**所有本地用户可读**（文件 0644、目录 0755）：网关是机器级服务，
+本机任何用户、任何目录执行 `llmgw status`、`llmgw payg on` 都不需要 sudo。
+要收回这个权限，把配置里的 `admin.token_shared` 改成 `false` 再重启，
+令牌文件会变回 0600、目录 0700。
+
 **补丁（patches）**：`llmgw model disable/enable/pin`、给 Agent 或虚拟 Key 设 pin
 这类「只改一项」的操作，写进覆盖文件的 `patches` 段（`model_patches` /
 `agent_patches` / `key_patches`），而不是把整个 `models` 数组抄进覆盖文件。

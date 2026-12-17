@@ -83,12 +83,26 @@ func loadAdminTokenFile(path string) (string, bool, error) {
 	return token, true, nil
 }
 
-// persistAdminToken 以 0600 权限原子写入 token 文件（先写临时文件再 rename）。
-func persistAdminToken(path, token string) error {
+// tokenFileMode 返回 token 文件与所在目录的权限。
+//
+// shared=true（默认）：文件 0644、目录 0755 —— 本机任何用户都能用 llmgw 命令。
+// shared=false：文件 0600、目录 0700 —— 只有 root 与服务用户能读。
+func tokenFileMode(shared bool) (dirMode, fileMode os.FileMode) {
+	if shared {
+		return 0o755, 0o644
+	}
+	return 0o700, 0o600
+}
+
+// persistAdminToken 以指定权限原子写入 token 文件（先写临时文件再 rename）。
+func persistAdminToken(path, token string, shared bool) error {
+	dirMode, fileMode := tokenFileMode(shared)
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(dir, dirMode); err != nil {
 		return err
 	}
+	// MkdirAll 不会改已存在目录的权限，这里补一次。
+	_ = os.Chmod(dir, dirMode)
 	tmp, err := os.CreateTemp(dir, ".admin-token-*")
 	if err != nil {
 		return err
@@ -100,7 +114,7 @@ func persistAdminToken(path, token string) error {
 		_ = tmp.Close()
 		return err
 	}
-	if err := tmp.Chmod(0o600); err != nil {
+	if err := tmp.Chmod(fileMode); err != nil {
 		_ = tmp.Close()
 		return err
 	}
@@ -112,34 +126,57 @@ func persistAdminToken(path, token string) error {
 
 // ensureAdminToken 解析 serve 侧管理 token，优先级：环境变量 > token 文件 > 生成并落盘。
 // 环境变量命中时也会尽力镜像到 token 文件，保证「任意目录执行 CLI」时读到同一个 token。
-func ensureAdminToken(envName, tokenFile string) (string, error) {
+//
+// shared 决定 token 文件的权限（见 tokenFileMode）。
+func ensureAdminToken(envName, tokenFile string, shared bool) (string, error) {
 	tokenFile = expandHome(tokenFile)
 	if t := os.Getenv(envName); t != "" {
-		mirrorAdminToken(envName, tokenFile, t)
+		mirrorAdminToken(envName, tokenFile, t, shared)
+		ensureAdminTokenMode(tokenFile, shared)
 		return t, nil
 	}
 	if token, ok, err := loadAdminTokenFile(tokenFile); err != nil {
 		return "", fmt.Errorf("读取 %s: %w", tokenFile, err)
 	} else if ok {
+		// 文件已存在：按当前配置校正权限，改了 token_shared 后重启即生效。
+		ensureAdminTokenMode(tokenFile, shared)
 		return token, nil
 	}
 	token, err := generateAdminToken()
 	if err != nil {
 		return "", fmt.Errorf("生成随机 token: %w", err)
 	}
-	if err := persistAdminToken(tokenFile, token); err != nil {
+	if err := persistAdminToken(tokenFile, token, shared); err != nil {
 		return "", fmt.Errorf("写入 %s: %w", tokenFile, err)
 	}
 	return token, nil
 }
 
+// ensureAdminTokenMode 把 token 文件与所在目录的权限调整到配置要求的状态。
+//
+// 只调整权限，不动内容；失败只记日志——权限不对顶多让部分用户用不了 CLI，
+// 不该拦住网关启动。
+func ensureAdminTokenMode(path string, shared bool) {
+	dirMode, fileMode := tokenFileMode(shared)
+	dir := filepath.Dir(path)
+	if err := os.Chmod(dir, dirMode); err != nil {
+		log.Printf("告警: 调整 %s 权限失败: %v", dir, err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		return
+	}
+	if err := os.Chmod(path, fileMode); err != nil {
+		log.Printf("告警: 调整 %s 权限失败: %v", path, err)
+	}
+}
+
 // mirrorAdminToken 若文件缺失或内容不一致，则把 env 命中到的 token 镜像到 token 文件。
 // 镜像失败不影响启动（env token 仍然有效），仅记日志。
-func mirrorAdminToken(envName, tokenFile, token string) {
+func mirrorAdminToken(envName, tokenFile, token string, shared bool) {
 	if existing, ok, err := loadAdminTokenFile(tokenFile); err == nil && ok && existing == token {
 		return
 	}
-	if err := persistAdminToken(tokenFile, token); err != nil {
+	if err := persistAdminToken(tokenFile, token, shared); err != nil {
 		log.Printf("告警: 无法把 %s 镜像到 %s: %v（CLI 在未设置该环境变量的 shell 中将无法自动读 token）", envName, tokenFile, err)
 	}
 }
@@ -167,8 +204,11 @@ func readAdminToken(envName, tokenFile string) (string, error) {
 	}
 	if firstErr != nil {
 		return "", &exitError{Code: 3, Msg: fmt.Sprintf(
-			"读取管理 token 文件 %s: %v（也找不到 %s；可设置环境变量 %s）",
-			tokenFile, firstErr, config.DefaultAdminTokenFile(), envName)}
+			"读取管理 token 文件 %s: %v（也找不到 %s）\n"+
+				"修法：sudo cp %s %s 后重试，或 export %s=<token>；\n"+
+				"也可以把 admin.token_shared 设为 true 让本机任何用户都能用 llmgw 命令。",
+			tokenFile, firstErr, config.DefaultAdminTokenFile(),
+			tokenFile, config.DefaultAdminTokenFile(), envName)}
 	}
 	return "", &exitError{Code: 3, Msg: fmt.Sprintf(
 		"环境变量 %s 未设置，且 %s 不存在（请先启动 llmgw serve 自动生成，或手动设置 %s）",

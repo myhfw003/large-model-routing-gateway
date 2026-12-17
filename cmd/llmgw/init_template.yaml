@@ -19,6 +19,8 @@ admin:
   enabled: true
   addr: "{{.AdminAddr}}"      # 必须回环；不要暴露到 0.0.0.0
   token_env: GW_ADMIN_TOKEN    # 未设置时管理 API 不启动（fail-safe）
+  # 令牌文件是否对所有本地用户可读（默认是）：本机任何用户都能用 llmgw 命令
+  token_shared: true
   overrides_file: "data/overrides.yaml"
   audit_log: "logs/admin-audit.jsonl"
   max_body_bytes: 1048576

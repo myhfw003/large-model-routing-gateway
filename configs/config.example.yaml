@@ -25,6 +25,10 @@ admin:                       # 管理面：CLI 与 loopback 管理 API，见 §1
   addr: "127.0.0.1:10008"     # 必须回环；不要暴露到 0.0.0.0
   token_env: GW_ADMIN_TOKEN  # 未设置时自动生成并落盘到 token_file
   token_file: "~/.llmgw/admin-token"  # 默认用户级目录，任意 cwd 下 CLI 均可读取
+  # token_shared：令牌文件是否对所有本地用户可读（默认是）。
+  # 网关是机器级服务，本机任何用户都应当能用 llmgw 命令管理它，不必 sudo。
+  # 置 false 收紧：令牌文件 0600、目录 0700，只有 root 与服务用户能读。
+  token_shared: true
   overrides_file: "data/overrides.yaml"   # CLI config set 的持久化覆盖
   audit_log: "logs/admin-audit.jsonl"
   max_body_bytes: 1048576

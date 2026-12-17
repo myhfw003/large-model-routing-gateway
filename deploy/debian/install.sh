@@ -204,10 +204,19 @@ $(grep -E '^(GATEWAY_API_KEY|GW_KEY_[A-Z0-9_]+)=' "${ENV_FILE}" | sed 's/^/  /')
 
 管理令牌（CLI 与看板登录用）：
 
-  export GW_ADMIN_TOKEN=\$(sudo grep '^GW_ADMIN_TOKEN=' ${ENV_FILE} | cut -d= -f2)
+  ${STATE_DIR}/admin-token      本机任何用户都能读，CLI 直接用它认证
 
-CLI 只有在设置了 GW_ADMIN_TOKEN 或环境里有 configs/config.yaml 时才知道连哪个管理地址，
-默认就是 127.0.0.1:10008，所以在任意目录执行都没问题。
+  llmgw status                 任意用户、任意目录执行都行，不需要 sudo
+  llmgw payg on                临时放行按量模型（MiniMax 额度用尽时用 DeepSeek 顶上）
+  llmgw quota status            看订阅额度余量
+
+CLI 从 ${STATE_DIR}/admin-token 读令牌，连的是 127.0.0.1:10008（只绑回环），
+所以任意目录执行都没问题，也不需要 sudo。
+
+要收回「本机任何用户都能用」这个权限，把配置里的 admin.token_shared 改成 false
+再重启：令牌文件会变回 0600、状态目录 0700，那时只有 root 能直接读令牌，
+其他用户需要 sudo cp ${STATE_DIR}/admin-token ~/.llmgw/admin-token 自己复制一份，
+或者 export GW_ADMIN_TOKEN=<token>。
 
 更新版本：
 
