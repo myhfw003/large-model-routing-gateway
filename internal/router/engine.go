@@ -120,11 +120,17 @@ func (e *Engine) decidePinned(req *ir.Request, cfg *config.Config, h Health, q Q
 		}
 
 		// 同档位兜底链，仍走 §5.3 硬过滤。
-		accepted, _ := evaluate(req, cfg, constraints{
+		// 与自动路由同样两遍：订阅模型都接不了时才考虑按量模型。
+		fallbackConstraints := constraints{
 			Tier: m.Tier, MinQuality: 0, EstTokens: est,
 			ExpectedOutput: exp, MaxCost: req.Hints.MaxCost,
 			AllowPayg: cfg.Routing.AllowPaygFallback,
-		}, h, q, schedule, now)
+		}
+		accepted, _ := evaluate(req, cfg, fallbackConstraints, h, q, schedule, now)
+		if len(accepted) == 0 && paygAllowed(cfg, req) {
+			fallbackConstraints.AllowPayg = true
+			accepted, _ = evaluate(req, cfg, fallbackConstraints, h, q, schedule, now)
+		}
 		if len(accepted) == 0 {
 			return nil, pinError(reason + "；同档位没有可用兜底模型")
 		}
@@ -206,6 +212,20 @@ func (e *Engine) decideAuto(req *ir.Request, cfg *config.Config, h Health, q Quo
 	}
 
 	accepted, rejected := evaluate(req, cfg, c, h, q, schedule, now)
+	// 两遍评估：先只看订阅模型与免费模型，一个都接不了（额度用尽、能力不够、
+	// 质量不达标）时，允许按量兜底才把按量模型放进来再算一遍。
+	//
+	// 这样「允许按量」不会在额度充足时花钱：订阅模型能接的请求，按量模型
+	// 根本不进候选集（§6.5）。
+	if len(accepted) == 0 && paygAllowed(cfg, req) {
+		cPayg := c
+		cPayg.AllowPayg = true
+		acceptedPayg, rejectedPayg := evaluate(req, cfg, cPayg, h, q, schedule, now)
+		if len(acceptedPayg) > 0 {
+			accepted = acceptedPayg
+			rejected = append(rejected, rejectedPayg...)
+		}
+	}
 	if len(accepted) == 0 {
 		reason := fmt.Sprintf("没有满足约束的候选模型：%s", summarizeRejects(rejected))
 		code := CodeNoCandidate
@@ -352,6 +372,13 @@ func hasQuotaReject(rejected []ModelScore) bool {
 		}
 	}
 	return false
+}
+
+// paygAllowed 判断本次请求是否允许在订阅模型接不了时改用按量模型。
+//
+// 配置里的永久开关与请求级的临时开关（llmgw payg on）任一为真即可。
+func paygAllowed(cfg *config.Config, req *ir.Request) bool {
+	return cfg.Routing.AllowPaygFallback || req.AllowPaygFallback
 }
 
 func summarizeRejects(rejected []ModelScore) string {

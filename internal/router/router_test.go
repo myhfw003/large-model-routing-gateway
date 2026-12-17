@@ -523,6 +523,73 @@ func TestPaygFallbackEnabledUsesPaygModel(t *testing.T) {
 	}
 }
 
+// denyQuotaGate 模拟订阅额度耗尽：所有带 Plan 的模型都被闸门拒绝。
+type denyQuotaGate struct{}
+
+func (denyQuotaGate) Allowed(m config.ModelConfig, _ int, _ time.Time) (bool, string) {
+	if m.Plan != "" {
+		return false, "尚无官方余量快照"
+	}
+	return true, ""
+}
+
+// TestPaygFallbackOnlyWhenSubscriptionUnavailable 验证按量模型只在订阅接不了时进候选集。
+//
+// 开着开关时额度充足也不该选按量模型：订阅是每月付过钱的，边际成本为零，
+// 按量模型每 token 都掏钱（§6.5）。
+func TestPaygFallbackOnlyWhenSubscriptionUnavailable(t *testing.T) {
+	cfg := testConfig()
+	cfg.Routing.AllowPaygFallback = false
+	req := simpleRequest(ir.AliasAutoStrong)
+	req.AllowPaygFallback = true
+
+	d, err := NewEngine().Decide(req, cfg, nil, nil, time.Now(), token.EstimateRequest(req))
+	if err != nil {
+		t.Fatalf("Decide: %v", err)
+	}
+	if d.Provider != "minimax" {
+		t.Errorf("额度充足时应选订阅模型，实际 %s/%s", d.Provider, d.Model)
+	}
+	for _, s := range d.Scores {
+		if strings.HasPrefix(s.Model, "deepseek") && s.RejectReason == "" {
+			t.Errorf("按量模型 %s 不该进候选集", s.Model)
+		}
+	}
+}
+
+// TestPaygFallbackUsedWhenSubscriptionExhausted 验证订阅额度耗尽时按量模型顶上。
+func TestPaygFallbackUsedWhenSubscriptionExhausted(t *testing.T) {
+	cfg := testConfig()
+	cfg.Routing.AllowPaygFallback = false
+	req := simpleRequest(ir.AliasAutoStrong)
+	req.AllowPaygFallback = true
+
+	d, err := NewEngine().Decide(req, cfg, nil, denyQuotaGate{}, time.Now(), token.EstimateRequest(req))
+	if err != nil {
+		t.Fatalf("Decide: %v", err)
+	}
+	if d.Model != "deepseek-v4-pro" {
+		t.Errorf("订阅额度耗尽且放行按量时应选 deepseek-v4-pro，实际 %s/%s（理由：%s）",
+			d.Provider, d.Model, d.Reason)
+	}
+}
+
+// TestPaygFallbackDisabledFailsWhenExhausted 验证没放行时额度耗尽直接报额度不足。
+func TestPaygFallbackDisabledFailsWhenExhausted(t *testing.T) {
+	cfg := testConfig()
+	cfg.Routing.AllowPaygFallback = false
+	req := simpleRequest(ir.AliasAutoStrong)
+
+	_, err := NewEngine().Decide(req, cfg, nil, denyQuotaGate{}, time.Now(), token.EstimateRequest(req))
+	if err == nil {
+		t.Fatal("没放行按量时，订阅额度耗尽应报错")
+	}
+	var re *Error
+	if !errors.As(err, &re) || re.Code != CodeQuotaExhausted {
+		t.Fatalf("错误 = %v，期望 %s", err, CodeQuotaExhausted)
+	}
+}
+
 // TestFreeModelsNotAffectedByPaygSwitch 验证免费模型池不受开关影响。
 //
 // 免费模型同样没有订阅套餐，但价格在 pricing 里是 0：不花钱的东西不该被拦。

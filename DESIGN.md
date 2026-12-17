@@ -641,7 +641,9 @@ flowchart LR
 6. **兜底链同规则**：§5.6 的 fallback 链必须经过同一套 1~5 过滤，C2 任务不得 failover 到 `tier=light` 模型。
 > **能力声明必须实测确认（2026-12-17）**：`capabilities` 里有没有 `vision`，直接决定带图请求会不会落到按量模型。MiniMax-M3.1-Flash 与 MiniMax-M4 实测都接受 `image_url` 输入并能正确描述图片内容，但配置里一直没声明 `vision`（示例配置上还留着「是否支持 vision 待核实」），于是带图请求被硬过滤到唯一声明了 vision 的 deepseek-flash——也就是每次都在为订阅模型本可以做的事付按量的钱。**配置里的能力声明要拿真实请求验过**：一次失败的下标不足以定性，先确认请求本身是否合法（例如 1×1 的 PNG 会被上游以 `invalid params` 拒掉，那是图片本身的问题，不是能力问题）。
 
-7. **按量计费模型（默认剔除）**：`routing.allow_payg_fallback` 关闭时，「没有订阅套餐、且 `pricing` 里配了非零价格」的模型不参与自动路由（DeepSeek API 这类）。免费模型池同样没有套餐，但价格在 `pricing` 里是 0，不受影响。客户端点名某个模型、全局 pin 到按量模型走的不是自动路由，仍然照用（§6.5）。
+7. **按量计费模型（两遍评估）**：「没有订阅套餐、且 `pricing` 里配了非零价格」的模型（DeepSeek API 这类）不参与常规选型。路由先只算订阅模型与免费模型；**只有它们一个都接不了**（额度用尽、能力不够、质量不达标）时，才在允许按量兜底的前提下把它们放进来再算一遍。免费模型池同样没有套餐，但价格在 `pricing` 里是 0，不受影响。客户端点名某个模型、全局 pin 到按量模型走的不是自动路由，仍然照用（§6.5）。
+
+   > 两遍评估的意义：按量模型每 token 都掏钱，订阅是每月付过钱的、边际成本为零。额度充足时按量模型根本不进候选集，**开关开着也不会多花钱**；它只在订阅真的接不了时顶上来。
 
 **成本优先的档位选择（2026-12-08）**：`mode: complexity` 且分档为 C0/C1 时，先不限定档位取全部候选，再按 tier 分区：light 有可用候选就选 light；light 全部被硬过滤才回退 strong。兜底链按「其余 light → strong」排列，首选失败仍可升档保质量。C2 始终 strong。`X-GW-Quality: high` 与 `auto:strong` 直接强制 strong，不受该规则影响。
 
@@ -868,6 +870,8 @@ return 1
 - `pct_remaining` 低且重置还远时，订阅额度应留给高价值请求：`auto:cheap` 走 light 档（M3.1 Flash，消耗速率约为 M4 的十分之一）；复杂度路由解锁后 C0/C1 也走 light 档。
 - `/admin/quota` 提供手动校准（把 `pct_remaining` 设为控制台读数）与冷却清除，写回 Redis 并记审计日志。
 - **同模型按量 Key 切换（已实现，2026-12-08）**：`routing.on_subscription_exhausted: payg` 时，额度闸门拒绝的订阅模型不会被硬过滤，而是带 `payg` 标记保留在候选集（不享受订阅加权、效用按按量成本计算）；执行层跳过订阅预扣，改用该厂商 `payg_key_env` 的 Key，成本按 `pricing` 下的按量价格计入决策日志与成本指标。默认值 `route` 保持原行为（改选其他模型）。启用 payg 时启动校验要求每个订阅模型的厂商都配置 `payg_key_env`、且模型有按量价格；固定模型仍按 `pin.on_quota_exhausted` 处理，不参与 payg。
+
+**临时放行按量兜底（2026-12-17，`llmgw payg on`）**：额度用尽时手上还有活要干，用 `llmgw payg on` 临时放行按量模型（默认 2 小时后自动失效，也可用 `llmgw payg on 30m` 指定），活干完 `llmgw payg off` 关掉。开关状态只在内存里，进程重启即失效（默认不花钱）。三重保险：按量模型只在订阅接不了时进候选集（§5.3 两遍评估）、到期自动失效、**订阅额度恢复后自动关闭**（判定口径是「够不够接一个 12.8 万 token 的请求」，免得额度只剩一点点时被一个小请求误关）。
 
 **默认不自动用按量模型（2026-12-16，`routing.allow_payg_fallback`）**：默认关闭。额度用尽时网关直接返回「订阅额度不足」，不自动改选 DeepSeek 这类按量端点；`on_subscription_exhausted: payg`（同模型改用按量 Key）同样属于自动花钱，一并关闭。上游回 2056（Token Plan 用量上限）时，客户端拿到的也是 `insufficient_quota`（429），而不是笼统的「上游限流」——按量兜底关着时，再重试也只是再撞一次同样的额度墙。
 
@@ -1254,6 +1258,9 @@ telemetry:
 | `llmgw decision tail [-n 20] [--agent NAME] [--json]` | 查看决策日志尾部，含 pin、落选原因、成本 |
 | `llmgw usage [--since 24h] [--group-by model] [--json]` | 按模型 / 厂商 / 客户端 / Agent 汇总时间窗内的调用数、token 与成本。**不传 `--since` 时统计当前自然日**（今天 00:00:00 ~ 23:59:59）；传 `--since 24h` 则是跨日界的滚动窗口 |
 | `llmgw key list` | 虚拟 Key 名称与来源环境变量（不打印密钥值） |
+| `llmgw payg on [时长]` | 临时放行按量兜底（默认 2h）：订阅额度用尽时允许改用按量模型。到期自动失效，额度恢复后自动关（§6.5） |
+| `llmgw payg off` | 关闭临时按量兜底 |
+| `llmgw payg status` | 查看临时按量兜底状态与剩余时长 |
 
 > `config set` 的 `<path>` 用点号路径（如 `routing.alpha`、`routing.pin.model`、`cache.l1_exact.enabled`）；`<value>` 按 YAML 标量/flow 解析。数组与多行结构建议用 `--base` 编辑基线文件，避免命令行转义问题。模型启停与 pin 有专用子命令，不需要手写路径。
 

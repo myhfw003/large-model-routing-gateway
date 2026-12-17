@@ -192,8 +192,9 @@ routing:
   weights: { quality: 0.45, cost: 0.25, subscription: 0.20, latency: 0.07, risk: 0.03 }
   fallback: ["MiniMax-M4", "deepseek-v4-pro"]   # 经 §5.3 硬过滤后裁剪；light 档只进 C0/C1 的兜底链
   max_attempts: 2
-  # 订阅额度用尽时是否自动改用按量计费的模型（DeepSeek API 等）。
-  # 默认关闭：直接返回「订阅额度不足」，不自动花钱。客户端点名某个按量模型不受影响。
+  # 订阅模型接不了时（额度用尽、能力不够）是否允许改用按量计费的模型（DeepSeek API 等）。
+  # 默认关闭：直接返回「订阅额度不足」，不自动花钱。订阅能接时按量模型不进候选集，
+  # 所以开着也不会多花钱。临时放行用 llmgw payg on。
   allow_payg_fallback: false
   on_subscription_exhausted: route   # route（默认，改选其他模型）| payg（同模型改用按量 Key）
                                      # payg 要求厂商配置 payg_key_env，且订阅模型在 pricing 下有按量价格

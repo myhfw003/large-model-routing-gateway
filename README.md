@@ -251,6 +251,8 @@ llmgw model list              # 模型池
 llmgw config get routing.mode
 llmgw config diff             # 生效值与基线的差异
 llmgw agent snippet claude-code   # 生成客户端接入片段
+llmgw payg on                     # 临时放行按量模型（MiniMax 额度用尽时用 DeepSeek 顶上）
+llmgw payg off                    # 关回去
 ```
 
 命令行需要管理令牌，来源依次是：环境变量 `GW_ADMIN_TOKEN` → `/etc/llmgw/config.yaml`

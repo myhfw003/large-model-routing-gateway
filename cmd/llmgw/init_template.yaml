@@ -208,7 +208,8 @@ routing:
   weights: { quality: 0.45, cost: 0.25, subscription: 0.20, latency: 0.07, risk: 0.03 }
   fallback: [{{range $i, $m := .Fallback}}{{if $i}}, {{end}}{{printf "%q" $m}}{{end}}]
   max_attempts: 2
-  # 订阅额度用尽时是否自动改用按量计费的模型（DeepSeek API 等）；默认关闭
+  # 订阅模型接不了时是否允许改用按量计费的模型（DeepSeek API 等）；默认关闭。
+  # 临时放行用 llmgw payg on
   allow_payg_fallback: false
   on_subscription_exhausted: route
 

@@ -73,7 +73,7 @@ func evaluate(req *ir.Request, cfg *config.Config, c constraints, h Health, q Qu
 		if cost.BillablePayg(m, cfg.Pricing) && !c.AllowPayg {
 			rejected = append(rejected, ModelScore{
 				Model: m.ID, Provider: m.Provider, Tier: m.Tier,
-				RejectReason: "按量模型已禁用（routing.allow_payg_fallback=false）",
+				RejectReason: "按量模型不参与常规选型（订阅模型可用时按量模型不进候选集）",
 			})
 			continue
 		}

@@ -105,6 +105,64 @@ func (s *Server) handleConfigGet(w http.ResponseWriter, r *http.Request) {
 	writeAdminJSON(w, http.StatusOK, map[string]any{"path": path, "value": v})
 }
 
+// handlePaygStatus 返回临时按量兜底开关的状态。
+func (s *Server) handlePaygStatus(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Payg == nil {
+		writeAdminJSON(w, http.StatusOK, map[string]any{"available": false})
+		return
+	}
+	on, until, remaining := s.deps.Payg.Status()
+	writeAdminJSON(w, http.StatusOK, map[string]any{
+		"available":        true,
+		"on":               on,
+		"until":            until,
+		"remaining_second": int(remaining.Seconds()),
+	})
+}
+
+// handlePaygSet 打开或关闭临时按量兜底。
+//
+// body: {"on": true, "ttl": "2h"}；ttl 省略用默认时长（2 小时）。
+func (s *Server) handlePaygSet(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Payg == nil {
+		writeAdminError(w, http.StatusBadRequest, "该网关未启用临时按量兜底")
+		return
+	}
+	var body struct {
+		On  bool   `json:"on"`
+		TTL string `json:"ttl"`
+	}
+	if err := s.decodeBody(r, &body); err != nil {
+		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if body.On {
+		var ttl time.Duration
+		if body.TTL != "" {
+			d, err := time.ParseDuration(body.TTL)
+			if err != nil {
+				writeAdminError(w, http.StatusBadRequest, "ttl 解析失败: "+err.Error())
+				return
+			}
+			if d <= 0 {
+				writeAdminError(w, http.StatusBadRequest, "ttl 必须大于 0")
+				return
+			}
+			ttl = d
+		}
+		s.deps.Payg.Enable(ttl)
+	} else {
+		s.deps.Payg.Disable()
+	}
+	on, until, remaining := s.deps.Payg.Status()
+	writeAdminJSON(w, http.StatusOK, map[string]any{
+		"available":        true,
+		"on":               on,
+		"until":            until,
+		"remaining_second": int(remaining.Seconds()),
+	})
+}
+
 func (s *Server) handleConfigSet(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Path    string `json:"path"`

@@ -49,6 +49,19 @@ type Deps struct {
 	AuditOptions telemetry.JSONLOptions
 	// Reload 重新读取「基线 ⊕ overrides」并热替换业务面配置。
 	Reload func() error
+	// Payg 是业务面的临时按量兜底开关（§6.5）。
+	// 管理面只管开关本身，不关心实现；为 nil 时相关接口返回不可用。
+	Payg PaygBypass
+}
+
+// PaygBypass 是临时按量兜底开关的接口。
+//
+// 实现方是业务面（internal/server）。Enable 的 ttl 为 0 表示用默认时长；
+// Status 返回是否打开、到期时间与剩余时长。
+type PaygBypass interface {
+	Enable(ttl time.Duration)
+	Disable()
+	Status() (on bool, until time.Time, remaining time.Duration)
 }
 
 // Server 是管理面 listener。
@@ -93,6 +106,8 @@ func New(d Deps) (*Server, error) {
 	r.Get("/admin/usage/summary", s.handleUsageSummary)
 	r.Get("/admin/usage/series", s.handleUsageSeries)
 	r.Get("/admin/usage/period", s.handleUsagePeriod)
+	r.Get("/admin/payg", s.handlePaygStatus)
+	r.Post("/admin/payg", s.handlePaygSet)
 	s.mux = r
 	return s, nil
 }

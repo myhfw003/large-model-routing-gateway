@@ -127,6 +127,8 @@ func cmdAdmin(args []string) error {
 		return cmdUsage(args[1:])
 	case "key":
 		return cmdKey(args[1:])
+	case "payg":
+		return cmdPayg(args[1:])
 	}
 	return &exitError{Code: 1, Msg: "未知管理子命令: " + args[0]}
 }
@@ -483,6 +485,91 @@ func cmdModel(args []string) error {
 		return nil
 	}
 	return &exitError{Code: 1, Msg: "未知 model 子命令: " + args[0]}
+}
+
+// cmdPayg 管理临时按量兜底开关。
+//
+// 用法：
+//
+//	llmgw payg on          临时放行（默认 2 小时后自动失效）
+//	llmgw payg on 30m      临时放行 30 分钟
+//	llmgw payg off         立即关闭
+//	llmgw payg status      查看当前状态
+//
+// 放行后只有「订阅模型一个都接不了」（额度用尽、能力不够）时才可能用按量模型；
+// 额度恢复后开关自动关闭。
+func cmdPayg(args []string) error {
+	c, err := newAdminClient()
+	if err != nil {
+		return err
+	}
+	sub := "status"
+	rest := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub = args[0]
+		rest = args[1:]
+	}
+	switch sub {
+	case "status":
+		data, err := c.do(http.MethodGet, "/admin/payg", nil)
+		if err != nil {
+			return err
+		}
+		if hasFlag(args, "--json") {
+			return printJSON(data)
+		}
+		printPaygStatus(data)
+		return nil
+	case "on":
+		body := map[string]any{"on": true}
+		if len(rest) > 0 && rest[0] != "" {
+			ttl, err := time.ParseDuration(rest[0])
+			if err != nil {
+				return &exitError{Code: 1, Msg: "时长格式不对（示例 30m、2h）: " + err.Error()}
+			}
+			body["ttl"] = ttl.String()
+		}
+		data, err := c.do(http.MethodPost, "/admin/payg", body)
+		if err != nil {
+			return err
+		}
+		printPaygStatus(data)
+		fmt.Println("已放行：MiniMax 额度用尽时会改用按量模型（DeepSeek API）。")
+		fmt.Println("到期自动失效，MiniMax 额度恢复后也会自动关。")
+		return nil
+	case "off":
+		data, err := c.do(http.MethodPost, "/admin/payg", map[string]any{"on": false})
+		if err != nil {
+			return err
+		}
+		printPaygStatus(data)
+		return nil
+	}
+	return &exitError{Code: 1, Msg: "用法: llmgw payg on [时长] | off | status"}
+}
+
+// printPaygStatus 打印临时按量兜底开关的状态。
+func printPaygStatus(data []byte) {
+	var st struct {
+		Available       bool   `json:"available"`
+		On              bool   `json:"on"`
+		Until           string `json:"until"`
+		RemainingSecond int    `json:"remaining_second"`
+	}
+	if err := json.Unmarshal(data, &st); err != nil {
+		fmt.Println(string(data))
+		return
+	}
+	if !st.Available {
+		fmt.Println("按量兜底：该网关未启用")
+		return
+	}
+	if !st.On {
+		fmt.Println("按量兜底：关闭（只用订阅模型，额度用尽时直接报额度不足）")
+		return
+	}
+	fmt.Printf("按量兜底：已放行，剩余 %s（%s 到期）\n",
+		time.Duration(st.RemainingSecond)*time.Second, st.Until)
 }
 
 func cmdQuota(args []string) error {

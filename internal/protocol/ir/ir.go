@@ -115,12 +115,18 @@ type Request struct {
 	// StickyModel 是会话粘性提示：上一轮实际调用的模型（provider/model）。
 	// 由网关填写，路由在打分时给它一点加成，以保住上游的前缀缓存（§7）。
 	StickyModel string
-	System      []Part
-	Messages    []Message
-	Tools       []Tool
-	Params      GenParams
-	Stream      bool
-	Beta        bool
+	// AllowPaygFallback 表示本次请求允许在「订阅模型一个都接不了」时改用按量模型。
+	//
+	// 由网关填写：配置的 routing.allow_payg_fallback（永久开关）与临时开关
+	// （llmgw payg on）任一为真即为真。路由侧只在订阅模型全部落选时才把按量模型
+	// 放进候选集，所以这个开关开着也不会在额度充足时花钱（§6.5）。
+	AllowPaygFallback bool
+	System            []Part
+	Messages          []Message
+	Tools             []Tool
+	Params            GenParams
+	Stream            bool
+	Beta              bool
 	// StoreResponse 为 Responses API 的 store 语义：成功后由服务端保存会话状态。
 	StoreResponse bool
 	Hints         Hints

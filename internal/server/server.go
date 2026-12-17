@@ -73,6 +73,8 @@ type Server struct {
 	// cached 记住每个会话上一轮被上游缓存命中的 token 数，
 	// TPM 闸门按「新增 token」计时要用它抵扣（§4.14）。
 	cached *cachedTokens
+	// payg 是临时按量兜底开关：额度用尽时临时放行按量模型（§6.5）。
+	payg *paygBypass
 
 	shadowStats    shadowCounters
 	shadowInflight atomic.Int64
@@ -106,6 +108,7 @@ func New(d Deps) (*Server, error) {
 		prefix:    cache.NewTracker(),
 		sticky:    newStickyTracker(256, 0),
 		cached:    newCachedTokens(256, 0),
+		payg:      newPaygBypass(),
 		now:       time.Now,
 	}
 	s.keys.Store(d.Keys)
@@ -131,6 +134,9 @@ func (s *Server) Reload(cfg *config.Config, keys *identity.KeyRing) {
 	s.providers.SetConfig(cfg)
 	s.agents.Store(agent.New(cfg))
 }
+
+// PaygBypass 暴露临时按量兜底开关给管理面（llmgw payg on/off）。
+func (s *Server) PaygBypass() *paygBypass { return s.payg }
 
 func (s *Server) keyring() *identity.KeyRing { return s.keys.Load() }
 

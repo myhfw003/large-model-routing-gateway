@@ -125,6 +125,15 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 			newTokens = 0
 		}
 	}
+	// 临时按量兜底：订阅模型能接这次请求，说明额度已经恢复，开关自动关掉。
+	// 判定用「够不够接一个较大请求」的口径（paygRecoveryProbeTokens），
+	// 免得额度只剩一点点时，一个小请求就把开关关了，大请求随后又撞额度墙。
+	if s.payg.Active() && s.subscriptionUsable(cfg, max(estTokens, paygRecoveryProbeTokens), time.Now()) {
+		s.payg.Disable()
+	}
+	// 本次请求允许在「订阅模型接不了」时改用按量模型。
+	req.AllowPaygFallback = cfg.Routing.AllowPaygFallback || s.payg.Active()
+
 	tpm := cfg.Isolation.Limits.PerAgent.TPM
 	tpmKey := limitKey(clientName(r), req.AgentProfile)
 	if !s.limiter.AllowTokens(tpmKey, tpm, newTokens, time.Now()) {
@@ -661,6 +670,31 @@ func attemptModels(cfg *config.Config, decision *router.Decision) []attempt {
 		out = append(out, attempt{model: m, payg: i == 0 && decision.Payg})
 	}
 	return out
+}
+
+// paygRecoveryProbeTokens 是「订阅恢复了吗」的判定口径：按 12.8 万 token 估。
+//
+// 相当于一次中等偏大的 Claude Code 回合。额度剩个位数百分比时，这个尺度的
+// 请求仍然接不了，开关就该继续开着。
+const paygRecoveryProbeTokens = 128_000
+
+// subscriptionUsable 判断订阅模型现在能不能接这次请求。
+//
+// 额度闸门放行即为可用：额度恢复、冷却结束、快照同步回来都走这一条路。
+// 没有额度子系统时视为可用（没有额度就不会有额度耗尽的问题）。
+func (s *Server) subscriptionUsable(cfg *config.Config, estTokens int, now time.Time) bool {
+	if s.quota == nil {
+		return true
+	}
+	for _, m := range cfg.Models {
+		if m.Plan == "" || !m.IsEnabled() {
+			continue
+		}
+		if ok, _ := s.quota.Allowed(m, estTokens, now); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // maxAttempts 返回一次请求允许的最大上游调用次数。
