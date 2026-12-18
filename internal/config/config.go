@@ -305,6 +305,21 @@ type ModelConfig struct {
 	ContextLimit int      `yaml:"context_limit"`
 	MaxOutput    int      `yaml:"max_output"`
 	Enabled      *bool    `yaml:"enabled"` // 省略视为启用；CLI 热启停时不改动其他字段
+	// Thinking 控制要不要替客户端决定上游的思考开关（上游 thinking.type）。
+	//
+	//   ""（省略）  不干预：网关不发 thinking 字段，行为与旧版一致。
+	//              MiniMax-M4 / M3.1-Flash 必须留空——它们强制自适应思考，
+	//              发 disabled 会被上游 400 拒绝。
+	//   auto      跟随客户端：客户端要求思考（thinking enabled/adaptive 或
+	//              reasoning_effort 非空）就开，否则关掉。能开关思考的模型用它省 token。
+	//   enabled   强制开；disabled 强制关。
+	//   adaptive  网关按任务复杂度档位自己定：C0 不思考、C1 低强度、C2 高强度。
+	//              客户端的 thinking 与 reasoning_effort 在这个模式下不作数。
+	Thinking string `yaml:"thinking,omitempty"`
+	// ThinkingEffort 是 adaptive 模式下的强度表：键为 c0 / c1 / c2（不区分大小写），
+	// 值为 low / medium / high / off（off 表示该档位不思考）。
+	// 缺省时：c0 不思考、c1 低强度、c2 高强度。
+	ThinkingEffort map[string]string `yaml:"thinking_effort,omitempty"`
 }
 
 // IsEnabled 判断模型是否参与候选集。未显式配置时默认启用。

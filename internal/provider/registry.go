@@ -29,6 +29,12 @@ type Upstream struct {
 	// TextToolCall 打开后，上游把工具调用吐成正文文本时由网关转成结构化工具调用
 	// （providers.<name>.text_tool_call）。默认关闭。
 	TextToolCall bool
+	// Thinking 是模型级思考开关（models[].thinking）：auto / enabled / disabled /
+	// adaptive，空表示不干预。见 upstreamThinking。
+	Thinking string
+	// Effort 是本次调用的思考强度（low / medium / high），非空时覆盖客户端给的
+	// reasoning_effort。adaptive 模式由网关按任务复杂度定档，见 server.resolveThinking。
+	Effort string
 }
 
 // 连接与响应头超时。上游黑洞（TCP 连上但不回响应头）会永久占住并发槽，
@@ -153,6 +159,7 @@ func (r *Registry) UpstreamFor(m config.ModelConfig, preferSubscription bool) (*
 		Model:        m.ID,
 		Timeout:      p.Timeout.Std(),
 		TextToolCall: p.TextToolCall,
+		Thinking:     m.Thinking,
 	}, nil
 }
 

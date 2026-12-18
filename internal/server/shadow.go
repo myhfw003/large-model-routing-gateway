@@ -86,7 +86,9 @@ type shadowJob struct {
 	req       *ir.Request // 请求副本，影子调用专用
 	model     config.ModelConfig
 	estTokens int
-	rec       telemetry.ShadowRecord
+	// bucket 是主链路的复杂度档位，影子模型同样按它定思考开关与强度。
+	bucket string
+	rec    telemetry.ShadowRecord
 
 	once    sync.Once
 	primary chan telemetry.Side
@@ -154,6 +156,7 @@ func (s *Server) startShadow(r *http.Request, req *ir.Request, decision *router.
 		req:       req.Clone(),
 		model:     m,
 		estTokens: decision.EstimatedTokens,
+		bucket:    decision.Bucket,
 		primary:   make(chan telemetry.Side, 1),
 		rec: telemetry.ShadowRecord{
 			TS:              time.Now(),
@@ -313,6 +316,8 @@ func (s *Server) callShadow(ctx context.Context, job *shadowJob, cfg *config.Con
 		s.releaseReservation(ctx, res)
 		return telemetry.Side{}, err
 	}
+	// 思考开关与强度：adaptive 模式下按主链路的复杂度档位定。
+	up.Thinking, up.Effort = resolveThinking(m, job.bucket)
 	resp, err := s.providers.Chat(ctx, up, job.req)
 	if err != nil {
 		s.releaseReservation(ctx, res)

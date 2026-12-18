@@ -22,6 +22,27 @@ const (
 	TierLight  = "light"
 )
 
+// 模型级思考开关（models[].thinking）。
+const (
+	// ThinkingAuto 跟随客户端：客户端要求思考就开，否则关掉。
+	ThinkingAuto = "auto"
+	// ThinkingEnabled 强制开启思考。
+	ThinkingEnabled = "enabled"
+	// ThinkingDisabled 强制关闭思考。
+	ThinkingDisabled = "disabled"
+	// ThinkingAdaptive 由网关按任务复杂度档位决定要不要思考、思考多强。
+	ThinkingAdaptive = "adaptive"
+)
+
+// 思考强度档位（models[].thinking_effort 的取值）。
+const (
+	ThinkingEffortLow    = "low"
+	ThinkingEffortMedium = "medium"
+	ThinkingEffortHigh   = "high"
+	// ThinkingEffortOff 表示该复杂度档位不思考。
+	ThinkingEffortOff = "off"
+)
+
 // 订阅额度不可用时的策略。
 const (
 	// SubscriptionExhaustedRoute 硬过滤掉订阅模型，由路由改选其他模型（默认）。
@@ -302,6 +323,25 @@ func (c *Config) validatePool(add func(format string, args ...any)) {
 		}
 		if m.ContextLimit <= 0 {
 			add("%s: context_limit 必须大于 0", where)
+		}
+		switch m.Thinking {
+		case "", ThinkingAuto, ThinkingEnabled, ThinkingDisabled, ThinkingAdaptive:
+		default:
+			add("%s: thinking 必须是 %q / %q / %q / %q 或省略，当前为 %q",
+				where, ThinkingAuto, ThinkingEnabled, ThinkingDisabled, ThinkingAdaptive, m.Thinking)
+		}
+		for bucket, eff := range m.ThinkingEffort {
+			switch strings.ToLower(bucket) {
+			case "c0", "c1", "c2":
+			default:
+				add("%s: thinking_effort 的键 %q 只能是 c0 / c1 / c2", where, bucket)
+			}
+			switch strings.ToLower(eff) {
+			case ThinkingEffortLow, ThinkingEffortMedium, ThinkingEffortHigh, ThinkingEffortOff:
+			default:
+				add("%s: thinking_effort[%q] 只能是 %q / %q / %q / %q",
+					where, bucket, ThinkingEffortLow, ThinkingEffortMedium, ThinkingEffortHigh, ThinkingEffortOff)
+			}
 		}
 		if m.Plan != "" {
 			if _, ok := c.Plans[m.Plan]; !ok {

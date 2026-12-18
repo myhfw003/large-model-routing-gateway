@@ -435,3 +435,49 @@ func TestValidateSubscriptionExhaustedPayg(t *testing.T) {
 		t.Errorf("非法取值应报错: %v", err)
 	}
 }
+
+func TestModelThinkingValidation(t *testing.T) {
+	// 省略与三个合法取值都应通过，并原样保留。
+	for _, v := range []string{"", "auto", "enabled", "disabled"} {
+		src := validConfig
+		if v != "" {
+			src = strings.Replace(src, "    context_limit: 1000000\n",
+				"    context_limit: 1000000\n    thinking: "+v+"\n", 1)
+		}
+		cfg := mustParse(t, src)
+		if got := cfg.Models[0].Thinking; got != v {
+			t.Errorf("thinking = %q，期望 %q", got, v)
+		}
+	}
+
+	// 拼错的值必须启动即报错：写错一个字母就静默退回「不干预」，
+	// 省钱的想法会落空，而且看不出原因。
+	src := strings.Replace(validConfig, "    context_limit: 1000000\n",
+		"    context_limit: 1000000\n    thinking: off\n", 1)
+	_, err := Parse([]byte(src))
+	if err == nil || !strings.Contains(err.Error(), "thinking") {
+		t.Errorf("非法 thinking 取值应报错: %v", err)
+	}
+}
+
+func TestModelThinkingEffortValidation(t *testing.T) {
+	// 合法取值应通过并保留。
+	src := strings.Replace(validConfig, "    context_limit: 1000000\n",
+		"    context_limit: 1000000\n    thinking: adaptive\n    thinking_effort: {c1: off, c2: medium}\n", 1)
+	cfg := mustParse(t, src)
+	if got := cfg.Models[0].Thinking; got != ThinkingAdaptive {
+		t.Errorf("thinking = %q，期望 %q", got, ThinkingAdaptive)
+	}
+	if got := cfg.Models[0].ThinkingEffort["c2"]; got != ThinkingEffortMedium {
+		t.Errorf("thinking_effort[c2] = %q，期望 %q", got, ThinkingEffortMedium)
+	}
+
+	// 非法的键与值都必须报错。
+	for _, bad := range []string{"{c3: low}", "{c1: ultra}"} {
+		src := strings.Replace(validConfig, "    context_limit: 1000000\n",
+			"    context_limit: 1000000\n    thinking_effort: "+bad+"\n", 1)
+		if _, err := Parse([]byte(src)); err == nil || !strings.Contains(err.Error(), "thinking_effort") {
+			t.Errorf("thinking_effort %s 应报错: %v", bad, err)
+		}
+	}
+}

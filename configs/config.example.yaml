@@ -148,6 +148,7 @@ plans:
     consumption:                # 100% 窗口对应多少 token；初值来自实测，运行时在线校准
       MiniMax-M4: 15000000          # 「十几 M」
       MiniMax-M3.1-Flash: 150000000 # 「将近 150M」
+      DeepSeek-Flash: 12800000      # 未实测：先按最保守的 M4 折算填，网关按窗口实际跌幅在线校准
 
 models:                       # quality 全部是占位值，没有测量依据；M4 之后用影子流量与回归集校准
   - id: MiniMax-M4
@@ -163,8 +164,22 @@ models:                       # quality 全部是占位值，没有测量依据�
     tier: light
     plan: minimax_tokenplan_max   # 同上；消耗速率约为 M4 的十分之一
     quality: 0.78             # 占位
+    # 不要配 thinking：M3.1-Flash 与 M4 强制自适应思考，收到 disabled 会被上游 400 拒绝
     capabilities: [tools, json, vision]
     context_limit: 1000000    # 待核实
+  - id: DeepSeek-Flash         # MiniMax 上的三方模型 DeepSeek V4.1 Flash（1214），2026-12-18 实测
+    provider: minimax
+    tier: light
+    plan: minimax_tokenplan_max
+    quality: 0.80             # 占位；高于 M3.1-Flash 的 0.78，light 档首选
+    thinking: adaptive       # 省略=不干预；auto=跟随客户端；enabled / disabled=强制；adaptive=按任务复杂度自定
+    thinking_effort:         # adaptive 模式下的强度表：c0 不思考、c1 低强度、c2 高强度
+      c0: off
+      c1: low
+      c2: high
+    capabilities: [vision, tools, json]   # 实测：图片、工具调用、流式均可用
+    context_limit: 1000000    # 官方文档：1M
+    max_output: 393216        # 实测：max_tokens 超过 393216 上游 400
   - id: deepseek-v4-pro
     provider: deepseek
     tier: strong

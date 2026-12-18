@@ -415,3 +415,116 @@ func TestChatStreamTruncatedWithoutDone(t *testing.T) {
 		t.Error("应当收到「回复可能被截断」的错误事件")
 	}
 }
+
+// 模型级思考开关（models[].thinking）决定上游请求里带不带 thinking 字段。
+//
+// 实测口径（MiniMax 的 DeepSeek-Flash，2026-12-18）：
+//   - thinking.type 只认 enabled / disabled，其它值上游 400；
+//   - MiniMax-M4 / M3.1-Flash 强制自适应思考，收到 disabled 直接 400，
+//     所以没配 thinking 的模型绝不能收到这个字段；
+//   - thinking=disabled 与 reasoning_effort=high 同时给出时上游以 thinking 为准。
+func TestBuildRequestBodyThinking(t *testing.T) {
+	cases := []struct {
+		name       string
+		mode       string
+		params     ir.GenParams
+		wantType   string // "" 表示不应出现 thinking 字段
+		wantEffort string
+	}{
+		{name: "未配置不干预", mode: "", params: ir.GenParams{}, wantType: ""},
+		{name: "未配置但客户端要求思考", mode: "", params: ir.GenParams{ThinkingType: "enabled", ThinkingBudget: 16384},
+			wantType: "", wantEffort: "medium"},
+		{name: "auto 客户端没要求", mode: "auto", params: ir.GenParams{}, wantType: "disabled"},
+		{name: "auto 客户端显式关闭", mode: "auto", params: ir.GenParams{ThinkingType: "disabled"}, wantType: "disabled"},
+		{name: "auto 客户端要求思考", mode: "auto", params: ir.GenParams{ThinkingType: "enabled", ThinkingBudget: 40000},
+			wantType: "enabled", wantEffort: "high"},
+		{name: "auto 客户端给 reasoning_effort", mode: "auto", params: ir.GenParams{ReasoningEffort: "low"},
+			wantType: "enabled", wantEffort: "low"},
+		{name: "强制关 客户端要求思考", mode: "disabled", params: ir.GenParams{ThinkingType: "enabled", ThinkingBudget: 40000},
+			wantType: "disabled"},
+		{name: "强制开 客户端没要求", mode: "enabled", params: ir.GenParams{}, wantType: "enabled"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			up := &Upstream{Model: "DeepSeek-Flash", Thinking: tc.mode}
+			req := sampleRequest()
+			req.Params = tc.params
+			data, err := buildRequestBody(up, req, false)
+			if err != nil {
+				t.Fatalf("buildRequestBody() 报错: %v", err)
+			}
+			var got upstreamRequest
+			if err := json.Unmarshal(data, &got); err != nil {
+				t.Fatalf("请求体不是合法 JSON: %v", err)
+			}
+			gotType := ""
+			if got.Thinking != nil {
+				gotType = got.Thinking.Type
+			}
+			if gotType != tc.wantType {
+				t.Errorf("thinking.type = %q，期望 %q", gotType, tc.wantType)
+			}
+			if got.ReasoningEffort != tc.wantEffort {
+				t.Errorf("reasoning_effort = %q，期望 %q", got.ReasoningEffort, tc.wantEffort)
+			}
+			// 没配就不许出现这个字段：M4 / M3.1-Flash 收到 disabled 会 400。
+			if tc.wantType == "" && strings.Contains(string(data), `"thinking"`) {
+				t.Errorf("未配置 thinking 的模型不应带该字段: %s", data)
+			}
+		})
+	}
+}
+
+// UpstreamFor 必须把模型配置里的 thinking 带到调用目标上。
+func TestUpstreamForCarriesThinking(t *testing.T) {
+	cfg := &config.Config{
+		Providers: map[string]config.ProviderConfig{
+			"minimax": {BaseURL: "https://api.minimax.cn/v1", APIKeyEnv: "MM_KEY"},
+		},
+		Models: []config.ModelConfig{
+			{ID: "DeepSeek-Flash", Provider: "minimax", Thinking: config.ThinkingAuto},
+			{ID: "MiniMax-M4", Provider: "minimax"},
+		},
+	}
+	reg, _ := NewRegistry(cfg, func(k string) string {
+		if k == "MM_KEY" {
+			return "sk-test"
+		}
+		return ""
+	})
+	up, err := reg.UpstreamFor(cfg.Models[0], false)
+	if err != nil {
+		t.Fatalf("UpstreamFor() 报错: %v", err)
+	}
+	if up.Thinking != config.ThinkingAuto {
+		t.Errorf("Thinking = %q，期望 %q", up.Thinking, config.ThinkingAuto)
+	}
+	up, err = reg.UpstreamFor(cfg.Models[1], false)
+	if err != nil {
+		t.Fatalf("UpstreamFor() 报错: %v", err)
+	}
+	if up.Thinking != "" {
+		t.Errorf("未配置的模型 Thinking 应为空，实际 %q", up.Thinking)
+	}
+}
+
+// 网关按任务复杂度定的强度要盖过客户端给的档位。
+func TestBuildRequestBodyEffortOverride(t *testing.T) {
+	up := &Upstream{Model: "DeepSeek-Flash", Thinking: "enabled", Effort: "low"}
+	req := sampleRequest()
+	req.Params = ir.GenParams{ReasoningEffort: "high"}
+	data, err := buildRequestBody(up, req, false)
+	if err != nil {
+		t.Fatalf("buildRequestBody() 报错: %v", err)
+	}
+	var got upstreamRequest
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("请求体不是合法 JSON: %v", err)
+	}
+	if got.ReasoningEffort != "low" {
+		t.Errorf("reasoning_effort = %q，期望 %q", got.ReasoningEffort, "low")
+	}
+	if got.Thinking == nil || got.Thinking.Type != "enabled" {
+		t.Errorf("thinking = %+v，期望 enabled", got.Thinking)
+	}
+}

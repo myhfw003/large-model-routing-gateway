@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/myhfw003/large-model-routing-gateway/internal/config"
 	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
 	"github.com/myhfw003/large-model-routing-gateway/internal/telemetry"
 )
@@ -331,7 +332,7 @@ func (r *Registry) ChatStream(ctx context.Context, up *Upstream, req *ir.Request
 }
 
 func (r *Registry) post(ctx context.Context, up *Upstream, req *ir.Request, stream bool) (io.ReadCloser, error) {
-	body, err := buildRequestBody(up.Model, req, stream)
+	body, err := buildRequestBody(up, req, stream)
 	if err != nil {
 		return nil, err
 	}
@@ -425,8 +426,15 @@ type upstreamRequest struct {
 	Stop            []string          `json:"stop,omitempty"`
 	ResponseFormat  *responseFormat   `json:"response_format,omitempty"`
 	ReasoningEffort string            `json:"reasoning_effort,omitempty"`
-	Stream          bool              `json:"stream,omitempty"`
-	StreamOptions   *streamOptions    `json:"stream_options,omitempty"`
+	// Thinking 是上游的思考开关；nil 表示不发这个字段（模型没配 models[].thinking）。
+	Thinking      *thinkingParam `json:"thinking,omitempty"`
+	Stream        bool           `json:"stream,omitempty"`
+	StreamOptions *streamOptions `json:"stream_options,omitempty"`
+}
+
+// thinkingParam 是 OpenAI 兼容的思考开关，上游只认 enabled / disabled 两个值。
+type thinkingParam struct {
+	Type string `json:"type"`
 }
 
 type responseFormat struct {
@@ -485,9 +493,9 @@ type imageURLObject struct {
 	URL string `json:"url"`
 }
 
-func buildRequestBody(model string, req *ir.Request, stream bool) ([]byte, error) {
+func buildRequestBody(up *Upstream, req *ir.Request, stream bool) ([]byte, error) {
 	out := upstreamRequest{
-		Model:    model,
+		Model:    up.Model,
 		Messages: upstreamMessages(req),
 		Stream:   stream,
 	}
@@ -503,6 +511,16 @@ func buildRequestBody(model string, req *ir.Request, stream bool) ([]byte, error
 		out.ResponseFormat = &responseFormat{Type: "json_object"}
 	}
 	out.ReasoningEffort = upstreamEffort(req)
+	// 网关按任务复杂度定的强度优先于客户端给的档位（adaptive 模式）。
+	if up.Effort != "" {
+		out.ReasoningEffort = up.Effort
+	}
+	out.Thinking = upstreamThinking(up.Thinking, req)
+	// 关掉思考时不要再带 reasoning_effort：两个字段同时出现时上游以 thinking 为准
+	// （实测 thinking=disabled + reasoning_effort=high 不会思考），但留着是自相矛盾。
+	if out.Thinking != nil && out.Thinking.Type == "disabled" {
+		out.ReasoningEffort = ""
+	}
 	if stream {
 		out.StreamOptions = &streamOptions{IncludeUsage: true}
 	}
@@ -519,6 +537,34 @@ func buildRequestBody(model string, req *ir.Request, stream bool) ([]byte, error
 		out.Tools = append(out.Tools, ut)
 	}
 	return json.Marshal(out)
+}
+
+// upstreamThinking 按模型配置（models[].thinking）决定上游的思考开关。
+//
+// 没配（空串）时返回 nil，网关不发这个字段——MiniMax-M4 / M3.1-Flash 强制自适应思考，
+// 收到 disabled 会直接 400，所以默认绝不能替客户端做决定。
+func upstreamThinking(mode string, req *ir.Request) *thinkingParam {
+	switch mode {
+	case config.ThinkingEnabled:
+		return &thinkingParam{Type: "enabled"}
+	case config.ThinkingDisabled:
+		return &thinkingParam{Type: "disabled"}
+	case config.ThinkingAuto:
+		if clientWantsThinking(req) {
+			return &thinkingParam{Type: "enabled"}
+		}
+		return &thinkingParam{Type: "disabled"}
+	}
+	return nil
+}
+
+// clientWantsThinking 判断客户端这一轮有没有要求思考。
+func clientWantsThinking(req *ir.Request) bool {
+	switch req.Params.ThinkingType {
+	case "enabled", "adaptive":
+		return true
+	}
+	return req.Params.ReasoningEffort != ""
 }
 
 // upstreamEffort 把 Anthropic thinking 预算映射为 reasoning_effort。

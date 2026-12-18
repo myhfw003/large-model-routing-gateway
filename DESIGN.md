@@ -1145,6 +1145,19 @@ models:                       # quality 全部是占位值，没有测量依据�
     quality: 0.78             # 占位
     capabilities: [tools, json, vision]
     context_limit: 1000000    # 待核实
+  - id: DeepSeek-Flash         # MiniMax 上的三方模型 DeepSeek V4.1 Flash（1214）
+    provider: minimax
+    tier: light
+    plan: minimax_tokenplan_max
+    quality: 0.80             # 占位；高于 M3.1-Flash 的 0.78，light 档首选
+    thinking: adaptive       # 模型级思考开关，见下
+    thinking_effort:         # C0 不思考、C1 低强度、C2 高强度
+      c0: off
+      c1: low
+      c2: high
+    capabilities: [vision, tools, json]
+    context_limit: 1000000
+    max_output: 393216        # 实测上限
   - id: deepseek-v4-pro
     provider: deepseek
     tier: strong
@@ -1159,7 +1172,26 @@ models:                       # quality 全部是占位值，没有测量依据�
     capabilities: [vision, tools, json]
     context_limit: 1000000
     max_output: 384000
+```
 
+**模型级思考开关 `models[].thinking`**（2026-12-18，MiniMax 的 `DeepSeek-Flash` 实测）：
+
+| 取值 | 行为 |
+|---|---|
+| 省略 | 网关不发 `thinking` 字段，保持旧行为 |
+| `auto` | 跟随客户端：客户端 thinking 为 `enabled` / `adaptive`，或 `reasoning_effort` 非空就开，否则关 |
+| `enabled` / `disabled` | 强制开 / 关；关时不再发 `reasoning_effort` |
+| `adaptive` | 网关按任务复杂度档位自己定：C0 不思考、C1 低强度、C2 高强度；客户端的 `thinking` 与 `reasoning_effort` 在这个模式下不作数 |
+
+`models[].thinking_effort`（仅 `adaptive` 模式生效）按档位指定强度，键为 `c0` / `c1` / `c2`，
+值为 `low` / `medium` / `high` / `off`；缺省阶梯是 C0 不思考、C1 低强度、C2 高强度。
+档位来自复杂度评分（§5.2），固定模型的请求也会补一次评分。
+
+- 上游 `thinking.type` 只认 `enabled` / `disabled`，其它值 400；`thinking=disabled` 与 `reasoning_effort=high` 同时给出时以上游 `thinking` 为准。
+- MiniMax-M4 与 M3.1-Flash 强制自适应思考，收到 `disabled` 直接 400，所以这两个模型只能省略。
+- Claude Code 2.1.337 对模型名 `auto` 默认发送 `thinking={type:adaptive, display:omitted}` + `output_config.effort=high`，因此 `auto` 对 Claude Code 等于常开；要省 token 必须写 `disabled`。
+
+```yaml
 routing:
   mode: complexity           # complexity（默认，按复杂度分档，C0/C1 优先 light 档）| strong_only（auto 等价 auto:strong）
   alpha: 0.62
@@ -1289,7 +1321,7 @@ telemetry:
 | 设置 | 生效方式 |
 |---|---|
 | `routing.mode` / `alpha` / 权重 / `min_quality` / `fallback` / `pin.*` | 热生效，原子替换配置快照 |
-| `models[].enabled` / `quality` / `capabilities` / `context_limit` / `max_output` | 热生效 |
+| `models[].enabled` / `quality` / `capabilities` / `context_limit` / `max_output` / `thinking` | 热生效 |
 | `pricing.*` / `plans.*` / `cache.*` / `isolation.limits.*` | 热生效 |
 | `server.api_keys` | 热生效（下一次请求起使用新密钥集合） |
 | `admin.addr` / `admin.token_env` / `server.addr` / `redis.*` / `protocols.*` / `telemetry.decision_log` / `telemetry.shadow_log` / `telemetry.metrics_addr` | 需重启；`config set` 返回 `restart_required: true`，写入覆盖但不立即应用 |

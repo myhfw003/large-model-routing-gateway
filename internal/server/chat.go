@@ -164,6 +164,12 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 	}
 	decision.PinConflict = res.PinConflict
 
+	// 固定模型的请求不走复杂度评分，决策里没有档位。思考强度要按任务强度定，
+	// 这里补一次评分，让 adaptive 模式在固定模型时也有档位可用。
+	if decision.Bucket == "" {
+		decision.Bucket = router.ScoreComplexity(req, cfg, estTokens).Bucket
+	}
+
 	// 客户端点名模型导致绕过自动路由时计数（§17.4）。
 	//
 	// 这类请求不会经过复杂度评分与订阅加权，因此订阅额度不会被优先使用；
@@ -255,6 +261,8 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Reques
 			lastErr = err
 			continue
 		}
+		// 思考开关与强度：adaptive 模式下由网关按任务复杂度档位定（§5.4）。
+		up.Thinking, up.Effort = resolveThinking(m, decision.Bucket)
 		attempts++
 		resp, err = s.providers.Chat(ctx, up, req)
 		if err == nil {
@@ -396,6 +404,8 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 			lastErr = err
 			continue
 		}
+		// 思考开关与强度：adaptive 模式下由网关按任务复杂度档位定（§5.4）。
+		up.Thinking, up.Effort = resolveThinking(m, decision.Bucket)
 		attempts++
 		ch, err = s.providers.ChatStream(streamCtx, up, req)
 		if err == nil {
