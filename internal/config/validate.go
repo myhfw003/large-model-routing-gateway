@@ -22,6 +22,14 @@ const (
 	TierLight  = "light"
 )
 
+// TPM 桶的归组方式（isolation.limits.per_agent.tpm_scope）。
+const (
+	// TPMScopeAgent 是默认值：同一 client+agent 共用一个 TPM 桶。
+	TPMScopeAgent = "agent"
+	// TPMScopeSession 让每个会话（含 subagent）各自一个 TPM 桶。
+	TPMScopeSession = "session"
+)
+
 // 模型级思考开关（models[].thinking）。
 const (
 	// ThinkingAuto 跟随客户端：客户端要求思考就开，否则关掉。
@@ -186,6 +194,12 @@ func (c *Config) Validate() error {
 	default:
 		add("routing.on_subscription_exhausted 必须是 %q 或 %q",
 			SubscriptionExhaustedRoute, SubscriptionExhaustedPayg)
+	}
+
+	switch c.Isolation.Limits.PerAgent.TPMScope {
+	case "", TPMScopeAgent, TPMScopeSession:
+	default:
+		add("isolation.limits.per_agent.tpm_scope 必须是 %q 或 %q", TPMScopeAgent, TPMScopeSession)
 	}
 
 	switch c.Agents.UnknownModel {

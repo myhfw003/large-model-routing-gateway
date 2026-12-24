@@ -541,7 +541,8 @@ curl -sS -X POST http://127.0.0.1:10007/v1/chat/completions \
 - Agent 每轮**重发全量对话**（含工具结果），输入 token 随轮次线性增长 → 稳定前缀与上下文裁剪的收益被放大，但也更容易把 C0 任务误判成 C2。复杂度评分中 `prompt_tokens` 应按「增量 token」做衰减，或与 `turns` 分别归一，避免长会话一律走强模型。
 - Agent 自带重试（`request_max_retries` / `stream_max_retries`），网关侧 `max_attempts` 需与客户端错开，避免 2×2=4 次调用；响应头返回 `X-GW-Attempt`，日志按 `request_id` 去重。
 - 用户随时中断 → `r.Context()` 取消必须立即中止上游推理，否则继续烧输出 token（§12）。
-- 1M 长上下文可能超过模型 `context_limit`，应裁剪而非直接 400，裁剪动作写入决策日志。注意 Claude Code 对它不认识的模型名默认按 200K 窗口工作，可用 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` 等变量调整。
+- 1M 长上下文可能超过模型 `context_limit`，应压缩/裁剪而非直接 400，动作写入决策日志（`context_compressed:N` / `context_trimmed:N`）。注意 Claude Code 对它不认识的模型名默认按 200K 窗口工作，可用 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` 等变量调整。
+- **上下文压缩与裁剪（2026-12-24 重写）**：超预算时先做压缩——把最旧的工具结果压成「头 400 字符 + 省略标记 + 尾 200 字符」（`tool_result` 是长会话上下文的大头），不删消息、不动 tool_call 配对；仍然超预算才从最旧的 user 回合整轮丢弃。丢弃后要清掉开头的不完整残段（孤立的工具结果与领先的 assistant）：Anthropic 协议的 `tool_result` 装在 user 消息里（parts 为 `PartToolResult`），裁剪点落在它上面时配对的 assistant `tool_calls` 已被裁掉，留着会被上游 400 拒绝（DeepSeek「Messages with role 'tool' must be a response to a preceding message with 'tool_calls'」、MiniMax「tool result's tool id(...) not found」）。2026-12-22 247 上 70 条此类 400 全是裁剪造成的。
 - 建议为每个 Agent Profile 设默认 `DefaultHints`（如 Claude Code 默认 `quality=balanced`、后台小模型走 `auto:cheap`），让路由偏好可配置而非散落在代码里。
 
 ### 4.14 多 Agent 并发共存（同一主机同时接入）
@@ -569,6 +570,8 @@ HTTP 请求 → Identify(Profile) → Auth(ClientIdentity) → 独立 IR Request
 
 **限流与公平性**：按 `(clientID, agent, model)` 三维滑动窗口限流（RPM / TPM / 并发数），避免某个 Agent 的循环把订阅额度打满后其余 Agent 集体降级。
 
+**TPM 归组 `isolation.limits.per_agent.tpm_scope`**（2026-12-24 新增）：`agent`（默认）同一 client+agent 共用一个 TPM 桶；`session` 让每个会话（含 subagent，键取裁剪前的会话指纹）各自一个桶——并发跑十多个 subagent 时不再互相挤占。RPM 仍按 agent 计。参考 Bifrost 的做法：限额按最小归组维度切分、超限即拒，不做排队。247 上曾因共用桶 + 单请求 30~85 万 token（裁剪后新增 token 按全量计）触发 1790 次 TPM 拒绝。
+
 > **TPM 按「新增 token」计（2026-12-16 实现）**：Agent 每轮把整段对话重发一次，一次请求 30 万输入 token 里 99% 是上一轮已经算过的内容，上游按缓存价计费、也不产生新的推理成本。TPM 若按整段请求计，闸门会在真实用量远没到上限时就误拒——2026-12-15 在 247 上就是这么把正常请求挡掉的（8 次请求、实际 250 万 token，第 9 次被拒）。现在的口径是：`新增 = 估算输入 − 上一轮被上游缓存命中的部分`，且**只有前缀稳定时**（上一轮的 system、工具定义、历史逐字未变）才抵扣；前缀变了缓存必然失效，整段都算新增。抵扣用的缓存命中量取自上游 `usage.prompt_cache_hit_tokens`（实测口径，不是估算值），按会话记住 30 分钟。
 
 > **token 估算口径已按上游校准（2026-12-16）**：估算器原按「1 个汉字 1 个 token」算，实测同一份 9 万汉字的请求体网关估 85,504、上游实报 51,074，高估 1.67 倍。改成「1 字 ≈ 0.6 token」后与上游基本对齐。这个估算同时用于 TPM 闸门、额度预扣与复杂度特征，高估会让网关提前误拒，也会让额度预扣多占在途额度。`model` 维度分两段：准入阶段按客户端请求的模型名（含别名）限流，结算阶段按实际调用的模型回写（§3.2）；可选 `agents.profiles[].quota_share` 为关键 Agent 预留订阅额度比例（默认不预留，先到先得）。额度耗尽时**所有 Agent 一致回落** DeepSeek，不出现「部分 Agent 能用 MiniMax、部分不能」的不确定状态。
@@ -589,7 +592,7 @@ isolation:
   cache_key_include_client: true
   response_state_namespace: client
   limits:
-    per_agent: { rpm: 120, tpm: 200000, concurrent: 16 }   # tpm 按「新增 token」计，见 §4.14
+    per_agent: { rpm: 120, tpm: 200000, concurrent: 16 }   # tpm 按「新增 token」计，见 §4.14；tpm_scope: agent(默认)|session
     global:    { concurrent: 64 }
 ```
 

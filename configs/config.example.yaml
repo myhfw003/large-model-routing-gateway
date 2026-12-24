@@ -45,7 +45,7 @@ isolation:                   # 多 Agent 并发共存，见 §4.14
   cache_key_include_client: true
   response_state_namespace: client   # previous_response_id 按 client 隔离
   limits:
-    per_agent: { rpm: 120, tpm: 200000, concurrent: 16 }
+    per_agent: { rpm: 120, tpm: 200000, concurrent: 16 }   # tpm_scope: agent(默认)|session(每会话一个桶)
     global:    { concurrent: 64 }
 
 health:                      # 熔断与健康判定（§5.3 / §5.6），全部热生效
@@ -148,7 +148,7 @@ plans:
     consumption:                # 100% 窗口对应多少 token；初值来自实测，运行时在线校准
       MiniMax-M4: 15000000          # 「十几 M」
       MiniMax-M3.1-Flash: 150000000 # 「将近 150M」
-      DeepSeek-Flash: 12800000      # 未实测：先按最保守的 M4 折算填，网关按窗口实际跌幅在线校准
+      DeepSeek-Flash: 100000000     # 2026-12-18 实测：比 M3.1-Flash 每 token 贵约 1.24 倍
 
 models:                       # quality 全部是占位值，没有测量依据；M4 之后用影子流量与回归集校准
   - id: MiniMax-M4

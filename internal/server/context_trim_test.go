@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -92,5 +93,128 @@ func TestTrimForContextNoopWhenFits(t *testing.T) {
 	}
 	if len(req.Absorbed) != 0 {
 		t.Errorf("未裁剪不应写 Absorbed: %v", req.Absorbed)
+	}
+}
+
+// Anthropic 协议把 tool_result 装在 user 消息里：裁剪点落在这类消息上时，
+// 不能把孤立的工具结果（或失去上文的 assistant）留在历史开头，否则上游 400
+// 「Messages with role 'tool' must be a response to a preceding message with
+// 'tool_calls'」/「tool result's tool id(...) not found」。
+// 2026-12-22 247 上 70 条这样的 400 就是裁剪点落在工具结果上造成的。
+func TestTrimForContextNoLeadingOrphanToolResult(t *testing.T) {
+	cfg := &config.Config{Models: []config.ModelConfig{{
+		ID: "m1", Provider: "p", Tier: config.TierStrong, ContextLimit: 2000,
+	}}}
+	big := strings.Repeat("旧", 2500)
+	req := &ir.Request{
+		Protocol: "messages",
+		Params:   ir.GenParams{MaxOutputTokens: 100},
+		Messages: []ir.Message{
+			{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: big}}},
+			{Role: ir.RoleAssistant, Parts: []ir.Part{{Kind: ir.PartToolUse, ToolCallID: "t1", ToolName: "read", Input: json.RawMessage(`{"p":"a"}`)}}},
+			{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartToolResult, ToolCallID: "t1", Output: json.RawMessage(`"ok"`)}}},
+			{Role: ir.RoleAssistant, Parts: []ir.Part{{Kind: ir.PartText, Text: "看到结果"}}},
+			{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: strings.Repeat("新", 1500)}}},
+		},
+	}
+
+	dropped := (&Server{}).trimForContext(req, cfg)
+	if dropped == 0 {
+		t.Fatal("应裁剪部分历史")
+	}
+	if len(req.Messages) == 0 {
+		t.Fatal("不应清空消息")
+	}
+	first := req.Messages[0]
+	if first.Role != ir.RoleUser {
+		t.Errorf("裁剪后首条应为 user，实际 %q", first.Role)
+	}
+	for _, p := range first.Parts {
+		if p.Kind == ir.PartToolResult {
+			t.Errorf("裁剪后开头仍是孤立的工具结果: %+v", first.Parts)
+		}
+	}
+	if got := token.EstimateRequest(req); got > 1900 {
+		t.Errorf("裁剪后估算 %d，应低于预算 1900", got)
+	}
+}
+
+// 混有正文的 user 消息（tool_result + text）只丢工具结果部分，正文保留。
+func TestTrimForContextDropsOrphanToolResultKeepsText(t *testing.T) {
+	cfg := &config.Config{Models: []config.ModelConfig{{
+		ID: "m1", Provider: "p", Tier: config.TierStrong, ContextLimit: 2000,
+	}}}
+	req := &ir.Request{
+		Protocol: "messages",
+		Params:   ir.GenParams{MaxOutputTokens: 100},
+		Messages: []ir.Message{
+			{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: strings.Repeat("旧", 2500)}}},
+			{Role: ir.RoleAssistant, Parts: []ir.Part{{Kind: ir.PartToolUse, ToolCallID: "t1", ToolName: "read", Input: json.RawMessage(`{}`)}}},
+			{Role: ir.RoleUser, Parts: []ir.Part{
+				{Kind: ir.PartToolResult, ToolCallID: "t1", Output: json.RawMessage(`"ok"`)},
+				{Kind: ir.PartText, Text: strings.Repeat("留", 500)},
+			}},
+		},
+	}
+
+	(&Server{}).trimForContext(req, cfg)
+	if len(req.Messages) == 0 {
+		t.Fatal("不应清空消息")
+	}
+	first := req.Messages[0]
+	if first.Role != ir.RoleUser || len(first.Parts) != 1 || first.Parts[0].Kind != ir.PartText {
+		t.Errorf("应只保留正文部分，实际 %+v", first)
+	}
+}
+
+// 超预算时先压缩旧的工具结果（保留头尾），不丢消息；配对仍然完整。
+func TestTrimForContextCompressesToolResultsBeforeDropping(t *testing.T) {
+	cfg := &config.Config{Models: []config.ModelConfig{{
+		ID: "m1", Provider: "p", Tier: config.TierStrong, ContextLimit: 4000,
+	}}}
+	huge := `"` + strings.Repeat("a", 60000) + `"`
+	req := &ir.Request{
+		Protocol: "messages",
+		Params:   ir.GenParams{MaxOutputTokens: 100},
+		System:   []ir.Part{{Kind: ir.PartText, Text: "系统提示"}},
+		Messages: []ir.Message{
+			{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: "开始"}}},
+			{Role: ir.RoleAssistant, Parts: []ir.Part{{Kind: ir.PartToolUse, ToolCallID: "t1", ToolName: "read", Input: json.RawMessage(`{"p":"a"}`)}}},
+			{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartToolResult, ToolCallID: "t1", Output: json.RawMessage(huge)}}},
+			{Role: ir.RoleAssistant, Parts: []ir.Part{{Kind: ir.PartText, Text: "好"}}},
+			{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: "继续"}}},
+		},
+	}
+	before := token.EstimateRequest(req)
+	if before <= 3900 {
+		t.Fatalf("构造的请求应超预算，实际估算 %d", before)
+	}
+
+	(&Server{}).trimForContext(req, cfg)
+	if len(req.Messages) != 5 {
+		t.Errorf("只压缩不丢消息时应保留 5 条，实际 %d", len(req.Messages))
+	}
+	if got := token.EstimateRequest(req); got > 3900 {
+		t.Errorf("压缩后估算 %d，应低于预算 3900", got)
+	}
+	// 配对完整：assistant tool_calls 后面紧跟同一 id 的 tool_result。
+	if req.Messages[1].Parts[0].ToolCallID != "t1" || req.Messages[2].Parts[0].ToolCallID != "t1" {
+		t.Errorf("工具调用配对被破坏: %+v / %+v", req.Messages[1], req.Messages[2])
+	}
+	out := string(req.Messages[2].Parts[0].Output)
+	if !strings.Contains(out, "旧工具结果已压缩") {
+		t.Errorf("工具结果应被压缩，实际长度 %d", len(out))
+	}
+	compressed, trimmed := false, false
+	for _, a := range req.Absorbed {
+		if strings.HasPrefix(a, "context_compressed:") {
+			compressed = true
+		}
+		if strings.HasPrefix(a, "context_trimmed:") {
+			trimmed = true
+		}
+	}
+	if !compressed || trimmed {
+		t.Errorf("应只记录压缩不记录丢弃: %v", req.Absorbed)
 	}
 }

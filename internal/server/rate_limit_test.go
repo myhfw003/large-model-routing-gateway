@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/myhfw003/large-model-routing-gateway/internal/config"
@@ -109,5 +110,44 @@ func TestRateLimitPerAgentIsolation(t *testing.T) {
 	second := postChat(t, srv.Handler(), basicBody, "sk-test", map[string]string{"X-GW-Agent": "workbuddy"})
 	if second.Code != http.StatusOK {
 		t.Errorf("不同 Agent 应各自计限流，状态码 = %d；body=%s", second.Code, second.Body.String())
+	}
+}
+
+// tpm_scope=session：每个会话（含 subagent）各自一个 TPM 桶，并发跑多个
+// subagent 时不再互相挤占；默认的 agent 作用域下它们共用一个桶。
+func TestTPMScopeSessionIsolatesConversations(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],
+		  "usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}`)
+	}))
+	defer up.Close()
+
+	convA := chatBody(strings.Repeat("x", 2400))
+	convB := chatBody(strings.Repeat("y", 2400))
+
+	// 默认 agent 作用域：两个会话共用一个 1200 token 的桶，B 被拒。
+	agentCfg := testConfig(up.URL)
+	agentCfg.Isolation.Limits.PerAgent.TPM = 1200
+	agentSrv, _, _ := newServer(t, agentCfg)
+	if rec := postChat(t, agentSrv.Handler(), convA, "sk-test", nil); rec.Code != http.StatusOK {
+		t.Fatalf("A 首个请求状态码 = %d", rec.Code)
+	}
+	if rec := postChat(t, agentSrv.Handler(), convB, "sk-test", nil); rec.Code != http.StatusTooManyRequests {
+		t.Errorf("agent 作用域下 B 应该被拒（共用一个桶），状态码 = %d", rec.Code)
+	}
+
+	// session 作用域：两个会话各有 1200，都能过；同一会话再发大请求才超。
+	sessCfg := testConfig(up.URL)
+	sessCfg.Isolation.Limits.PerAgent.TPM = 1200
+	sessCfg.Isolation.Limits.PerAgent.TPMScope = config.TPMScopeSession
+	sessSrv, _, _ := newServer(t, sessCfg)
+	if rec := postChat(t, sessSrv.Handler(), convA, "sk-test", nil); rec.Code != http.StatusOK {
+		t.Fatalf("session 作用域 A 状态码 = %d", rec.Code)
+	}
+	if rec := postChat(t, sessSrv.Handler(), convB, "sk-test", nil); rec.Code != http.StatusOK {
+		t.Errorf("session 作用域 B 应各自计限流，状态码 = %d；body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := postChat(t, sessSrv.Handler(), chatBody(strings.Repeat("x", 2400), "ok", strings.Repeat("z", 1600)), "sk-test", nil); rec.Code != http.StatusTooManyRequests {
+		t.Errorf("同一会话累计超限应被拒，状态码 = %d", rec.Code)
 	}
 }

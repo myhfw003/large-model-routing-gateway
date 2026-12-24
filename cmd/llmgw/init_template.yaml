@@ -35,7 +35,7 @@ isolation:
   cache_key_include_client: true
   response_state_namespace: client
   limits:
-    per_agent: { rpm: 120, tpm: 200000, concurrent: 16 }
+    per_agent: { rpm: 120, tpm: 200000, concurrent: 16 }   # tpm_scope: agent(默认)|session(每会话一个桶)
     global:    { concurrent: 64 }
 
 health:

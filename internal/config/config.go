@@ -158,9 +158,13 @@ type LimitsConfig struct {
 
 // AgentLimits 是单 Agent 的限流阈值。
 type AgentLimits struct {
-	RPM        int `yaml:"rpm"`
-	TPM        int `yaml:"tpm"`
-	Concurrent int `yaml:"concurrent"`
+	RPM int `yaml:"rpm"`
+	TPM int `yaml:"tpm"`
+	// TPMScope 决定 TPM 桶按什么归组：
+	//   agent（默认）  同一 client+agent 的请求共用一个桶
+	//   session        每个会话（含 subagent）各自一个桶，并发 subagent 不再互相挤占
+	TPMScope   string `yaml:"tpm_scope,omitempty"`
+	Concurrent int    `yaml:"concurrent"`
 }
 
 // GlobalLimits 是全局限流阈值。

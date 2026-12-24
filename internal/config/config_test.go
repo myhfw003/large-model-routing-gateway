@@ -481,3 +481,17 @@ func TestModelThinkingEffortValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateTPMScope(t *testing.T) {
+	for _, v := range []string{"", TPMScopeAgent, TPMScopeSession} {
+		src := validConfig + "\nisolation:\n  limits:\n    per_agent:\n      tpm: 1000\n      tpm_scope: " + v + "\n"
+		if v == "" {
+			src = validConfig + "\nisolation:\n  limits:\n    per_agent:\n      tpm: 1000\n"
+		}
+		mustParse(t, src)
+	}
+	_, err := Parse([]byte(validConfig + "\nisolation:\n  limits:\n    per_agent:\n      tpm_scope: user\n"))
+	if err == nil || !strings.Contains(err.Error(), "tpm_scope") {
+		t.Errorf("非法 tpm_scope 应报错: %v", err)
+	}
+}

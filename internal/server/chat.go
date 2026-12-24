@@ -136,6 +136,11 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 
 	tpm := cfg.Isolation.Limits.PerAgent.TPM
 	tpmKey := limitKey(clientName(r), req.AgentProfile)
+	// tpm_scope=session：每个会话（含 subagent）各自一个桶。默认按 client+agent
+	// 共用一个桶，多 subagent 并发时几个大请求就能把整桶打满、互相挤占（§4.14）。
+	if cfg.Isolation.Limits.PerAgent.TPMScope == config.TPMScopeSession && sessionKey != "" {
+		tpmKey += "\x00" + sessionKey
+	}
 	if !s.limiter.AllowTokens(tpmKey, tpm, newTokens, time.Now()) {
 		used := s.limiter.TokensUsed(tpmKey, time.Now())
 		err := fmt.Errorf("请求 token 超过每分钟限额：本轮新增 %d，最近一分钟已用 %d，上限 %d",
