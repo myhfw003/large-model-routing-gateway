@@ -196,6 +196,13 @@ func (c *Config) Validate() error {
 			SubscriptionExhaustedRoute, SubscriptionExhaustedPayg)
 	}
 
+	if c.Context.CompressRatio < 0 || c.Context.CompressRatio > 1 {
+		add("context.compress_ratio 必须在 0 到 1 之间")
+	}
+	if c.Context.KeepRecentMessages < 0 {
+		add("context.keep_recent_messages 不能为负")
+	}
+
 	switch c.Isolation.Limits.PerAgent.TPMScope {
 	case "", TPMScopeAgent, TPMScopeSession:
 	default:

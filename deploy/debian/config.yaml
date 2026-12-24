@@ -59,6 +59,10 @@ isolation:
     per_agent: { rpm: 120, tpm: 200000, concurrent: 16 }   # tpm_scope: agent(默认)|session(每会话一个桶)
     global:    { concurrent: 64 }
 
+context:                     # 上下文压缩（§4.13）
+  compress_ratio: 0.30       # 估算输入超过 (context_limit − max_output) × 该比例就压缩旧工具结果
+  keep_recent_messages: 8    # 最近多少条消息里的工具结果不压缩
+
 health:
   failure_threshold: 5        # 连续失败 5 次即熔断；免费层 429 频繁，这是主要保护
   cooldown: 30s

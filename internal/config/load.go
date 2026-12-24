@@ -90,6 +90,13 @@ func (c *Config) applyDefaults() {
 		s.MaxConcurrentStreams = 64
 	}
 
+	if c.Context.CompressRatio == 0 {
+		c.Context.CompressRatio = DefaultCompressRatio
+	}
+	if c.Context.KeepRecentMessages == 0 {
+		c.Context.KeepRecentMessages = DefaultKeepRecentMessages
+	}
+
 	r := &c.Redis
 	if r.AddrEnv == "" {
 		r.AddrEnv = "REDIS_ADDR"

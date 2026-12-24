@@ -218,3 +218,80 @@ func TestTrimForContextCompressesToolResultsBeforeDropping(t *testing.T) {
 		t.Errorf("应只记录压缩不记录丢弃: %v", req.Absorbed)
 	}
 }
+
+// 软阈值：上下文还远没到上限（约 30%），只要超过 compress_ratio 就把旧工具结果
+// 压短——长会话里工具结果占内容九成，不主动压每轮都要按全量扣订阅窗口。
+// 最近 keep_recent_messages 条里的工具结果保持原样。
+func TestTrimForContextProactiveCompression(t *testing.T) {
+	cfg := &config.Config{
+		Models:  []config.ModelConfig{{ID: "m1", Provider: "p", Tier: config.TierStrong, ContextLimit: 20000}},
+		Context: config.ContextConfig{CompressRatio: 0.30, KeepRecentMessages: 2},
+	}
+	huge := `"` + strings.Repeat("a", 30000) + `"` // ~7500 token，上限 20000 的 37%
+	req := &ir.Request{
+		Protocol: "messages",
+		Params:   ir.GenParams{MaxOutputTokens: 100},
+		Messages: []ir.Message{
+			{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: "开始"}}},
+			{Role: ir.RoleAssistant, Parts: []ir.Part{{Kind: ir.PartToolUse, ToolCallID: "t1", ToolName: "read", Input: json.RawMessage(`{}`)}}},
+			{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartToolResult, ToolCallID: "t1", Output: json.RawMessage(huge)}}},
+			{Role: ir.RoleAssistant, Parts: []ir.Part{{Kind: ir.PartText, Text: "好"}}},
+			{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: "继续"}}},
+		},
+	}
+	before := token.EstimateRequest(req)
+	if before >= 19000 {
+		t.Fatalf("构造的请求应未超上限但超过软阈值，实际估算 %d", before)
+	}
+
+	(&Server{}).trimForContext(req, cfg)
+	if len(req.Messages) != 5 {
+		t.Errorf("压缩阶段不应丢消息，实际 %d 条", len(req.Messages))
+	}
+	if got := token.EstimateRequest(req); got >= 3000 {
+		t.Errorf("压缩后估算 %d，应远小于压缩前 %d", got, before)
+	}
+	if !strings.Contains(string(req.Messages[2].Parts[0].Output), "旧工具结果已压缩") {
+		t.Error("旧工具结果应被压缩")
+	}
+}
+
+// 最近 keep_recent_messages 条里的工具结果不动；只有超过硬上限时才连它们一起压。
+func TestTrimForContextKeepsRecentToolResults(t *testing.T) {
+	cfg := &config.Config{
+		Models:  []config.ModelConfig{{ID: "m1", Provider: "p", Tier: config.TierStrong, ContextLimit: 20000}},
+		Context: config.ContextConfig{CompressRatio: 0.30, KeepRecentMessages: 2},
+	}
+	recentHuge := `"` + strings.Repeat("b", 12000) + `"` // ~3000 token
+	req := &ir.Request{
+		Protocol: "messages",
+		Params:   ir.GenParams{MaxOutputTokens: 100},
+		Messages: []ir.Message{
+			{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: "开始"}}},
+			{Role: ir.RoleAssistant, Parts: []ir.Part{{Kind: ir.PartToolUse, ToolCallID: "t1", ToolName: "read", Input: json.RawMessage(`{}`)}}},
+			{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartToolResult, ToolCallID: "t1", Output: json.RawMessage(recentHuge)}}},
+			{Role: ir.RoleAssistant, Parts: []ir.Part{{Kind: ir.PartText, Text: "好"}}},
+			{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: "继续"}}},
+		},
+	}
+	(&Server{}).trimForContext(req, cfg)
+	// 工具结果在第 3 条消息，属于最近 2 条之外的旧消息，应被压缩；
+	// 把 keep_recent 改成 5，则它在受保护范围内，原样保留。
+	req2 := &ir.Request{
+		Protocol: "messages",
+		Params:   ir.GenParams{MaxOutputTokens: 100},
+		Messages: []ir.Message{
+			{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: "开始"}}},
+			{Role: ir.RoleAssistant, Parts: []ir.Part{{Kind: ir.PartToolUse, ToolCallID: "t1", ToolName: "read", Input: json.RawMessage(`{}`)}}},
+			{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartToolResult, ToolCallID: "t1", Output: json.RawMessage(recentHuge)}}},
+			{Role: ir.RoleAssistant, Parts: []ir.Part{{Kind: ir.PartText, Text: "好"}}},
+			{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: "继续"}}},
+		},
+	}
+	cfg2 := *cfg
+	cfg2.Context.KeepRecentMessages = 5
+	(&Server{}).trimForContext(req2, &cfg2)
+	if strings.Contains(string(req2.Messages[2].Parts[0].Output), "旧工具结果已压缩") {
+		t.Error("keep_recent_messages 内的工具结果不应被压缩")
+	}
+}

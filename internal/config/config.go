@@ -62,6 +62,7 @@ type Config struct {
 	Cache      CacheConfig      `yaml:"cache"`
 	Scheduling SchedulingConfig `yaml:"scheduling"`
 	Telemetry  TelemetryConfig  `yaml:"telemetry"`
+	Context    ContextConfig    `yaml:"context"`
 
 	// skipPoolValidation 为 true 时跳过依赖模型池的校验。
 	// 模型可能定义在上游配置文件里，单独校验主配置时这些检查没有意义；
@@ -142,6 +143,22 @@ func (u UIConfig) UIEnabled() bool { return u.Enabled == nil || *u.Enabled }
 
 // UIReadOnly 判断看板是否只读（默认只读）。
 func (u UIConfig) UIReadOnly() bool { return u.ReadOnly == nil || *u.ReadOnly }
+
+// ContextConfig 是上下文压缩参数（§4.13）。
+type ContextConfig struct {
+	// CompressRatio 是触发压缩的软阈值：估算输入 token 超过
+	// (context_limit − max_output) × CompressRatio 时，把旧工具结果压成
+	// 「头 + 省略标记 + 尾」的短文本。默认 0.30；设为 1 表示只在超上限时才压缩。
+	CompressRatio float64 `yaml:"compress_ratio"`
+	// KeepRecentMessages 是最近多少条消息里的工具结果不压缩。默认 8。
+	KeepRecentMessages int `yaml:"keep_recent_messages"`
+}
+
+// 上下文压缩默认值。
+const (
+	DefaultCompressRatio      = 0.30
+	DefaultKeepRecentMessages = 8
+)
 
 // IsolationConfig 是多 Agent 并发共存相关的隔离参数（§4.14）。
 type IsolationConfig struct {

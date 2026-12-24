@@ -56,11 +56,27 @@ func (s *Server) trimForContext(req *ir.Request, cfg *config.Config) int {
 	if budget < 1 {
 		budget = limit
 	}
-	if token.EstimateRequest(req) <= budget {
-		return 0
+	est := token.EstimateRequest(req)
+	// 软阈值：估算 token 超过 context_limit × compress_ratio 就先压缩旧工具结果，
+	// 不等超限。长会话里工具结果占内容九成，不主动压的话每轮重发的整段上下文
+	// 都会按全量扣订阅窗口（缓存命中照样扣）。
+	compressTarget := budget
+	if r := cfg.Context.CompressRatio; r > 0 && r < 1 {
+		if t := int(float64(budget) * r); t < compressTarget {
+			compressTarget = t
+		}
 	}
-
-	changed := compressOldToolResults(req, budget)
+	changed := 0
+	if est > compressTarget {
+		// 先只压「最近 keep_recent_messages 条之外」的旧工具结果：压缩结果只取决于
+		// 内容本身，前缀大部分保持稳定，上游缓存还能命中。
+		changed += compressOldToolResults(req, cfg.Context.KeepRecentMessages)
+		est = token.EstimateRequest(req)
+	}
+	if est > budget {
+		// 旧工具结果全压完还不够，连最近几轮的也压。
+		changed += compressOldToolResults(req, 0)
+	}
 
 	dropped := 0
 	for token.EstimateRequest(req) > budget && len(req.Messages) > 1 {
@@ -79,25 +95,23 @@ func (s *Server) trimForContext(req *ir.Request, cfg *config.Config) int {
 	return changed + dropped
 }
 
-// compressOldToolResults 把最旧的工具结果压成「头 + 省略标记 + 尾」，
-// 直到估算 token 回到预算内。返回被压缩的工具结果个数。
+// compressOldToolResults 把「最近 keepRecent 条之外」的工具结果压成
+// 「头 + 省略标记 + 尾」。返回被压缩的工具结果个数。
 //
 // 只压缩 tool_result 的正文，不删消息、不动 tool_call 配对，所以压缩后的
 // 历史对上游仍然合法；它把「整轮丢弃」从常态降为兜底。
-func compressOldToolResults(req *ir.Request, budget int) int {
-	est := token.EstimateRequest(req)
-	if est <= budget {
-		return 0
+//
+// 压缩结果只取决于该工具结果自身的内容，与其它消息无关：随着会话增长，
+// 新的旧工具结果被压成长度固定的短文本，前面的部分保持不变，上游前缀缓存
+// 仍能命中大段。
+func compressOldToolResults(req *ir.Request, keepRecent int) int {
+	if keepRecent < 0 {
+		keepRecent = 0
 	}
+	until := len(req.Messages) - keepRecent
 	compressed := 0
-	for i := range req.Messages {
-		if est <= budget {
-			break
-		}
+	for i := 0; i < until; i++ {
 		for j := range req.Messages[i].Parts {
-			if est <= budget {
-				break
-			}
 			p := &req.Messages[i].Parts[j]
 			if p.Kind != ir.PartToolResult {
 				continue
@@ -110,18 +124,11 @@ func compressOldToolResults(req *ir.Request, budget int) int {
 			if stub == text {
 				continue
 			}
-			before := token.EstimatePart(*p)
 			out, err := json.Marshal(stub)
 			if err != nil {
 				continue
 			}
 			p.Output = out
-			after := token.EstimatePart(*p)
-			if before > after {
-				est -= before - after
-			} else {
-				est = token.EstimateRequest(req)
-			}
 			compressed++
 		}
 	}
