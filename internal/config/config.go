@@ -403,7 +403,21 @@ type RoutingConfig struct {
 	// （同模型改用按量 Key）也算自动花钱。客户端点名某个按量模型、
 	// 或全局 pin 到按量模型不受影响——那是显式意图。
 	AllowPaygFallback bool `yaml:"allow_payg_fallback"`
+	// QuotaPressure 是额度压力降档：套餐窗口剩余低于阈值时，复杂任务也优先走
+	// light 档，避免强模型把窗口烧光（参考 magpie 的 pace 思路）。
+	QuotaPressure QuotaPressureConfig `yaml:"quota_pressure"`
 }
+
+// QuotaPressureConfig 是额度压力降档的参数。
+type QuotaPressureConfig struct {
+	// Enabled 打开后才生效（默认关闭）。
+	Enabled bool `yaml:"enabled"`
+	// MinRemainingPct：套餐 5 小时窗口剩余百分比低于该值时触发降档（默认 20）。
+	MinRemainingPct float64 `yaml:"min_remaining_pct"`
+}
+
+// DefaultQuotaPressurePct 是额度压力降档的默认阈值（窗口剩余百分比）。
+const DefaultQuotaPressurePct = 20.0
 
 // StickyConfig 是会话粘性的参数。
 //

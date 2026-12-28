@@ -582,3 +582,19 @@ func newToken() string {
 	}
 	return "res_" + hex.EncodeToString(b[:])
 }
+
+// RemainingWindowPct 返回某套餐 5 小时窗口的剩余百分比；没有快照或快照过期
+// （超过 10 分钟未同步）时返回 ok=false。供路由的额度压力降档使用。
+func (m *Manager) RemainingWindowPct(plan string) (float64, bool) {
+	if m.backend == nil || plan == "" {
+		return 0, false
+	}
+	snap, ok, err := m.backend.GetSnapshot(context.Background(), plan)
+	if err != nil || !ok {
+		return 0, false
+	}
+	if time.Since(snap.SyncedAt) > 10*time.Minute {
+		return 0, false
+	}
+	return snap.PctRemaining, true
+}

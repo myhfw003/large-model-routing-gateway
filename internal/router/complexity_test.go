@@ -3,6 +3,7 @@ package router
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/myhfw003/large-model-routing-gateway/internal/config"
 	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
@@ -251,5 +252,50 @@ func TestRescoreMatchesScore(t *testing.T) {
 	low, lowBucket := Rescore(cfg, map[string]float64{FeaturePromptTokens: 0, FeatureTurns: 0})
 	if lowBucket != BucketC0 || low > 0.1 {
 		t.Fatalf("全低特征应判 C0，实际 score=%.2f bucket=%s", low, lowBucket)
+	}
+}
+
+// 额度压力降档（参考 magpie 的 pace）：套餐窗口剩余低于阈值时，强档任务也优先走
+// light 档，避免强模型把窗口一次性烧光；额度充足时行为不变。
+type pressureGate struct {
+	pct float64
+	ok  bool
+}
+
+func (g pressureGate) Allowed(config.ModelConfig, int, time.Time) (bool, string) { return true, "" }
+func (g pressureGate) RemainingWindowPct(string) (float64, bool)                 { return g.pct, g.ok }
+
+func TestEngineQuotaPressureDowngradesStrong(t *testing.T) {
+	cfg := complexityConfig()
+	cfg.Routing.Mode = config.ModeComplexity
+	cfg.Routing.QuotaPressure = config.QuotaPressureConfig{Enabled: true, MinRemainingPct: 20}
+	req := simpleRequest(ir.AliasAuto)
+	req.Messages[0].Parts[0].Text = "请从零实现一个分布式一致性协议，并做根因分析"
+
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	decideWith := func(g QuotaGate) *Decision {
+		d, err := NewEngine().Decide(req, cfg, nil, g, now, token.EstimateRequest(req))
+		if err != nil {
+			t.Fatalf("Decide() 报错: %v", err)
+		}
+		return d
+	}
+
+	if d := decideWith(pressureGate{pct: 80, ok: true}); d.Tier != config.TierStrong {
+		t.Fatalf("额度充足时 C2 应走 strong，实际 tier=%s model=%s", d.Tier, d.Model)
+	}
+	d := decideWith(pressureGate{pct: 10, ok: true})
+	if d.Tier != config.TierLight {
+		t.Errorf("窗口仅剩 10%% 时应降档到 light，实际 tier=%s model=%s", d.Tier, d.Model)
+	}
+	if !strings.Contains(d.Reason, "quota_pressure") {
+		t.Errorf("决策理由应说明额度压力降档，实际 %s", d.Reason)
+	}
+	// 拿不到快照（ok=false）或闸门没实现 PressureGate 时不降档。
+	if d := decideWith(pressureGate{ok: false}); d.Tier != config.TierStrong {
+		t.Errorf("没有快照时不应降档，实际 tier=%s", d.Tier)
+	}
+	if d := decide(t, cfg, req, nil); d.Tier != config.TierStrong {
+		t.Errorf("没实现 PressureGate 的闸门不应降档，实际 tier=%s", d.Tier)
 	}
 }

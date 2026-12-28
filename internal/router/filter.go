@@ -23,6 +23,12 @@ type QuotaGate interface {
 	Allowed(m config.ModelConfig, estTokens int, now time.Time) (bool, string)
 }
 
+// PressureGate 是额度闸门可选实现的能力：返回某套餐窗口的剩余百分比。
+// 额度压力降档（routing.quota_pressure）用它判断要不要把复杂任务降到 light 档。
+type PressureGate interface {
+	RemainingWindowPct(plan string) (float64, bool)
+}
+
 // ModelScore 是单个候选模型的打分明细，RejectReason 非空表示被硬过滤（§5.5）。
 type ModelScore struct {
 	Model        string  `json:"model"`

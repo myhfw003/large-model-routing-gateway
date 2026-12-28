@@ -218,6 +218,11 @@ func (c *Config) Validate() error {
 	if c.Isolation.Limits.QueueWaitMillis < 0 {
 		add("isolation.limits.queue_wait_ms 不能为负")
 	}
+	if c.Routing.QuotaPressure.Enabled {
+		if p := c.Routing.QuotaPressure.MinRemainingPct; p < 0 || p > 100 {
+			add("routing.quota_pressure.min_remaining_pct 必须在 0 到 100 之间")
+		}
+	}
 	if v := c.Routing.Complexity.StaleInstructionTurns; v != nil && *v < 0 {
 		add("routing.complexity.stale_instruction_turns 不能为负")
 	}

@@ -84,6 +84,31 @@ func (e *Engine) Schedule(cfg *config.Config) *cost.Schedule {
 // req.Model 必须是 Resolve 解析后的档位；req.Pin 非 nil 时走固定模型直连。
 // est 是调用方在裁剪历史后统一估算的输入 token 数，与 TPM 预扣、额度预扣、
 // 用量估算、影子流量共用同一份，避免各环节重复估算出不同结果。
+// strongPlanRemaining 返回强档订阅套餐 5 小时窗口的剩余百分比（取各套餐里最小的）。
+// 额度闸门没实现 PressureGate 或没有快照时返回 ok=false，不降档。
+func strongPlanRemaining(cfg *config.Config, q QuotaGate) (float64, bool) {
+	pg, ok := q.(PressureGate)
+	if !ok {
+		return 0, false
+	}
+	seen := map[string]bool{}
+	best, found := 0.0, false
+	for _, m := range cfg.Models {
+		if m.Tier != config.TierStrong || m.Plan == "" || !m.IsEnabled() || seen[m.Plan] {
+			continue
+		}
+		seen[m.Plan] = true
+		pct, ok := pg.RemainingWindowPct(m.Plan)
+		if !ok {
+			continue
+		}
+		if !found || pct < best {
+			best, found = pct, true
+		}
+	}
+	return best, found
+}
+
 func (e *Engine) Decide(req *ir.Request, cfg *config.Config, h Health, q QuotaGate, now time.Time, est int) (*Decision, error) {
 	exp := expectedOutput(req)
 	schedule := e.scheduleFor(cfg.Pricing.PeakHours)
@@ -211,6 +236,26 @@ func (e *Engine) decideAuto(req *ir.Request, cfg *config.Config, h Health, q Quo
 		}
 	}
 
+	// 额度压力降档（§5.3，参考 magpie 的 pace）：套餐窗口剩余低于阈值时，
+	// 强档任务也优先走 light 档，避免强模型把窗口一次性烧光。
+	// 只有显式要求高质量（Hints.Quality=high）时不降。
+	pressureNote := ""
+	if qp := cfg.Routing.QuotaPressure; qp.Enabled && c.Tier == config.TierStrong &&
+		!strings.EqualFold(req.Hints.Quality, "high") {
+		threshold := qp.MinRemainingPct
+		if threshold <= 0 {
+			threshold = config.DefaultQuotaPressurePct
+		}
+		if pct, ok := strongPlanRemaining(cfg, q); ok && pct < threshold {
+			c.Tier = ""
+			costFirst = true
+			if c.MinQuality > cfg.Routing.MinQuality.C1 {
+				c.MinQuality = cfg.Routing.MinQuality.C1
+			}
+			pressureNote = fmt.Sprintf("；套餐窗口仅剩 %.0f%%（低于 %.0f%%），降档到 light 优先（quota_pressure）", pct, threshold)
+		}
+	}
+
 	accepted, rejected := evaluate(req, cfg, c, h, q, schedule, now)
 	// 两遍评估：先只看订阅模型与免费模型，一个都接不了（额度用尽、能力不够、
 	// 质量不达标）时，允许按量兜底才把按量模型放进来再算一遍。
@@ -248,7 +293,7 @@ func (e *Engine) decideAuto(req *ir.Request, cfg *config.Config, h Health, q Quo
 	// allAccepted 保留完整候选用于决策日志；accepted 收窄为最终可选的档位。
 	allAccepted := accepted
 	fallbackPool := accepted
-	tierNote := ""
+	tierNote := pressureNote
 	usedLightTier := false
 	if costFirst {
 		light, strong := splitByTier(accepted)
