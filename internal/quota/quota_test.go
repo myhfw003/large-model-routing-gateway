@@ -455,3 +455,18 @@ func TestApplySnapshotKeepsCooldownWhileDraining(t *testing.T) {
 		t.Fatal("冷却期内且额度未恢复，不应放行")
 	}
 }
+
+// 同一窗口内剩余下降时记录消耗速度（百分点/小时），供耗尽预测用。
+func TestApplySnapshotRecordsBurnRate(t *testing.T) {
+	m, backend := testManager(t)
+	now := time.Now()
+	first := Snapshot{PctRemaining: 80, WindowStart: now.Add(-time.Minute), ResetAt: now.Add(4 * time.Hour), SyncedAt: now}
+	m.ApplySnapshot(context.Background(), "plan", first)
+	second := Snapshot{PctRemaining: 70, WindowStart: first.WindowStart, ResetAt: first.ResetAt, SyncedAt: now.Add(30 * time.Minute)}
+	m.ApplySnapshot(context.Background(), "plan", second)
+	st := m.Statuses(context.Background())
+	if len(st) == 0 || st[0].BurnPctPerHour < 19 || st[0].BurnPctPerHour > 21 {
+		t.Fatalf("30 分钟掉 10%% 应约 20%%/小时，实际 %+v", st)
+	}
+	_ = backend
+}

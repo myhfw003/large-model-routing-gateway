@@ -115,6 +115,9 @@ type Request struct {
 	// StickyModel 是会话粘性提示：上一轮实际调用的模型（provider/model）。
 	// 由网关填写，路由在打分时给它一点加成，以保住上游的前缀缓存（§7）。
 	StickyModel string
+	// IntentHint 是意图分类器给出的档位（simple / standard / complex）。
+	// 非空时复杂度评分按它直接定档（§5.2）。
+	IntentHint string
 	// AllowPaygFallback 表示本次请求允许在「订阅模型一个都接不了」时改用按量模型。
 	//
 	// 由网关填写：配置的 routing.allow_payg_fallback（永久开关）与临时开关

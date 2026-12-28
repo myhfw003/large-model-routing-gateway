@@ -171,12 +171,21 @@ type IsolationConfig struct {
 type LimitsConfig struct {
 	PerAgent AgentLimits  `yaml:"per_agent"`
 	Global   GlobalLimits `yaml:"global"`
+	// QueueWaitMillis 是并发槽位满时最多排队等待多少毫秒，0 表示立刻 429。
+	// 只对并发限制排队；RPM/TPM/预算超限不排队。
+	QueueWaitMillis int `yaml:"queue_wait_ms,omitempty"`
 }
 
 // AgentLimits 是单 Agent 的限流阈值。
 type AgentLimits struct {
 	RPM int `yaml:"rpm"`
 	TPM int `yaml:"tpm"`
+	// DailyTokens / WeeklyTokens 是按 (client, agent) 的 token 预算（0 表示不限）。
+	// 每日按本地零点重置，每周从本地周一零点起算；到达上限后新请求直接 429。
+	// 防止某个 Agent 循环或多 subagent 把订阅窗口一口气烧光（参考 magpie 的
+	// gateway-key limit）。
+	DailyTokens  int64 `yaml:"daily_tokens,omitempty"`
+	WeeklyTokens int64 `yaml:"weekly_tokens,omitempty"`
 	// TPMScope 决定 TPM 桶按什么归组：
 	//   agent（默认）  同一 client+agent 的请求共用一个桶
 	//   session        每个会话（含 subagent）各自一个桶，并发 subagent 不再互相挤占
@@ -410,12 +419,27 @@ type PinConfig struct {
 type ComplexityConfig struct {
 	Weights    map[string]float64 `yaml:"weights"`
 	Thresholds Thresholds         `yaml:"thresholds"`
+	// Classifier 是意图分类器：启用后由一个小模型读当前任务文本给档位
+	// （simple / standard / complex），取代关键词打分（§5.2）。
+	Classifier ClassifierConfig `yaml:"classifier,omitempty"`
 	// StaleInstructionTurns 是「指令过期」的判定阈值：最后一条带正文的用户消息
 	// 之后 assistant 回合达到这个数，说明当前是在执行而不是在下指令——此时
 	// 任务文本里的重任务/多步/长输出关键词不再作数，避免一条设计类指令让后续
 	// 所有例行执行回合都被判成 C2 走强模型。省略时为 2；0 表示关闭该判定。
 	StaleInstructionTurns *int `yaml:"stale_instruction_turns,omitempty"`
 }
+
+// ClassifierConfig 是意图分类器的配置。
+type ClassifierConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// Model 是判档用的小模型（引用形式 provider/id 或裸 id）；空则取配置里的
+	// 第一个 light 档订阅模型。
+	Model   string   `yaml:"model,omitempty"`
+	Timeout Duration `yaml:"timeout,omitempty"`
+}
+
+// DefaultClassifierTimeout 是意图分类器调用的默认超时。
+const DefaultClassifierTimeout = Duration(8 * time.Second)
 
 // DefaultStaleInstructionTurns 是指令过期判定的默认阈值（assistant 回合数）。
 const DefaultStaleInstructionTurns = 2

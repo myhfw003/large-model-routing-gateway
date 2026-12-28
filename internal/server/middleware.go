@@ -85,7 +85,15 @@ func (s *Server) rateLimit(next http.Handler) http.Handler {
 		key := limitKey(clientName(r), agentName)
 		per := cfg.Isolation.Limits.PerAgent
 
-		release, ok := s.limiter.Acquire(key, per.Concurrent, cfg.Isolation.Limits.Global.Concurrent)
+		// 并发槽位满时按 queue_wait_ms 短暂排队（参考 magpie 的并发 lane），
+		// 排队等不到再 429；queue_wait_ms=0 时立即拒绝（原行为）。
+		var release func()
+		var ok bool
+		if wait := time.Duration(cfg.Isolation.Limits.QueueWaitMillis) * time.Millisecond; wait > 0 {
+			release, ok = s.limiter.AcquireWait(r.Context(), key, per.Concurrent, cfg.Isolation.Limits.Global.Concurrent, wait)
+		} else {
+			release, ok = s.limiter.Acquire(key, per.Concurrent, cfg.Isolation.Limits.Global.Concurrent)
+		}
 		if !ok {
 			writeErrorFor(w, protocolForPath(r.URL.Path), http.StatusTooManyRequests,
 				"rate_limit_exceeded", "并发请求数超过限制", "rate_limit_exceeded")
@@ -164,4 +172,12 @@ func recoverPanic(next http.Handler) http.Handler {
 		}()
 		next.ServeHTTP(w, r)
 	})
+}
+
+// sessionHeader 取客户端自带的会话标识：X-GW-Session 优先，其次 X-Conversation-ID。
+func sessionHeader(r *http.Request) string {
+	if v := strings.TrimSpace(r.Header.Get("X-GW-Session")); v != "" {
+		return v
+	}
+	return strings.TrimSpace(r.Header.Get("X-Conversation-ID"))
 }

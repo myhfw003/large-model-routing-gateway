@@ -101,6 +101,11 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 	// 保住上游的自动前缀缓存（换模型要把整段上下文按全价重发）。
 	// 会话键在裁剪上下文之前算：裁剪会丢掉最旧的消息，键会跟着变。
 	sessionKey := cache.SessionKey(clientName(r), req.AgentProfile, req)
+	// 客户端带了会话标识头就用它当会话键（参考 magpie 用原生会话头识别会话）：
+	// 首条消息指纹遇到两段对话首句相同就会撞键。
+	if sid := sessionHeader(r); sid != "" {
+		sessionKey = cache.SessionKeyWithID(clientName(r), req.AgentProfile, sid)
+	}
 	r = r.WithContext(context.WithValue(r.Context(), ctxStickyKey, sessionKey))
 	req.StickyModel = s.sticky.Get(sessionKey)
 
@@ -149,6 +154,28 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 		writeErrorFor(w, req.Protocol, http.StatusTooManyRequests, "rate_limit_exceeded",
 			err.Error(), "rate_limit_exceeded")
 		return
+	}
+
+	// 日/周 token 预算（§4.14，参考 magpie 的 gateway-key limit）：防止某个 Agent
+	// 循环或多 subagent 把订阅窗口一口气烧光。按 (client, agent) 归组。
+	if daily, weekly := cfg.Isolation.Limits.PerAgent.DailyTokens, cfg.Isolation.Limits.PerAgent.WeeklyTokens; daily > 0 || weekly > 0 {
+		if denied, dayUsed, weekUsed := s.limiter.AllowBudgets(limitKey(clientName(r), req.AgentProfile), daily, weekly, int64(newTokens), time.Now()); denied != "" {
+			var err error
+			if denied == "day" {
+				err = fmt.Errorf("今日 token 预算已用完：已用 %d，上限 %d（本地零点重置）", dayUsed, daily)
+			} else {
+				err = fmt.Errorf("本周 token 预算已用完：已用 %d，上限 %d（本地周一零点重置）", weekUsed, weekly)
+			}
+			s.logFailure(r, req, nil, started, 0, err)
+			writeErrorFor(w, req.Protocol, http.StatusTooManyRequests, "rate_limit_exceeded",
+				err.Error(), "rate_limit_exceeded")
+			return
+		}
+	}
+
+	// 意图分类器（§5.2）：启用时用小模型给当前任务判档，取代关键词打分。
+	if hint := s.classifyIntent(r.Context(), req, cfg); hint != "" {
+		req.IntentHint = hint
 	}
 
 	// L1 精确缓存：命中直接返回，不参与路由、不消耗推理与额度（§7.2）。

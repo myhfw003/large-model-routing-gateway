@@ -19,6 +19,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/myhfw003/large-model-routing-gateway/internal/config"
+	"github.com/myhfw003/large-model-routing-gateway/internal/router"
 )
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -838,6 +839,70 @@ func (s *Server) handleDecisions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeAdminJSON(w, http.StatusOK, map[string]any{"decisions": records})
+}
+
+// handleDecisionReplay 用当前的复杂度权重/阈值重算历史请求的分档，看改权重之后
+// 这些请求会被分到哪一档（参考 magpie 的最近请求回放调参）。
+func (s *Server) handleDecisionReplay(w http.ResponseWriter, r *http.Request) {
+	cfg := s.deps.Config.Get()
+	tail := 500
+	if v := r.URL.Query().Get("tail"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			tail = n
+		}
+	}
+	records, err := tailDecisionLog(cfg.Telemetry.DecisionLog, tail, r.URL.Query().Get("agent"))
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	type sample struct {
+		Ts        string             `json:"ts"`
+		Model     string             `json:"model"`
+		OldBucket string             `json:"old_bucket"`
+		NewBucket string             `json:"new_bucket"`
+		OldScore  float64            `json:"old_score"`
+		NewScore  float64            `json:"new_score"`
+		Stale     bool               `json:"stale,omitempty"`
+		Features  map[string]float64 `json:"features,omitempty"`
+	}
+	transitions := map[string]int{}
+	samples := []sample{}
+	replayed := 0
+	for _, rec := range records {
+		d, _ := rec["decision"].(map[string]any)
+		if d == nil {
+			continue
+		}
+		featsRaw, ok := d["complexity_features"].(map[string]any)
+		if !ok {
+			continue
+		}
+		feats := make(map[string]float64, len(featsRaw))
+		for k, v := range featsRaw {
+			if f, ok := v.(float64); ok {
+				feats[k] = f
+			}
+		}
+		if len(feats) == 0 {
+			continue
+		}
+		score, bucket := router.Rescore(cfg, feats)
+		oldBucket, _ := d["bucket"].(string)
+		oldScore, _ := d["complexity"].(float64)
+		replayed++
+		transitions[oldBucket+"→"+bucket]++
+		if oldBucket != "" && oldBucket != bucket && len(samples) < 30 {
+			model, _ := d["model"].(string)
+			ts, _ := rec["ts"].(string)
+			stale, _ := d["stale"].(bool)
+			samples = append(samples, sample{Ts: ts, Model: model, OldBucket: oldBucket, NewBucket: bucket,
+				OldScore: oldScore, NewScore: score, Stale: stale, Features: feats})
+		}
+	}
+	writeAdminJSON(w, http.StatusOK, map[string]any{
+		"replayed": replayed, "transitions": transitions, "samples": samples,
+	})
 }
 
 func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request) {

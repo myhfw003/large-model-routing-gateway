@@ -102,6 +102,7 @@ func New(d Deps) (*Server, error) {
 	r.Post("/admin/quota/cooldown/clear", s.handleQuotaCooldownClear)
 	r.Get("/admin/agents", s.handleAgents)
 	r.Get("/admin/decisions", s.handleDecisions)
+	r.Get("/admin/decisions/replay", s.handleDecisionReplay)
 	r.Get("/admin/keys", s.handleKeys)
 	r.Get("/admin/usage/summary", s.handleUsageSummary)
 	r.Get("/admin/usage/series", s.handleUsageSeries)

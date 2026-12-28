@@ -72,6 +72,8 @@ type Manager struct {
 	pendingDrop map[string]float64
 	syncErr     map[string]string
 	lastSync    map[string]time.Time
+	// burn 是最近估算的窗口消耗速度（百分点/小时），供额度耗尽预测用。
+	burn map[string]float64
 
 	// syncMu 保护同步循环的启停。
 	// syncCancel 是每个套餐同步循环的取消函数，热加载时用它停掉旧循环。
@@ -104,6 +106,7 @@ func NewManager(cfg *config.Store, backend Backend, mode string, getenv func(str
 		pendingDrop: make(map[string]float64),
 		syncErr:     make(map[string]string),
 		lastSync:    make(map[string]time.Time),
+		burn:        make(map[string]float64),
 	}
 }
 
@@ -389,6 +392,8 @@ type Status struct {
 	SyncError   string             `json:"sync_error,omitempty"`
 	LastSync    *time.Time         `json:"last_sync,omitempty"`
 	Consumption map[string]float64 `json:"consumption,omitempty"`
+	// BurnPctPerHour 是窗口消耗速度（百分点/小时），用来估算耗尽时间。
+	BurnPctPerHour float64 `json:"burn_pct_per_hour,omitempty"`
 }
 
 // Statuses 汇总各套餐状态。
@@ -420,6 +425,7 @@ func (m *Manager) Statuses(ctx context.Context) []Status {
 			}
 		}
 		m.mu.Lock()
+		st.BurnPctPerHour = m.burn[name]
 		if t, ok := m.lastSync[name]; ok {
 			tt := t
 			st.LastSync = &tt
@@ -462,6 +468,16 @@ func (m *Manager) ApplySnapshot(ctx context.Context, plan string, snap Snapshot)
 			}
 			m.pending[plan] = make(map[string]int64)
 			m.pendingDrop[plan] = 0
+		}
+	}
+	// 消耗速度（百分点/小时）用于预计耗尽时间：只在同一个窗口内、剩余下降时更新。
+	if had && prev.WindowStart.Equal(snap.WindowStart) && snap.PctRemaining < prev.PctRemaining {
+		if hours := snap.SyncedAt.Sub(prev.SyncedAt).Hours(); hours > 0 {
+			rate := (prev.PctRemaining - snap.PctRemaining) / hours
+			if old, ok := m.burn[plan]; ok && old > 0 {
+				rate = 0.3*rate + 0.7*old
+			}
+			m.burn[plan] = rate
 		}
 	}
 	m.lastSnap[plan] = snap

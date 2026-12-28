@@ -75,6 +75,8 @@ type Server struct {
 	cached *cachedTokens
 	// payg 是临时按量兜底开关：额度用尽时临时放行按量模型（§6.5）。
 	payg *paygBypass
+	// intentCache 缓存意图分类器对任务文本的判档结果（§5.2）。
+	intentCache intentCache
 
 	shadowStats    shadowCounters
 	shadowInflight atomic.Int64

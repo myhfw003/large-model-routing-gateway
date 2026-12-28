@@ -223,3 +223,33 @@ func TestScoreComplexityStaleInstructionNotC2(t *testing.T) {
 		t.Errorf("过期指令的关键词特征应归零: %v", cx.Features)
 	}
 }
+
+// 意图分类器给了档位就按它定档，关键词分数只在日志里保留。
+func TestScoreComplexityHonoursIntentHint(t *testing.T) {
+	cfg := complexityConfig()
+	req := simpleRequest(ir.AliasAuto) // 文本本身不带复杂信号
+	for hint, want := range map[string]string{"simple": BucketC0, "standard": BucketC1, "complex": BucketC2} {
+		req.IntentHint = hint
+		cx := ScoreComplexity(req, cfg, token.EstimateRequest(req))
+		if cx.Bucket != want {
+			t.Errorf("IntentHint=%s 应定档 %s，实际 %s", hint, want, cx.Bucket)
+		}
+	}
+}
+
+// Rescore 用当前权重/阈值重算历史特征，和评分内口径一致。
+func TestRescoreMatchesScore(t *testing.T) {
+	cfg := complexityConfig()
+	feats := map[string]float64{
+		FeaturePromptTokens: 0.4, FeatureCodeMathKW: 1, FeatureHasTools: 1,
+		FeatureMultiStepKW: 1, FeatureTurns: 0.85, FeatureReasoningEffort: 1, FeatureLongOutput: 1,
+	}
+	score, bucket := Rescore(cfg, feats)
+	if bucket != BucketC2 || score < 0.7 {
+		t.Fatalf("全高特征应判 C2，实际 score=%.2f bucket=%s", score, bucket)
+	}
+	low, lowBucket := Rescore(cfg, map[string]float64{FeaturePromptTokens: 0, FeatureTurns: 0})
+	if lowBucket != BucketC0 || low > 0.1 {
+		t.Fatalf("全低特征应判 C0，实际 score=%.2f bucket=%s", low, lowBucket)
+	}
+}

@@ -538,6 +538,10 @@ curl -sS -X POST http://127.0.0.1:10007/v1/chat/completions \
 
 ### 4.13 Agent 流量对成本模型的影响
 
+- **意图分类器 `routing.complexity.classifier`（2026-12-28 新增，参考 magpie 的 intent classifier）**：启用后由一个小模型（默认取第一个 light 档订阅模型）读当前任务文本，输出 `simple / standard / complex` 直接定档，取代关键词打分；关键词分数仍计算并写进决策日志。同一条任务文本按哈希缓存 1 小时（agent 循环里同一任务会重复几十轮，只调一次模型）；指令过期的回合不调用模型，直接判 `standard`。调用失败或认不出档位时回退到关键词打分。
+- **决策回放 `llmgw decision replay`（2026-12-28 新增，参考 magpie 的最近请求回放）**：拿决策日志里最近请求的复杂度特征，按当前权重/阈值重算分档，看改配置后它们会被分到哪一档（默认回放 500 条，支持 `--json`）。
+- **会话标识头（2026-12-28 新增）**：请求带 `X-GW-Session`（或 `X-Conversation-ID`）时用它当会话键（`client + agent + id:<值>`），首条消息指纹只在没带时兜底；两段首句相同的对话不再撞键。粘性、TPM 会话桶、缓存键都跟着用它。
+- **额度耗尽预测（2026-12-28 新增）**：`quota status` 按最近同步窗口的剩余跌幅估算消耗速度（百分点/小时，EWMA），给出预计耗尽时间；窗口 30 分钟内重置且还剩 ≥30% 时提醒「用不完会作废」。
 - **指令过期判定 `routing.complexity.stale_instruction_turns`（默认 2，2026-12-28 新增）**：最后一条带正文的用户消息之后 assistant 回合达到阈值，就认为当前在「执行中」——任务文本里的重任务/多步/长输出关键词与 complex/simple 任务提示都不再作数，只按 prompt 规模、工具循环、回合数打分。原因：All-Agent 循环里一条「设计一套课程/重构模块」的指令会被后面几十轮例行执行回合一直沿用作复杂度依据，全判 C2 走强模型（247 实测一轮 24 万 token 扣 1.9% 窗口，是 light 档的 7.8 倍）。刚下指令的回合仍按关键词判档。
 
 - Agent 每轮**重发全量对话**（含工具结果），输入 token 随轮次线性增长 → 稳定前缀与上下文裁剪的收益被放大，但也更容易把 C0 任务误判成 C2。复杂度评分中 `prompt_tokens` 应按「增量 token」做衰减，或与 `turns` 分别归一，避免长会话一律走强模型。
@@ -571,6 +575,10 @@ HTTP 请求 → Identify(Profile) → Auth(ClientIdentity) → 独立 IR Request
 | SSE 长连接 | 全局写超时 / 共享缓冲互相阻塞 | `write_timeout=0`；每连接独立 `Flusher` + 独立缓冲；客户端 A 断开不得影响 B |
 
 **限流与公平性**：按 `(clientID, agent, model)` 三维滑动窗口限流（RPM / TPM / 并发数），避免某个 Agent 的循环把订阅额度打满后其余 Agent 集体降级。
+
+**日/周 token 预算 `isolation.limits.per_agent.daily_tokens` / `weekly_tokens`**（2026-12-28 新增，参考 magpie 的 gateway-key limit）：按 `(client, agent)` 累计 token，日预算按本地零点、周预算按本地周一零点重置，到达上限后新请求直接 429（「今日 token 预算已用完：已用 X，上限 Y」）。用来兜底「某个 Agent 循环或多 subagent 把订阅窗口一口气烧光」。每分钟 TPM 仍保留。
+
+**并发排队 `isolation.limits.queue_wait_ms`**（2026-12-28 新增，参考 magpie 的并发 lane）：并发槽位满时最多排队等待这么多毫秒（20ms 轮询申请，响应 ctx 取消），等不到才 429；0 表示立即拒绝（原行为）。只对并发排队，RPM/TPM/预算超限不排队。
 
 **TPM 归组 `isolation.limits.per_agent.tpm_scope`**（2026-12-24 新增）：`agent`（默认）同一 client+agent 共用一个 TPM 桶；`session` 让每个会话（含 subagent，键取裁剪前的会话指纹）各自一个桶——并发跑十多个 subagent 时不再互相挤占。RPM 仍按 agent 计。参考 Bifrost 的做法：限额按最小归组维度切分、超限即拒，不做排队。247 上曾因共用桶 + 单请求 30~85 万 token（裁剪后新增 token 按全量计）触发 1790 次 TPM 拒绝。
 

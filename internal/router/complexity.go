@@ -93,14 +93,14 @@ type Complexity struct {
 // promptTokens 是整段请求的估算值，仅在找不到任务文本时兜底使用。
 func ScoreComplexity(req *ir.Request, cfg *config.Config, promptTokens int) Complexity {
 	weights := cfg.Routing.Complexity.Weights
-	taskText := currentTaskText(req)
+	taskText := CurrentTaskText(req)
 	taskTokens := token.EstimateText(taskText)
 	if taskTokens == 0 {
 		taskTokens = promptTokens
 	}
 
 	// 指令过期（见 instructionStale）：执行中的回合不再按旧指令的关键词定档。
-	stale := instructionStale(req, cfg.Routing.Complexity.StaleTurns())
+	stale := InstructionStale(req, cfg.Routing.Complexity.StaleTurns())
 	hardHit, multiHit, longHit := false, false, false
 	if !stale {
 		hardHit = hardTaskPatterns.match(taskText)
@@ -158,17 +158,28 @@ func ScoreComplexity(req *ir.Request, cfg *config.Config, promptTokens int) Comp
 	case score < th.C1:
 		bucket = BucketC1
 	}
+	// 意图分类器给了档位就按它定（它已处理指令过期），关键词打分只在日志里保留。
+	if h := strings.ToLower(strings.TrimSpace(req.IntentHint)); h != "" {
+		switch h {
+		case "simple":
+			bucket, hint = BucketC0, TaskSimple
+		case "complex":
+			bucket, hint = BucketC2, TaskComplex
+		default:
+			bucket, hint = BucketC1, TaskStandard
+		}
+	}
 	return Complexity{Score: score, Bucket: bucket, Task: hint, Stale: stale, Features: f}
 }
 
-// instructionStale 判断当前是不是在「执行中」：最后一条带正文的用户消息之后，
+// InstructionStale 判断当前是不是在「执行中」：最后一条带正文的用户消息之后，
 // 已经过了至少 staleTurns 条 assistant 回合。
 //
 // Agent 循环里一条「设计一套课程」「重构模块」之类的指令之后，会连续跑很多轮
 // 例行执行回合；旧指令里的重任务/多步/长输出关键词如果一直作数，这些回合就全被
 // 判成 C2 走强模型。实例：2026-12-28 247 上「出 shell 练习题」的会话因为一条
 // 设计类指令，后续 10 多轮执行全部被判 C2 → M4，窗口消耗是 light 档的 7.8 倍。
-func instructionStale(req *ir.Request, staleTurns int) bool {
+func InstructionStale(req *ir.Request, staleTurns int) bool {
 	if staleTurns <= 0 {
 		return false
 	}
@@ -196,12 +207,12 @@ func instructionStale(req *ir.Request, staleTurns int) bool {
 	return assistant >= staleTurns
 }
 
-// currentTaskText 返回当前任务文本：最近一条带正文的用户消息。
+// CurrentTaskText 返回当前任务文本：最近一条带正文的用户消息。
 //
 // Agent 循环里最后一条用户消息通常只有 tool_result，不含正文；
 // 此时向前找最近一条带正文的用户消息，而不是把工具结果算进复杂度。
 // 纯「继续」类追问也向前回溯一条，避免把原任务误判成简单任务。
-func currentTaskText(req *ir.Request) string {
+func CurrentTaskText(req *ir.Request) string {
 	var texts []string
 	for _, m := range req.Messages {
 		if m.Role != ir.RoleUser && m.Role != ir.RoleTool {
@@ -314,4 +325,24 @@ func (p textPatterns) match(text string) bool {
 		}
 	}
 	return false
+}
+
+// Rescore 用当前的权重与阈值重算一组特征的分档分数与档位。
+// 供决策回放（llmgw decision replay）调参用：拿历史请求的复杂度特征看看
+// 改了权重之后它们会被分到哪一档（参考 magpie 的最近请求回放）。
+func Rescore(cfg *config.Config, features map[string]float64) (float64, string) {
+	weights := cfg.Routing.Complexity.Weights
+	score := 0.0
+	for k, w := range weights {
+		score += w * features[k]
+	}
+	th := cfg.Routing.Complexity.Thresholds
+	bucket := BucketC2
+	switch {
+	case score < th.C0:
+		bucket = BucketC0
+	case score < th.C1:
+		bucket = BucketC1
+	}
+	return score, bucket
 }

@@ -85,6 +85,12 @@ func SessionKey(client, agent string, req *ir.Request) string {
 	return client + "\x00" + agent + "\x00" + sessionFingerprint(req.Messages)
 }
 
+// SessionKeyWithID 用客户端自带的会话标识（X-GW-Session / X-Conversation-ID）
+// 生成会话键；两段首句相同的对话也不会撞键（参考 magpie 的原生会话头识别）。
+func SessionKeyWithID(client, agent, sessionID string) string {
+	return client + "\x00" + agent + "\x00id:" + sessionID
+}
+
 // sessionFingerprint 用首条 user 消息的指纹区分对话；没有 user 消息时退到首条消息。
 func sessionFingerprint(msgs []ir.Message) string {
 	for _, m := range msgs {

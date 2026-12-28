@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -657,10 +658,11 @@ func printQuota(data json.RawMessage) {
 				ResetAt        time.Time `json:"reset_at"`
 				SyncedAt       time.Time `json:"synced_at"`
 			} `json:"snapshot"`
-			InflightPct float64            `json:"inflight_pct"`
-			Cooldown    *time.Time         `json:"cooldown_until"`
-			SyncError   string             `json:"sync_error"`
-			Consumption map[string]float64 `json:"consumption"`
+			InflightPct    float64            `json:"inflight_pct"`
+			Cooldown       *time.Time         `json:"cooldown_until"`
+			SyncError      string             `json:"sync_error"`
+			Consumption    map[string]float64 `json:"consumption"`
+			BurnPctPerHour float64            `json:"burn_pct_per_hour"`
 		} `json:"plans"`
 	}
 	if err := json.Unmarshal(data, &q); err != nil {
@@ -682,6 +684,20 @@ func printQuota(data json.RawMessage) {
 				p.Snapshot.SyncedAt.Local().Format("15:04:05"))
 			fmt.Printf("  周额度 %.0f%%，官方状态 窗口 %d / 周 %d\n",
 				p.Snapshot.WeeklyPct, p.Snapshot.IntervalStatus, p.Snapshot.WeeklyStatus)
+			// 消耗速度与耗尽预测：让人提前知道窗口会不会突然见底（参考 magpie 的
+			// 余额趋势预测与窗口续期提醒）。
+			if p.BurnPctPerHour > 0 && p.Snapshot.PctRemaining > 0 {
+				eta := p.Snapshot.SyncedAt.Add(time.Duration(p.Snapshot.PctRemaining / p.BurnPctPerHour * float64(time.Hour)))
+				if eta.Before(p.Snapshot.ResetAt) {
+					fmt.Printf("  消耗约 %.1f%%/小时，按此速度预计 %s 耗尽\n", p.BurnPctPerHour, eta.Local().Format("15:04"))
+				} else {
+					fmt.Printf("  消耗约 %.1f%%/小时，按此速度可撑到窗口重置（%s）\n", p.BurnPctPerHour, p.Snapshot.ResetAt.Local().Format("15:04"))
+				}
+			}
+			if left := time.Until(p.Snapshot.ResetAt); left > 0 && left < 30*time.Minute && p.Snapshot.PctRemaining >= 30 {
+				fmt.Printf("  提醒：窗口将于 %s 重置，当前还剩 %.0f%%，用不完会作废\n",
+					p.Snapshot.ResetAt.Local().Format("15:04"), p.Snapshot.PctRemaining)
+			}
 		} else {
 			fmt.Println("  尚无官方余量快照")
 		}
@@ -866,8 +882,11 @@ func getConfigValue(c *adminClient, path string) (string, error) {
 }
 
 func cmdDecision(args []string) error {
+	if len(args) > 0 && args[0] == "replay" {
+		return cmdDecisionReplay(args[1:])
+	}
 	if len(args) > 0 && args[0] != "tail" {
-		return &exitError{Code: 1, Msg: "用法: llmgw decision tail [-n 20] [--agent NAME]"}
+		return &exitError{Code: 1, Msg: "用法: llmgw decision tail [-n 20] [--agent NAME] | replay [-n 500] [--json]"}
 	}
 	c, err := newAdminClient()
 	if err != nil {
@@ -1235,4 +1254,64 @@ func printNote(data json.RawMessage) {
 		return
 	}
 	fmt.Println("提示: " + msg)
+}
+
+// cmdDecisionReplay 用当前复杂度权重/阈值重算最近的请求，看改配置后它们会被分到哪档。
+func cmdDecisionReplay(args []string) error {
+	c, err := newAdminClient()
+	if err != nil {
+		return err
+	}
+	n := "500"
+	if v := flagValue(args, "-n"); v != "" {
+		n = v
+	}
+	path := "/admin/decisions/replay?tail=" + url.QueryEscape(n)
+	if agent := flagValue(args, "--agent"); agent != "" {
+		path += "&agent=" + url.QueryEscape(agent)
+	}
+	data, err := c.do(http.MethodGet, path, nil)
+	if err != nil {
+		return err
+	}
+	if hasFlag(args, "--json") {
+		return printJSON(data)
+	}
+	var resp struct {
+		Replayed    int            `json:"replayed"`
+		Transitions map[string]int `json:"transitions"`
+		Samples     []struct {
+			Ts        string             `json:"ts"`
+			Model     string             `json:"model"`
+			OldBucket string             `json:"old_bucket"`
+			NewBucket string             `json:"new_bucket"`
+			OldScore  float64            `json:"old_score"`
+			NewScore  float64            `json:"new_score"`
+			Stale     bool               `json:"stale"`
+			Features  map[string]float64 `json:"features"`
+		} `json:"samples"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return &exitError{Code: 1, Msg: err.Error()}
+	}
+	fmt.Printf("回放 %d 条带复杂度特征的决策，按当前权重/阈值重算：\n", resp.Replayed)
+	keys := make([]string, 0, len(resp.Transitions))
+	for k := range resp.Transitions {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		fmt.Printf("  %s × %d\n", k, resp.Transitions[k])
+	}
+	if len(resp.Samples) > 0 {
+		fmt.Printf("发生变化的样本（最多 30 条）：\n")
+		for _, sp := range resp.Samples {
+			ts := sp.Ts
+			if len(ts) >= 19 {
+				ts = ts[5:19]
+			}
+			fmt.Printf("  %s %-22s %s(%.2f) → %s(%.2f) stale=%v\n", ts, sp.Model, sp.OldBucket, sp.OldScore, sp.NewBucket, sp.NewScore, sp.Stale)
+		}
+	}
+	return nil
 }

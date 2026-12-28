@@ -196,6 +196,28 @@ func (c *Config) Validate() error {
 			SubscriptionExhaustedRoute, SubscriptionExhaustedPayg)
 	}
 
+	if cc := c.Routing.Complexity.Classifier; cc.Enabled {
+		if ref := strings.TrimSpace(cc.Model); ref != "" {
+			ok := false
+			if p, id, isRef := ParseRef(ref); isRef {
+				_, ok = c.ModelByRef(p, id)
+			} else {
+				_, ok = c.ModelByID(ref)
+			}
+			if !ok {
+				add("routing.complexity.classifier.model %q 不在模型池里", ref)
+			}
+		}
+	}
+	if c.Isolation.Limits.PerAgent.DailyTokens < 0 {
+		add("isolation.limits.per_agent.daily_tokens 不能为负")
+	}
+	if c.Isolation.Limits.PerAgent.WeeklyTokens < 0 {
+		add("isolation.limits.per_agent.weekly_tokens 不能为负")
+	}
+	if c.Isolation.Limits.QueueWaitMillis < 0 {
+		add("isolation.limits.queue_wait_ms 不能为负")
+	}
 	if v := c.Routing.Complexity.StaleInstructionTurns; v != nil && *v < 0 {
 		add("routing.complexity.stale_instruction_turns 不能为负")
 	}

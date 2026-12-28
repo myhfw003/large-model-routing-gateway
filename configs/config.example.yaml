@@ -46,7 +46,9 @@ isolation:                   # 多 Agent 并发共存，见 §4.14
   response_state_namespace: client   # previous_response_id 按 client 隔离
   limits:
     per_agent: { rpm: 120, tpm: 200000, concurrent: 16 }   # tpm_scope: agent(默认)|session(每会话一个桶)
+                                                           # daily_tokens / weekly_tokens: 按 (client,agent) 的日/周 token 预算，0=不限
     global:    { concurrent: 64 }
+    queue_wait_ms: 0           # 并发槽位满时最多排队多少毫秒再 429；0=立即拒绝
 
 context:                     # 上下文压缩（§4.13）
   compress_ratio: 0.30       # 估算输入超过 (context_limit − max_output) × 该比例就压缩旧工具结果；1 = 只在超上限时压
@@ -212,6 +214,10 @@ routing:
                multi_step_kw: 0.15, turns: 0.10, reasoning_effort: 0.10, long_output: 0.10 }
     thresholds: { c0: 0.35, c1: 0.70 }
     stale_instruction_turns: 2   # 指令后 assistant 回合达到这个数就按「执行中」判：旧指令关键词不再作数；0=关闭
+    classifier:                  # 意图分类器：启用后用小模型判档（simple/standard/complex）取代关键词打分
+      enabled: false
+      model: ""                  # 判档模型（provider/id 或裸 id）；空则取第一个 light 档订阅模型
+      timeout: 8s
   min_quality: { c0: 0.00, c1: 0.75, c2: 0.90 }
   weights: { quality: 0.45, cost: 0.25, subscription: 0.20, latency: 0.07, risk: 0.03 }
   fallback: ["MiniMax-M4", "deepseek-v4-pro"]   # 经 §5.3 硬过滤后裁剪；light 档只进 C0/C1 的兜底链

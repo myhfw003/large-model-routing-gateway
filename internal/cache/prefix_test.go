@@ -188,3 +188,15 @@ func TestTrackerConcurrent(t *testing.T) {
 		t.Error("并发写入后会话数不应为 0")
 	}
 }
+
+// 会话标识头生成的会话键互不相同：两段首句相同的对话不再撞键。
+func TestSessionKeyWithIDIsolatesSameFirstMessage(t *testing.T) {
+	a := SessionKeyWithID("claude-code", "claude-code", "sess-a")
+	b := SessionKeyWithID("claude-code", "claude-code", "sess-b")
+	if a == b {
+		t.Fatalf("不同会话标识应得到不同键: %q", a)
+	}
+	if a == SessionKey("claude-code", "claude-code", &ir.Request{}) {
+		t.Fatal("带会话标识的键不应与首句指纹键相撞")
+	}
+}
