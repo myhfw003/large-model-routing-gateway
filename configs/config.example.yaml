@@ -210,8 +210,7 @@ models:                       # quality 全部是占位值，没有测量依据�
 
 # 报表别名：把同一模型的不同 id 在用量报表里合并显示（只影响展示，计价/预算/请求列表仍按各自 id）
 # usage_aliases:
-#   "minimax/DeepSeek-Flash": "DeepSeek-Flash"
-#   "opencode/deepseek-v4.1-flash": "DeepSeek-Flash"
+#   "deepseek-v4.1-flash": "DeepSeek-Flash"
 
 routing:
   mode: complexity           # complexity（默认，按复杂度分档，C0/C1 优先 light 档）| strong_only（auto 等价 auto:strong）
