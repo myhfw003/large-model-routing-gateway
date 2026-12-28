@@ -63,7 +63,8 @@ CREATE TABLE IF NOT EXISTS usage_records (
   absorbed         TEXT NOT NULL DEFAULT '',
   switched_from    TEXT NOT NULL DEFAULT '',   -- 换模型前的模型（provider/model）
   sticky_hit       INTEGER NOT NULL DEFAULT 0, -- 本轮沿用了会话上一轮的模型
-  session          TEXT NOT NULL DEFAULT ''    -- 会话键短哈希（不含消息正文）
+  session          TEXT NOT NULL DEFAULT '',   -- 会话键短哈希（不含消息正文）
+  kind             TEXT NOT NULL DEFAULT ''    -- 旁路/辅助调用类型（classifier 等），普通请求为空
 );
 CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_records(ts);
 CREATE INDEX IF NOT EXISTS idx_usage_client_ts ON usage_records(client, ts);
@@ -173,6 +174,7 @@ func migrateSchema(db *sql.DB) error {
 		{"sticky_hit", "INTEGER NOT NULL DEFAULT 0"},
 		{"list_cost", "REAL NOT NULL DEFAULT 0"},
 		{"session", "TEXT NOT NULL DEFAULT ''"},
+		{"kind", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if have[col.name] {
 			continue
@@ -301,8 +303,8 @@ func (s *Store) writeBatch(batch []telemetry.DecisionRecord) {
 	  complexity, input_tokens, output_tokens, cache_read_tokens, total_tokens, cost, list_cost,
 	  status, error, ttft_ms, duration_ms, attempts, usage_estimated, cache_hit,
 	  prefix_hash, prefix_state, prefix_break, shadow_model, absorbed,
-	  switched_from, sticky_hit, session
-	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+	  switched_from, sticky_hit, session, kind
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		_ = tx.Rollback()
 		log.Printf("用量库准备语句失败（丢弃 %d 条）: %v", len(batch), err)
@@ -319,7 +321,7 @@ func (s *Store) writeBatch(batch []telemetry.DecisionRecord) {
 			rec.Decision.Complexity, rec.InputTokens, rec.OutputTokens, rec.CacheRead, rec.TotalTokens, rec.Cost, rec.ListCost,
 			rec.Status, rec.Error, rec.TTFTMs, rec.DurationMs, rec.Attempts, boolInt(rec.UsageEstimated), boolInt(rec.CacheHit),
 			rec.PrefixHash, rec.Decision.PrefixState, rec.Decision.PrefixBreak, rec.Decision.ShadowModel, string(absorbed),
-			rec.Decision.SwitchedFrom, boolInt(rec.Decision.Sticky), rec.Session,
+			rec.Decision.SwitchedFrom, boolInt(rec.Decision.Sticky), rec.Session, rec.Kind,
 		); err != nil {
 			log.Printf("用量库写入 %s 失败: %v", rec.RequestID, err)
 		}

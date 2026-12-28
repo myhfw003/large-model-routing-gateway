@@ -11,6 +11,7 @@ import (
 	"github.com/myhfw003/large-model-routing-gateway/internal/config"
 	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
 	"github.com/myhfw003/large-model-routing-gateway/internal/router"
+	"github.com/myhfw003/large-model-routing-gateway/internal/token"
 )
 
 // 意图分类器（§5.2，参考 magpie 的 intent classifier）：启用后由一个小模型读当前
@@ -77,7 +78,11 @@ func (c *intentCache) put(key, hint string, now time.Time) {
 
 // classifyIntent 返回当前任务的档位提示（simple / standard / complex）。
 // 返回空串表示不用分类器（未启用、取不到任务文本或调用失败），走原来的打分。
-func (s *Server) classifyIntent(ctx context.Context, req *ir.Request, cfg *config.Config) string {
+//
+// 旁路调用（参考 magpie 的旁路小模型约定）：显式关闭思考（模型声明了可控
+// thinking 时）、跳过没有额度/不健康的模型，并把这次调用的用量与成本记进
+// 决策日志（kind=classifier）、用量库与预算，不再是一笔看不见的消耗。
+func (s *Server) classifyIntent(ctx context.Context, client, agent string, req *ir.Request, cfg *config.Config) string {
 	cc := cfg.Routing.Complexity.Classifier
 	if !cc.Enabled {
 		return ""
@@ -96,7 +101,15 @@ func (s *Server) classifyIntent(ctx context.Context, req *ir.Request, cfg *confi
 		return hint
 	}
 
-	m, ok := s.classifierModel(cfg)
+	temp := 0.0
+	ask := &ir.Request{
+		Protocol: "chat",
+		Model:    "classifier",
+		Messages: []ir.Message{{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: intentPrompt + task}}}},
+		Params:   ir.GenParams{Temperature: &temp, MaxOutputTokens: 8},
+	}
+	now := time.Now()
+	m, ok := s.pickClassifierModel(cfg, token.EstimateRequest(ask), now)
 	if !ok {
 		return ""
 	}
@@ -111,17 +124,28 @@ func (s *Server) classifyIntent(ctx context.Context, req *ir.Request, cfg *confi
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	temp := 0.0
-	ask := &ir.Request{
-		Protocol: "chat",
-		Model:    m.ID,
-		Messages: []ir.Message{{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: intentPrompt + task}}}},
-		Params:   ir.GenParams{Temperature: &temp, MaxOutputTokens: 8},
+	// 能关思考的模型显式关掉：分类只要一个词，思考纯属浪费（magpie 旁路模型默认关）。
+	thinkingOff := canDisableThinking(m)
+	if thinkingOff {
+		up.Thinking = config.ThinkingDisabled
 	}
+	t0 := time.Now()
 	resp, err := s.providers.Chat(callCtx, up, ask)
+	if err != nil && thinkingOff && callCtx.Err() == nil {
+		// 模型拒绝关闭思考（例如强制思考的模型）：按模型原配置再试一次。
+		if up2, err2 := s.providers.UpstreamFor(m, m.Plan != ""); err2 == nil {
+			// 不干预思考：不发 thinking 字段，用模型自己的默认行为。
+			up2.Thinking = ""
+			resp, err = s.providers.Chat(callCtx, up2, ask)
+			if err == nil {
+				thinkingOff = false
+			}
+		}
+	}
 	if err != nil || len(resp.Messages) == 0 {
 		return ""
 	}
+	s.recordSideCall(client, agent, m, resp.Usage, t0, "classifier")
 	var b strings.Builder
 	for _, p := range resp.Messages[0].Parts {
 		if p.Kind == ir.PartText {
@@ -149,19 +173,76 @@ func parseIntent(out string) string {
 	return ""
 }
 
-// classifierModel 取配置里的判档模型；没配就取第一个启用的 light 档订阅模型。
-func (s *Server) classifierModel(cfg *config.Config) (config.ModelConfig, bool) {
-	ref := strings.TrimSpace(cfg.Routing.Complexity.Classifier.Model)
-	if ref != "" {
-		if p, id, ok := config.ParseRef(ref); ok {
-			return cfg.ModelByRef(p, id)
-		}
-		return cfg.ModelByID(ref)
+// canDisableThinking 判断模型配置是否允许网关显式关闭思考。
+//
+// 只对「网关控制 thinking」的模型生效：auto / disabled / adaptive 都可关；
+// 省略（不改上游）与 enabled（强制开）不行——例如强制思考的 MiniMax-M4 /
+// M3.1-Flash 收到 disabled 会被上游 400 拒绝。
+func canDisableThinking(m config.ModelConfig) bool {
+	switch m.Thinking {
+	case config.ThinkingAuto, config.ThinkingDisabled, config.ThinkingAdaptive:
+		return true
 	}
-	for _, m := range cfg.Models {
-		if m.IsEnabled() && m.Tier == config.TierLight && m.Plan != "" {
-			return m, true
+	return false
+}
+
+// classifierCandidates 返回分类器可选模型：配置指定的模型最优先，其余启用的
+// light 档订阅模型随后；其中能关思考的排在强制思考的前面。
+func classifierCandidates(cfg *config.Config) []config.ModelConfig {
+	cc := cfg.Routing.Complexity.Classifier
+	var out []config.ModelConfig
+	seen := map[string]bool{}
+	add := func(m config.ModelConfig) {
+		if seen[m.Ref()] {
+			return
 		}
+		seen[m.Ref()] = true
+		out = append(out, m)
+	}
+	if ref := strings.TrimSpace(cc.Model); ref != "" {
+		var m config.ModelConfig
+		var ok bool
+		if p, id, isRef := config.ParseRef(ref); isRef {
+			m, ok = cfg.ModelByRef(p, id)
+		} else {
+			m, ok = cfg.ModelByID(ref)
+		}
+		if ok && m.IsEnabled() {
+			add(m)
+		}
+	}
+	var controllable, forced []config.ModelConfig
+	for _, m := range cfg.Models {
+		if !m.IsEnabled() || m.Tier != config.TierLight || m.Plan == "" {
+			continue
+		}
+		if canDisableThinking(m) {
+			controllable = append(controllable, m)
+		} else {
+			forced = append(forced, m)
+		}
+	}
+	for _, m := range controllable {
+		add(m)
+	}
+	for _, m := range forced {
+		add(m)
+	}
+	return out
+}
+
+// pickClassifierModel 选第一个健康、额度允许的分类器模型。
+func (s *Server) pickClassifierModel(cfg *config.Config, estTokens int, now time.Time) (config.ModelConfig, bool) {
+	for _, m := range classifierCandidates(cfg) {
+		if s.health != nil && !s.health.Healthy(m.ID, now) {
+			continue
+		}
+		if s.quota != nil && m.Plan != "" {
+			if ok, _ := s.quota.Allowed(m, estTokens, now); !ok {
+				continue
+			}
+		}
+		return m, true
 	}
 	return config.ModelConfig{}, false
 }

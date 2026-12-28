@@ -175,7 +175,7 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 	}
 
 	// 意图分类器（§5.2）：启用时用小模型给当前任务判档，取代关键词打分。
-	if hint := s.classifyIntent(r.Context(), req, cfg); hint != "" {
+	if hint := s.classifyIntent(r.Context(), clientName(r), req.AgentProfile, req, cfg); hint != "" {
 		req.IntentHint = hint
 	}
 

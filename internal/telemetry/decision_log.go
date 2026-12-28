@@ -39,7 +39,10 @@ type DecisionRecord struct {
 	CacheHit      bool     `json:"cache_hit,omitempty"`
 	PrefixHash    string   `json:"prefix_hash,omitempty"`
 	// Session 是会话键的短哈希（不含消息正文与会话标识原文），用于按会话汇总成本。
-	Session  string   `json:"session,omitempty"`
+	Session string `json:"session,omitempty"`
+	// Kind 标记网关自身发起的旁路调用或识别出的辅助请求（如 classifier、
+	// agent_summary），普通请求留空。
+	Kind     string   `json:"kind,omitempty"`
 	Absorbed []string `json:"absorbed,omitempty"`
 }
 
