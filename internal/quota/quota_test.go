@@ -470,3 +470,47 @@ func TestApplySnapshotRecordsBurnRate(t *testing.T) {
 	}
 	_ = backend
 }
+
+// OpenCode Go 的用量接口：percent 是「已用」，换算成剩余；rolling 是 5 小时窗口。
+func TestParseOpenCodeUsage(t *testing.T) {
+	now := time.Date(2026, 12, 28, 20, 0, 0, 0, time.UTC)
+	plan := config.PlanConfig{Sync: config.SyncConfig{Format: "opencode_usage"}}
+	body := []byte(`{"usage":{
+		"rolling":{"status":"ok","percent":30,"resetsAt":"2026-12-28T23:30:00.000Z"},
+		"weekly":{"status":"ok","percent":100,"resetsAt":"2027-01-04T00:00:00.000Z"},
+		"monthly":{"status":"ok","percent":50,"resetsAt":"2027-01-15T00:00:00.000Z"}}}`)
+	snap, err := ParseSnapshot(plan, body, now)
+	if err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if snap.PctRemaining != 70 || snap.WeeklyPct != 0 {
+		t.Errorf("剩余应为 70/0，实际 %.0f/%.0f", snap.PctRemaining, snap.WeeklyPct)
+	}
+	if snap.IntervalStatus != 1 {
+		t.Errorf("rolling 状态应为 ok(1)，实际 %d", snap.IntervalStatus)
+	}
+	if !snap.ResetAt.Equal(time.Date(2026, 12, 28, 23, 30, 0, 0, time.UTC)) {
+		t.Errorf("ResetAt 解析错误: %v", snap.ResetAt)
+	}
+	if !snap.WindowStart.Equal(snap.ResetAt.Add(-5 * time.Hour)) {
+		t.Errorf("WindowStart 应为重置前 5 小时: %v", snap.WindowStart)
+	}
+
+	// 窗口还没开始（已用 0%）：resetsAt 是现在 + 5 小时，WindowStart 取 now。
+	fresh := []byte(`{"usage":{
+		"rolling":{"status":"ok","percent":0,"resetsAt":"2026-12-29T01:00:00.000Z"},
+		"weekly":{"status":"rate-limited","percent":0,"resetsAt":"2027-01-04T00:00:00.000Z"}}}`)
+	snap, err = ParseSnapshot(plan, fresh, now)
+	if err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if snap.PctRemaining != 100 || !snap.WindowStart.Equal(now) {
+		t.Errorf("未开始时剩余应 100 且 WindowStart=now，实际 %.0f/%v", snap.PctRemaining, snap.WindowStart)
+	}
+	if snap.WeeklyStatus != 2 {
+		t.Errorf("rate-limited 应记状态 2，实际 %d", snap.WeeklyStatus)
+	}
+	if _, err := ParseSnapshot(plan, []byte(`{"usage":{}}`), now); err == nil {
+		t.Error("缺 rolling 应报错")
+	}
+}

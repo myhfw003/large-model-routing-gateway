@@ -311,9 +311,12 @@ type PlanConfig struct {
 
 // SyncConfig 是官方余量接口的同步参数。
 type SyncConfig struct {
-	Enabled    bool     `yaml:"enabled"`
-	URL        string   `yaml:"url"`
-	KeyEnv     string   `yaml:"key_env"`
+	Enabled bool   `yaml:"enabled"`
+	URL     string `yaml:"url"`
+	KeyEnv  string `yaml:"key_env"`
+	// Format 是余量响应的格式："" / "minimax_remains"（MiniMax token_plan/remains）
+	// 或 "opencode_usage"（OpenCode Go 的 /inference/go/v1/usage）。
+	Format     string   `yaml:"format,omitempty"`
 	Interval   Duration `yaml:"interval"`
 	StaleAfter Duration `yaml:"stale_after"`
 }

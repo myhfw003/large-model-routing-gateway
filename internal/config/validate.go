@@ -468,6 +468,11 @@ func (c *Config) validatePool(add func(format string, args ...any)) {
 			if p.Sync.KeyEnv == "" {
 				add("plans.%s.sync.key_env 不能为空", name)
 			}
+			switch p.Sync.Format {
+			case "", "minimax_remains", "opencode_usage":
+			default:
+				add("plans.%s.sync.format 必须是 minimax_remains / opencode_usage 或省略", name)
+			}
 		}
 		if p.Window.SafetyPct < 0 || p.Window.SafetyPct > 100 {
 			add("plans.%s.window.safety_pct 必须在 0 到 100 之间", name)

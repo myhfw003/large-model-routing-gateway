@@ -35,6 +35,80 @@ type remainsResponse struct {
 	} `json:"base_resp"`
 }
 
+// ParseSnapshot 按 plans.<name>.sync.format 解析官方余量响应。
+func ParseSnapshot(plan config.PlanConfig, body []byte, now time.Time) (Snapshot, error) {
+	switch plan.Sync.Format {
+	case "opencode_usage":
+		return ParseOpenCodeUsage(plan, body, now)
+	default:
+		return ParseRemains(plan, body, now)
+	}
+}
+
+// ParseOpenCodeUsage 解析 OpenCode Go 的用量接口（/inference/go/v1/usage）。
+//
+// 响应形如：
+//
+//	{"usage":{"rolling":{"status":"ok","percent":30,"resetsAt":"..."},
+//	          "weekly":{"status":"ok","percent":100,"resetsAt":"..."},
+//	          "monthly":{"status":"ok","percent":50,"resetsAt":"..."}}}
+//
+// percent 是「已用百分比」（0~100），与 MiniMax 的剩余百分比方向相反，这里换成剩余；
+// 5 小时窗口叫 rolling（第一次使用前 resetsAt 是现在 + 5 小时，窗口还没开始）。
+// 状态不是 ok（例如 rate-limited）时区间状态记 2，其余记 1。
+func ParseOpenCodeUsage(plan config.PlanConfig, body []byte, now time.Time) (Snapshot, error) {
+	type entry struct {
+		Status   string  `json:"status"`
+		Percent  float64 `json:"percent"`
+		ResetsAt string  `json:"resetsAt"`
+	}
+	var in struct {
+		Usage map[string]entry `json:"usage"`
+	}
+	if err := json.Unmarshal(body, &in); err != nil {
+		return Snapshot{}, fmt.Errorf("解析 OpenCode usage 响应: %w", err)
+	}
+	rem := func(e entry) float64 {
+		p := 100 - e.Percent
+		if p < 0 {
+			p = 0
+		}
+		if p > 100 {
+			p = 100
+		}
+		return p
+	}
+	statusOf := func(e entry) int {
+		if e.Status == "ok" || e.Status == "" {
+			return 1
+		}
+		return 2
+	}
+	rolling, ok := in.Usage["rolling"]
+	if !ok {
+		return Snapshot{}, fmt.Errorf("OpenCode usage 响应里没有 rolling 窗口")
+	}
+	weekly := in.Usage["weekly"]
+	resetAt, err := time.Parse(time.RFC3339, rolling.ResetsAt)
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("解析 rolling.resetsAt: %w", err)
+	}
+	windowStart := resetAt.Add(-5 * time.Hour)
+	if rem(rolling) >= 100 {
+		// 窗口还没开始（官方给的是「现在 + 5 小时」）。
+		windowStart = now
+	}
+	return Snapshot{
+		PctRemaining:   rem(rolling),
+		WeeklyPct:      rem(weekly),
+		IntervalStatus: statusOf(rolling),
+		WeeklyStatus:   statusOf(weekly),
+		WindowStart:    windowStart,
+		ResetAt:        resetAt,
+		SyncedAt:       now,
+	}, nil
+}
+
 // ParseRemains 解析官方余量响应，取「通用」窗口的百分比与边界（§6.1）。
 func ParseRemains(plan config.PlanConfig, body []byte, now time.Time) (Snapshot, error) {
 	var in remainsResponse
@@ -171,7 +245,7 @@ func (m *Manager) syncOnce(ctx context.Context, name string, plan config.PlanCon
 	if err != nil {
 		return err
 	}
-	snap, err := ParseRemains(plan, body, time.Now())
+	snap, err := ParseSnapshot(plan, body, time.Now())
 	if err != nil {
 		return err
 	}
