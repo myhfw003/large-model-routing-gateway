@@ -105,8 +105,11 @@ func (s *Server) classifyIntent(ctx context.Context, client, agent string, req *
 	ask := &ir.Request{
 		Protocol: "chat",
 		Model:    "classifier",
-		Messages: []ir.Message{{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: intentPrompt + task}}}},
-		Params:   ir.GenParams{Temperature: &temp, MaxOutputTokens: 8},
+		// 上游要求会话标识头（如 OpenCode 的 X-Opencode-Session）时，旁路调用也得带上，
+		// 否则上游直接 400 MissingSessionID，分类器静默失效。
+		SessionID: "llmgw-classifier",
+		Messages:  []ir.Message{{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: intentPrompt + task}}}},
+		Params:    ir.GenParams{Temperature: &temp, MaxOutputTokens: 8},
 	}
 	now := time.Now()
 	m, ok := s.pickClassifierModel(cfg, token.EstimateRequest(ask), now)

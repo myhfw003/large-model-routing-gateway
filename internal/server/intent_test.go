@@ -177,3 +177,37 @@ func TestClassifierCandidatesPreferThinkingOff(t *testing.T) {
 		t.Fatalf("候选应只含 light 订阅模型，实际 %+v", cands)
 	}
 }
+
+// 上游要求会话标识头（session_header）时，分类器的旁路请求也必须带上，
+// 否则会像 OpenCode 那样被 400 MissingSessionID 拒绝、分类器静默失效。
+func TestClassifyIntentSendsSessionHeader(t *testing.T) {
+	var gotHeader string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHeader = r.Header.Get("X-Opencode-Session")
+		if gotHeader == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"error":"MissingSessionID"}`)
+			return
+		}
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"complex"},"finish_reason":"stop"}],
+		  "usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}}`)
+	}))
+	defer up.Close()
+
+	cfg := testConfig(up.URL)
+	cfg.Providers["deepseek"] = config.ProviderConfig{
+		BaseURL: up.URL, APIKeyEnv: "DS_KEY", SessionHeader: "X-Opencode-Session",
+	}
+	cfg.Routing.Complexity.Classifier = config.ClassifierConfig{Enabled: true, Model: "model-a"}
+	srv, _, _ := newServer(t, cfg)
+	req := &ir.Request{
+		Protocol: "chat", Model: "auto",
+		Messages: []ir.Message{{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: "请分析这个问题"}}}},
+	}
+	if hint := srv.classifyIntent(context.Background(), "test", "openai-generic", req, cfg); hint != "complex" {
+		t.Fatalf("hint = %q，期望 complex（会话头 %q）", hint, gotHeader)
+	}
+	if gotHeader != "llmgw-classifier" {
+		t.Errorf("分类器请求头 X-Opencode-Session = %q，期望 llmgw-classifier", gotHeader)
+	}
+}

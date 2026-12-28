@@ -40,6 +40,7 @@
 - **HTTP 头值不能带控制字符**：OpenCode 要求 `X-Opencode-Session`，最初直接把含 `\x00` 分隔符的
   会话键当请求头，Go 报 `invalid header field value` 变成 502。所有上行请求头都要先过
   「可打印 ASCII（0x21~0x7e）、长度 ≤128」，否则改发会话键哈希。
+- **网关自己发起的旁路请求也要带会话标识头**：2026-12-28 意图分类器改走 OpenCode 后静默失效——`X-Opencode-Session` 只在请求带会话 ID 时才发，分类器的内部请求没设 `SessionID`，被上游 400 拒掉而分类器把失败吞成「回退关键词」。任何绕过正常入口直接调上游的旁路请求（分类器、探测、冷启动检查）都要设会话标识并确认上游接受。
 - **上游对 thinking 的兼容性不同**：MiniMax-M4 / M3.1-Flash 强制自适应思考，发
   `thinking: disabled` 会被 400 拒绝；只有支持开关的模型（DeepSeek-Flash、OpenCode 的
   deepseek-v4.1-flash）才配 `thinking`。新接入模型先实测 thinking/tools/vision/stream，再写进配置。
