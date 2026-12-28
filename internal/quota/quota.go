@@ -468,6 +468,33 @@ func (m *Manager) ApplySnapshot(ctx context.Context, plan string, snap Snapshot)
 	m.lastSync[plan] = snap.SyncedAt
 	m.syncErr[plan] = ""
 	m.mu.Unlock()
+
+	// 额度恢复后解除冷却：官方把窗口额度重置/补回时，快照的剩余比例会明显回升，
+	// 但之前按「额度耗尽」设的冷却还封到窗口结束时间，请求会继续被拒。
+	// 2026-12-28：用户手动重置了 MiniMax 额度，看板已经 100%，网关却仍报
+	// 「额度冷却至 15:00」。
+	m.clearCooldownIfRecovered(ctx, plan, prev, had, snap)
+}
+
+// cooldownRecoveryPct 是判定「额度恢复」的剩余比例回升幅度（百分点）。
+const cooldownRecoveryPct = 5.0
+
+// clearCooldownIfRecovered 在快照显示额度明显回升（或换了新窗口且有余量）时解除冷却。
+//
+// 正常使用中剩余比例只会下降，回升 5 个百分点以上只可能是官方重置/补回额度；
+// 短冷却（MarkThrottled）期间不会出现这种回升，不会被误清。
+func (m *Manager) clearCooldownIfRecovered(ctx context.Context, plan string, prev Snapshot, hadPrev bool, snap Snapshot) {
+	until, ok, err := m.backend.GetCooldown(ctx, plan)
+	if err != nil || !ok || !until.After(snap.SyncedAt) {
+		return
+	}
+	recovered := hadPrev && !prev.WindowStart.Equal(snap.WindowStart) && snap.PctRemaining > 0
+	if hadPrev && snap.PctRemaining-prev.PctRemaining >= cooldownRecoveryPct {
+		recovered = true
+	}
+	if recovered {
+		_ = m.backend.ClearCooldown(ctx, plan)
+	}
 }
 
 func (m *Manager) noteSyncError(plan string, err error) {

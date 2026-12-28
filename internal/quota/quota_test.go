@@ -414,3 +414,44 @@ func waitFor(t *testing.T, cond func() bool, msg string) {
 	}
 	t.Fatal(msg)
 }
+
+// 官方把额度重置/补回后，按「额度耗尽」设的冷却应自动解除，不能一直封到窗口结束。
+// 2026-12-28：手动重置 MiniMax 额度后看板 100%，网关却仍报「额度冷却至 15:00」。
+func TestApplySnapshotClearsCooldownOnRecovery(t *testing.T) {
+	m, backend := testManager(t)
+	now := time.Now()
+	prev := seedSnapshot(t, backend, 3, now)
+	m.ApplySnapshot(context.Background(), "plan", prev)
+	m.MarkExhausted(context.Background(), "plan", now)
+	if ok, _ := m.Allowed(testModel(), 100, now); ok {
+		t.Fatal("冷却期内应拒绝")
+	}
+
+	// 官方重置额度：剩余从 3% 回到 100%，同一窗口。
+	next := Snapshot{
+		PctRemaining: 100, WindowStart: prev.WindowStart,
+		ResetAt: prev.ResetAt, SyncedAt: now.Add(30 * time.Second),
+	}
+	m.ApplySnapshot(context.Background(), "plan", next)
+	if ok, reason := m.Allowed(testModel(), 100, now.Add(30*time.Second)); !ok {
+		t.Fatalf("额度恢复后应解除冷却并放行: %s", reason)
+	}
+}
+
+// 正常消耗（剩余比例下降）不能清掉冷却。
+func TestApplySnapshotKeepsCooldownWhileDraining(t *testing.T) {
+	m, backend := testManager(t)
+	now := time.Now()
+	prev := seedSnapshot(t, backend, 3, now)
+	m.ApplySnapshot(context.Background(), "plan", prev)
+	m.MarkExhausted(context.Background(), "plan", now)
+
+	next := Snapshot{
+		PctRemaining: 2, WindowStart: prev.WindowStart,
+		ResetAt: prev.ResetAt, SyncedAt: now.Add(30 * time.Second),
+	}
+	m.ApplySnapshot(context.Background(), "plan", next)
+	if ok, _ := m.Allowed(testModel(), 100, now.Add(30*time.Second)); ok {
+		t.Fatal("冷却期内且额度未恢复，不应放行")
+	}
+}
