@@ -112,6 +112,13 @@ func (g routingGate) ModelBudgetAllowed(m config.ModelConfig, estTokens int, now
 	return g.s.modelBudgetAllowed(m, estTokens, now)
 }
 
+func (g routingGate) WindowReset(plan string) (time.Time, float64, bool) {
+	if g.s.quota == nil {
+		return time.Time{}, 0, false
+	}
+	return g.s.quota.WindowReset(plan)
+}
+
 // BudgetSeed 是启动回填的一条用量：某个 (client, agent) 在某个模型上的汇总。
 type BudgetSeed struct {
 	Client   string

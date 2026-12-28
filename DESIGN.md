@@ -679,6 +679,8 @@ utility = wq·Quality − wc·EffectiveCost + ws·QuotaRemainRatio − wl·Laten
 
 **结果示例**：C1 任务、`MiniMax` 额度余量 72% → `MiniMax-M4` 因 `EffectiveCost=0 + 订阅加权` 排第一；额度耗尽后该模型被硬过滤，`deepseek-flash`（空闲时段）升为首选。
 
+**快续期套餐优先 `routing.renewal`（默认关闭，2026-12-28 新增，参考 magpie 的 smart 配方）**：订阅套餐的 5 小时窗口到点后剩余额度作废。开启后给「窗口将要重置」的订阅模型加 utility 附加分：`w.Subscription × 0.5 × urgency`，`urgency = 1 − 距重置小时数 / window_hours`（默认 6 小时，超过即 0，到点前 1 小时为 0.83，封顶 1）。只在同一 tier、同一 priority 的候选之间起作用（priority 仍先比较），窗口剩余为 0、没有快照或快照过期（>10 分钟）时不加分；重置时间取自额度快照的 `reset_at`。附加分写进决策日志的打分（`renewal_bonus`）与理由。
+
 **同档优先级 `models[].priority`（默认 0，2026-12-28 新增）**：同一 tier 内通过全部硬过滤的候选先按 `priority` 降序、再按 utility 降序排序，用于指定先消耗哪个套餐的额度（例如 OpenCode Go 的 `deepseek-v4.1-flash` 配 `priority: 1`，MiniMax 的 light 模型保持 0，就能先用 OpenCode 额度；OpenCode 窗口用尽被额度闸门拦下后自然落到 MiniMax）。priority 只影响同档排序，不绕过能力、质量下限、熔断、额度闸门等任何硬过滤；strong 与 light 仍先按 tier 分区，不跨档。
 
 **`strong_only` 质量优先模式（保留为可选项）**：`routing.mode: strong_only` 时，`auto` 与 `auto:strong` 等价 strong 档，复杂度分档只写入日志，不参与选型。适用场景是 `quality` 尚无测量依据、宁可保守的场景。

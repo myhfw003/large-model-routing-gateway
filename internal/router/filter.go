@@ -35,6 +35,12 @@ type ModelBudgetGate interface {
 	ModelBudgetAllowed(m config.ModelConfig, estTokens int, now time.Time) (bool, string)
 }
 
+// RenewalGate 是额度闸门可选实现的能力：返回某套餐窗口的重置时间与剩余百分比。
+// 快续期优先（routing.renewal）用它给快到期的订阅模型加分。
+type RenewalGate interface {
+	WindowReset(plan string) (resetAt time.Time, remainingPct float64, ok bool)
+}
+
 // ModelScore 是单个候选模型的打分明细，RejectReason 非空表示被硬过滤（§5.5）。
 type ModelScore struct {
 	Model        string  `json:"model"`
@@ -51,6 +57,8 @@ type ModelScore struct {
 	Sticky bool `json:"sticky,omitempty"`
 	// Priority 是模型配置里的同档偏好顺序（越大越优先）。
 	Priority int `json:"priority,omitempty"`
+	// RenewalBonus 是快续期优先加上的 utility 附加分。
+	RenewalBonus float64 `json:"renewal_bonus,omitempty"`
 }
 
 // constraints 是硬过滤与打分的输入。
@@ -134,6 +142,28 @@ func evaluate(req *ir.Request, cfg *config.Config, c constraints, h Health, q Qu
 			w.Subscription*sub -
 			w.Latency*normalizeLatency(latency)
 
+		// 快续期优先（routing.renewal）：窗口快到点的订阅套餐，剩余额度过期作废，
+		// 离重置越近加分越多（最多 w.Subscription * 0.5）。只影响排序。
+		renewalBonus := 0.0
+		if cfg.Routing.Renewal.Enabled && m.Plan != "" && !payg {
+			if rg, ok := q.(RenewalGate); ok {
+				if resetAt, pct, ok := rg.WindowReset(m.Plan); ok && pct > 0 && resetAt.After(now) {
+					hours := cfg.Routing.Renewal.WindowHours
+					if hours <= 0 {
+						hours = config.DefaultRenewalWindowHours
+					}
+					urgency := 1 - resetAt.Sub(now).Hours()/hours
+					if urgency > 0 {
+						if urgency > 1 {
+							urgency = 1
+						}
+						renewalBonus = w.Subscription * 0.5 * urgency
+						utility += renewalBonus
+					}
+				}
+			}
+		}
+
 		// 会话粘性：上一轮用过的模型加一点分，保住上游的前缀缓存（§7）。
 		// 加成只影响排序，不绕过任何硬过滤（额度、熔断、质量下限都照常生效）。
 		sticky := c.Sticky != "" && c.Sticky == m.Ref()
@@ -145,7 +175,7 @@ func evaluate(req *ir.Request, cfg *config.Config, c constraints, h Health, q Qu
 			Model: m.ID, Provider: m.Provider, Tier: m.Tier,
 			Utility: utility, Cost: est, Quality: m.Quality,
 			LatencyMS: latency.Milliseconds(), Payg: payg, Sticky: sticky,
-			Priority: m.Priority,
+			Priority: m.Priority, RenewalBonus: renewalBonus,
 		})
 	}
 

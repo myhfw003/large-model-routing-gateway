@@ -318,6 +318,9 @@ func (e *Engine) decideAuto(req *ir.Request, cfg *config.Config, h Health, q Quo
 	if chosen.Priority != 0 {
 		reason += fmt.Sprintf("，优先级 %d", chosen.Priority)
 	}
+	if chosen.RenewalBonus > 0 {
+		reason += fmt.Sprintf("，快续期套餐加分 +%.3f", chosen.RenewalBonus)
+	}
 	if chosen.Payg {
 		reason += fmt.Sprintf("；订阅额度不可用，改用同模型按量 Key，预估成本 %.6f 元", chosen.Cost)
 	} else if m.Plan != "" {

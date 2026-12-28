@@ -456,7 +456,22 @@ type RoutingConfig struct {
 	// QuotaPressure 是额度压力降档：套餐窗口剩余低于阈值时，复杂任务也优先走
 	// light 档，避免强模型把窗口烧光（参考 magpie 的 pace 思路）。
 	QuotaPressure QuotaPressureConfig `yaml:"quota_pressure"`
+	// Renewal 是「快续期的套餐优先消耗」（参考 magpie 的 smart 配方）：
+	// 多个订阅模型同一档位、同一优先级时，窗口快到点（剩余额度过期作废）的套餐加分，
+	// 让快到期的额度先用掉。只作用于订阅模型，是 utility 的附加分（不是硬排序），
+	// 不绕过任何硬过滤；重置时间未知或窗口剩余为 0 时不加分。
+	Renewal RenewalConfig `yaml:"renewal"`
 }
+
+// RenewalConfig 是快续期优先的参数。
+type RenewalConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// WindowHours：距离窗口重置超过这么多小时就不加分（线性递减到 0），默认 6。
+	WindowHours float64 `yaml:"window_hours,omitempty"`
+}
+
+// DefaultRenewalWindowHours 是快续期优先的默认时间窗（小时）。
+const DefaultRenewalWindowHours = 6.0
 
 // QuotaPressureConfig 是额度压力降档的参数。
 type QuotaPressureConfig struct {

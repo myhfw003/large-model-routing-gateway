@@ -216,6 +216,9 @@ routing:
   quota_pressure:            # 额度压力降档：套餐窗口剩余低于阈值时强档任务也走 light 档（默认关闭）
     enabled: false
     min_remaining_pct: 20
+  renewal:                   # 快续期套餐优先：窗口快到点的订阅模型加分，先花掉会作废的额度
+    enabled: false
+    window_hours: 6          # 离重置超过这么多小时就不加分
   complexity:
     weights: { prompt_tokens: 0.20, code_math_kw: 0.20, has_tools: 0.15,
                multi_step_kw: 0.15, turns: 0.10, reasoning_effort: 0.10, long_output: 0.10 }

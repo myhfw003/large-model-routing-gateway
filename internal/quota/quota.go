@@ -598,3 +598,19 @@ func (m *Manager) RemainingWindowPct(plan string) (float64, bool) {
 	}
 	return snap.PctRemaining, true
 }
+
+// WindowReset 返回某套餐窗口的重置时间、剩余百分比与是否可用；
+// 没有快照或快照超过 10 分钟未同步时 ok=false。供路由的快续期优先使用。
+func (m *Manager) WindowReset(plan string) (time.Time, float64, bool) {
+	if m.backend == nil || plan == "" {
+		return time.Time{}, 0, false
+	}
+	snap, ok, err := m.backend.GetSnapshot(context.Background(), plan)
+	if err != nil || !ok {
+		return time.Time{}, 0, false
+	}
+	if time.Since(snap.SyncedAt) > 10*time.Minute {
+		return time.Time{}, 0, false
+	}
+	return snap.ResetAt, snap.PctRemaining, true
+}
