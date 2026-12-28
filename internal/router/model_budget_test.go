@@ -51,7 +51,7 @@ func TestModelBudgetGateFiltersModel(t *testing.T) {
 	}
 	var found bool
 	for _, s := range d.Scores {
-		if s.Model == "strong-a" && strings.HasPrefix(s.RejectReason, "模型预算未通过") {
+		if s.Model == "strong-a" && strings.HasPrefix(s.RejectReason, "模型规则未通过") {
 			found = true
 		}
 	}

@@ -223,3 +223,18 @@ func TestAcquireWait(t *testing.T) {
 	held()
 	rel()
 }
+
+// ModelTokensSince 只统计 since 之后（按发生时间）的模型用量。
+func TestModelTokensSince(t *testing.T) {
+	l := New()
+	now := time.Date(2026, 12, 28, 15, 0, 0, 0, time.Local)
+	l.AddModelBudgetUsage("minimax/MiniMax-M4", 100, 0, now.Add(-3*time.Hour))
+	l.AddModelBudgetUsage("minimax/MiniMax-M4", 40, 0, now.Add(-10*time.Minute))
+	since := now.Add(-time.Hour)
+	if got := l.ModelTokensSince("minimax/MiniMax-M4", since, now); got != 40 {
+		t.Errorf("时段内已用应为 40，实际 %d", got)
+	}
+	if got := l.ModelTokensSince("other/M4", since, now); got != 0 {
+		t.Errorf("其他模型应为 0，实际 %d", got)
+	}
+}

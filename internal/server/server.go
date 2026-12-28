@@ -77,6 +77,8 @@ type Server struct {
 	payg *paygBypass
 	// intentCache 缓存意图分类器对任务文本的判档结果（§5.2）。
 	intentCache intentCache
+	// pauseSchedules 缓存解析好的模型暂停时段（key 是 pause_hours 表达式）。
+	pauseSchedules sync.Map
 
 	shadowStats    shadowCounters
 	shadowInflight atomic.Int64

@@ -6,6 +6,8 @@ import (
 	"net"
 	"net/url"
 	"strings"
+
+	"github.com/myhfw003/large-model-routing-gateway/internal/schedule"
 )
 
 // 路由模式。
@@ -230,7 +232,18 @@ func (c *Config) Validate() error {
 			add("%s 的预算上限不能为负", prefix)
 		}
 		if r.Model != "" && !r.Any() {
-			add("%s 至少配置一项预算上限（daily_tokens/weekly_tokens/daily_cost/weekly_cost）", prefix)
+			add("%s 至少配置一项预算上限或暂停规则（daily_tokens/weekly_tokens/daily_cost/weekly_cost/pause_hours）", prefix)
+		}
+		if r.PauseAfterTokens < 0 {
+			add("%s.pause_after_tokens 不能为负", prefix)
+		}
+		if r.PauseAfterTokens > 0 && strings.TrimSpace(r.PauseHours) == "" {
+			add("%s.pause_after_tokens 需要同时配置 pause_hours", prefix)
+		}
+		if strings.TrimSpace(r.PauseHours) != "" {
+			if _, err := schedule.Parse(r.PauseHours); err != nil {
+				add("%s.pause_hours 无法解析: %v", prefix, err)
+			}
 		}
 		if r.Model != "" {
 			matched := false

@@ -262,3 +262,17 @@ func (l *Limiter) seedLocked(scope string, day, week BudgetState, at time.Time) 
 		l.budgets[k] = append(l.budgets[k], budgetEntry{at: at, tokens: week.WeeklyTokens, cost: week.WeeklyCost})
 	}
 }
+
+// ModelTokensSince 返回某模型自 since 起已结算的 token 数（按模型预算日志，
+// 只统计当天的条目）。用于暂停时段内「本时段已用多少」判断。
+func (l *Limiter) ModelTokensSince(ref string, since, now time.Time) int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var sum int64
+	for _, e := range pruneBudget(l.budgets[modelScope(ref)+"\x00day"], DayStart(now)) {
+		if !e.at.Before(since) {
+			sum += e.tokens
+		}
+	}
+	return sum
+}

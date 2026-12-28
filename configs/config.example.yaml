@@ -50,6 +50,9 @@ isolation:                   # 多 Agent 并发共存，见 §4.14
                                                            # daily_cost / weekly_cost: 按挂牌价估算的日/周费用预算（元），0=不限
     per_model:                 # 按模型（跨所有 Agent 汇总）的日/周预算；到上限的模型在路由里被过滤，改走其他模型
       - { model: "minimax/MiniMax-M4", daily_tokens: 200000000, daily_cost: 0 }
+      # 暂停时段（语法同 pricing.peak_hours）：时段内暂停该模型；配了 pause_after_tokens 则
+      # 该模型本时段已用达到阈值后才暂停，时段结束自动恢复
+      - { model: "minimax/MiniMax-M4", pause_hours: "daily 08:30-17:30 Asia/Shanghai", pause_after_tokens: 100000000 }
       # model 写法：provider/model 精确匹配；provider/* 该 provider 下全部模型；纯模型 ID 只按 ID 匹配
     global:    { concurrent: 64 }
     queue_wait_ms: 0           # 并发槽位满时最多排队多少毫秒再 429；0=立即拒绝

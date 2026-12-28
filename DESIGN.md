@@ -586,7 +586,9 @@ HTTP 请求 → Identify(Profile) → Auth(ClientIdentity) → 独立 IR Request
 
 **按会话汇总（2026-12-28 新增，参考 magpie 的会话用量聚合）**：决策日志与用量库新增 `session` 字段，值为会话键（`client + agent + id:<X-GW-Session>` 或首条消息指纹）的 16 位 SHA-256 短哈希——不含消息正文，也不暴露客户端自带的会话标识原文。`llmgw usage --group-by session` 可看整段对话跨模型、跨 Agent 的成本与 token（会话粘性让多数轮次在同一模型上，切模型轮次的高价开销也能看出来）。
 
-**按模型预算 `isolation.limits.per_model`**（2026-12-28 新增）：`model` 支持 `provider/model`、`provider/*`、纯模型 ID；同一模型跨所有 Agent 汇总日/周 token 与挂牌价费用。路由阶段检查（`router.ModelBudgetGate`，由闸门实现），到上限的模型被硬过滤并把原因写进决策日志（「模型预算未通过：…」），请求改走其他候选；模型维度不预留在途，并发可能略超。典型用法是给 `minimax/MiniMax-M4` 单独设日上限，作为 `routing.quota_pressure` 之外的第二道闸。
+**按模型预算与暂停时段 `isolation.limits.per_model`**（2026-12-28 新增）：`model` 支持 `provider/model`、`provider/*`、纯模型 ID；同一模型跨所有 Agent 汇总日/周 token 与挂牌价费用。路由阶段检查（`router.ModelBudgetGate`，由闸门实现），到上限的模型被硬过滤并把原因写进决策日志（「模型规则未通过：…」），请求改走其他候选；模型维度不预留在途，并发可能略超。典型用法是给 `minimax/MiniMax-M4` 单独设日上限，作为 `routing.quota_pressure` 之外的第二道闸。
+
+**模型暂停时段 `pause_hours` / `pause_after_tokens`（2026-12-28 新增，参考 magpie 的 pause 规则）**：`pause_hours` 语法同 `pricing.peak_hours`（如 `"Mon-Fri 08:30-17:30 Asia/Shanghai"`，见 `internal/schedule`）。时段内该模型从候选里拿掉：没配 `pause_after_tokens` 时整个时段暂停；配了就只在该模型本时段内已用 token（从当前时段起点算，`Limiter.ModelTokensSince`）达到阈值后暂停，时段结束自动恢复。判断不使用 pricing 的节假日豁免。
 
 **并发排队 `isolation.limits.queue_wait_ms`**（2026-12-28 新增，参考 magpie 的并发 lane）：并发槽位满时最多排队等待这么多毫秒（20ms 轮询申请，响应 ctx 取消），等不到才 429；0 表示立即拒绝（原行为）。只对并发排队，RPM/TPM/预算超限不排队。
 

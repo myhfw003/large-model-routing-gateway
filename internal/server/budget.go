@@ -7,6 +7,7 @@ import (
 	"github.com/myhfw003/large-model-routing-gateway/internal/config"
 	"github.com/myhfw003/large-model-routing-gateway/internal/limit"
 	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
+	"github.com/myhfw003/large-model-routing-gateway/internal/schedule"
 )
 
 // budgetLimits 把配置里的 per_agent 预算转成限流器的预算上限。
@@ -77,6 +78,9 @@ func (s *Server) modelBudgetAllowed(m config.ModelConfig, estTokens int, now tim
 	for _, r := range cfg.Isolation.Limits.PerModel {
 		if !r.Matches(m) {
 			continue
+		}
+		if ok, reason := s.modelPauseDenied(r, m, now); !ok {
+			return false, reason
 		}
 		lim := limit.BudgetLimits{
 			DailyTokens: r.DailyTokens, WeeklyTokens: r.WeeklyTokens,
@@ -189,4 +193,51 @@ func (s *Server) SeedBudgets(day, week []BudgetSeed, now time.Time) {
 		}
 		s.limiter.SeedModelBudget(ref, limit.BudgetState{}, w, now)
 	}
+}
+
+// modelPauseDenied 判断模型是否处于暂停时段（参考 magpie 的 pause 规则）。
+//
+// pause_hours 命中的时段内：没配 pause_after_tokens 则整个时段暂停；
+// 配了就只在该模型「本时段内已用 token」达到阈值后暂停，时段结束自动恢复。
+// 时段按表达式自身的星期/时间判断，不把 pricing 的节假日当作暂停豁免。
+func (s *Server) modelPauseDenied(r config.ModelLimitsConfig, m config.ModelConfig, now time.Time) (bool, string) {
+	expr := r.PauseHours
+	if expr == "" {
+		return true, ""
+	}
+	sched, ok := s.pauseSchedule(expr)
+	if !ok {
+		return true, ""
+	}
+	start, active := sched.ActiveSpanStart(now, nil)
+	if !active {
+		return true, ""
+	}
+	if r.PauseAfterTokens <= 0 {
+		return false, fmt.Sprintf("模型 %s 在暂停时段 %s 内（规则 %s）", m.ID, expr, r.Model)
+	}
+	used := int64(0)
+	if s.limiter != nil {
+		used = s.limiter.ModelTokensSince(m.Ref(), start, now)
+	}
+	if used >= r.PauseAfterTokens {
+		return false, fmt.Sprintf("模型 %s 本时段已用 %d tokens，达到暂停阈值 %d（规则 %s，时段 %s 内暂停到时段结束）",
+			m.ID, used, r.PauseAfterTokens, r.Model, expr)
+	}
+	return true, ""
+}
+
+// pauseSchedule 解析并缓存暂停时段表达式；解析失败视为不暂停（配置校验已拦住）。
+func (s *Server) pauseSchedule(expr string) (*schedule.Schedule, bool) {
+	if v, ok := s.pauseSchedules.Load(expr); ok {
+		sched, _ := v.(*schedule.Schedule)
+		return sched, sched != nil
+	}
+	sched, err := schedule.Parse(expr)
+	if err != nil {
+		s.pauseSchedules.Store(expr, (*schedule.Schedule)(nil))
+		return nil, false
+	}
+	s.pauseSchedules.Store(expr, sched)
+	return sched, true
 }

@@ -29,8 +29,9 @@ type PressureGate interface {
 	RemainingWindowPct(plan string) (float64, bool)
 }
 
-// ModelBudgetGate 是额度闸门可选实现的能力：检查按模型配置的日/周预算
-// （isolation.limits.per_model）。到上限的模型被硬过滤，请求改走其他候选。
+// ModelBudgetGate 是额度闸门可选实现的能力：检查按模型配置的规则
+// （isolation.limits.per_model：日/周预算与暂停时段）。命中的模型被硬过滤，
+// 请求改走其他候选。
 type ModelBudgetGate interface {
 	ModelBudgetAllowed(m config.ModelConfig, estTokens int, now time.Time) (bool, string)
 }
@@ -250,7 +251,7 @@ func hardFilter(m config.ModelConfig, req *ir.Request, cfg *config.Config, c con
 		}
 		if bg, ok := q.(ModelBudgetGate); ok {
 			if allowed, reason := bg.ModelBudgetAllowed(m, c.EstTokens, now); !allowed {
-				return "模型预算未通过：" + reason
+				return "模型规则未通过：" + reason
 			}
 		}
 	}

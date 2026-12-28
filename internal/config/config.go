@@ -193,6 +193,13 @@ type ModelLimitsConfig struct {
 	WeeklyTokens int64   `yaml:"weekly_tokens,omitempty"`
 	DailyCost    float64 `yaml:"daily_cost,omitempty"`
 	WeeklyCost   float64 `yaml:"weekly_cost,omitempty"`
+	// PauseHours 是暂停时段表达式，语法同 pricing.peak_hours
+	// （如 "Mon-Fri 08:30-17:30 Asia/Shanghai"）。时段内该模型不出现在候选里：
+	// 没配 PauseAfterTokens 时整个时段暂停；配了就只在该模型本时段内已用
+	// token 达到 PauseAfterTokens 后暂停，时段结束自动恢复（参考 magpie 的 pause 规则）。
+	PauseHours string `yaml:"pause_hours,omitempty"`
+	// PauseAfterTokens 是暂停时段内的 token 阈值（必须配合 PauseHours）。
+	PauseAfterTokens int64 `yaml:"pause_after_tokens,omitempty"`
 }
 
 // Matches 判断模型是否命中该条限额。
@@ -210,9 +217,10 @@ func (r ModelLimitsConfig) Matches(m ModelConfig) bool {
 	return p == m.ID
 }
 
-// Any 判断是否配置了任何预算上限。
+// Any 判断是否配置了任何预算上限或暂停规则。
 func (r ModelLimitsConfig) Any() bool {
-	return r.DailyTokens > 0 || r.WeeklyTokens > 0 || r.DailyCost > 0 || r.WeeklyCost > 0
+	return r.DailyTokens > 0 || r.WeeklyTokens > 0 || r.DailyCost > 0 || r.WeeklyCost > 0 ||
+		strings.TrimSpace(r.PauseHours) != ""
 }
 
 // AgentLimits 是单 Agent 的限流阈值。

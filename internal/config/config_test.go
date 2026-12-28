@@ -539,3 +539,25 @@ isolation:
 		t.Error("provider/model 应精确匹配")
 	}
 }
+
+func TestValidatePauseRules(t *testing.T) {
+	mustParse(t, validConfig+`
+isolation:
+  limits:
+    per_model:
+      - { model: "deepseek-flash", pause_hours: "Mon-Fri 08:30-17:30 Asia/Shanghai" }
+      - { model: "deepseek-flash", pause_hours: "daily 08:30-17:30", pause_after_tokens: 1000 }
+`)
+	for _, tc := range []struct {
+		src, want string
+	}{
+		{"    per_model:\n      - { model: \"deepseek-flash\", pause_after_tokens: 1 }\n", "需要同时配置 pause_hours"},
+		{"    per_model:\n      - { model: \"deepseek-flash\", pause_hours: \"nonsense\" }\n", "pause_hours 无法解析"},
+		{"    per_model:\n      - { model: \"deepseek-flash\", pause_hours: \"daily 08:00-09:00\", pause_after_tokens: -1 }\n", "pause_after_tokens 不能为负"},
+	} {
+		_, err := Parse([]byte(validConfig + "\nisolation:\n  limits:\n" + tc.src))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("期望报错含 %q，实际 %v", tc.want, err)
+		}
+	}
+}

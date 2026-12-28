@@ -183,3 +183,42 @@ func TestSessionHashRecorded(t *testing.T) {
 		t.Errorf("会话哈希不应包含原文: %q", got[0].Session)
 	}
 }
+
+// 暂停规则：时段内直接暂停；配了阈值则本时段用量达到阈值后才暂停，时段外不暂停。
+func TestModelPauseRules(t *testing.T) {
+	up := budgetOKUpstream(t)
+	defer up.Close()
+	cfg := testConfig(up.URL)
+	cfg.Isolation.Limits.PerModel = []config.ModelLimitsConfig{
+		{Model: "deepseek/model-a", PauseHours: "daily 10:00-11:00 Asia/Shanghai", PauseAfterTokens: 100},
+		{Model: "deepseek/model-b", PauseHours: "daily 10:00-11:00 Asia/Shanghai"},
+	}
+	srv, _, _ := newServer(t, cfg)
+	mA := cfg.Models[0]
+	mB := cfg.Models[1]
+	shanghai, _ := time.LoadLocation("Asia/Shanghai")
+	now := time.Date(2026, 12, 28, 10, 30, 0, 0, shanghai)
+
+	// 时段内、未到阈值：model-a 可用；model-b 无阈值，整个时段暂停。
+	if ok, reason := srv.modelBudgetAllowed(mA, 10, now); !ok {
+		t.Fatalf("model-a 未达阈值应可用: %s", reason)
+	}
+	if ok, reason := srv.modelBudgetAllowed(mB, 10, now); ok || !strings.Contains(reason, "暂停时段") {
+		t.Fatalf("model-b 应整个时段暂停: ok=%v reason=%s", ok, reason)
+	}
+	// model-a 本时段用了 90：还没到 100。
+	srv.limiter.AddModelBudgetUsage(mA.Ref(), 90, 0, now.Add(-5*time.Minute))
+	if ok, _ := srv.modelBudgetAllowed(mA, 5, now); !ok {
+		t.Fatal("model-a 90 < 100 应可用")
+	}
+	// 时段外不暂停，也不看阈值。
+	outside := time.Date(2026, 12, 28, 11, 30, 0, 0, shanghai)
+	if ok, _ := srv.modelBudgetAllowed(mB, 10, outside); !ok {
+		t.Fatal("时段外 model-b 应可用")
+	}
+	// 再加 10 到 100：达到阈值后暂停。
+	srv.limiter.AddModelBudgetUsage(mA.Ref(), 10, 0, now.Add(-1*time.Minute))
+	if ok, reason := srv.modelBudgetAllowed(mA, 5, now); ok || !strings.Contains(reason, "暂停阈值") {
+		t.Fatalf("model-a 达到阈值应暂停: ok=%v reason=%s", ok, reason)
+	}
+}
