@@ -182,3 +182,44 @@ func complexityRequest() *ir.Request {
 	}
 	return req
 }
+
+// 一条设计类指令之后连续执行多个回合：执行中的回合不再按旧指令的关键词定档，
+// 否则「出练习题」这类例行执行会一路被判 C2 走强模型（2026-12-28 247 的实例）。
+func TestScoreComplexityStaleInstructionNotC2(t *testing.T) {
+	cfg := complexityConfig()
+	instruction := "请设计一套练习系统，包含调试与复杂度分析内容，并详细说明每关的规格与过关条件"
+	fresh := &ir.Request{
+		Model:  ir.AliasAuto,
+		Params: ir.GenParams{ReasoningEffort: "high"},
+		Tools:  []ir.Tool{{Name: "bash", Description: "运行命令"}},
+		Messages: []ir.Message{
+			{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: instruction}}},
+		},
+	}
+	if cx := ScoreComplexity(fresh, cfg, token.EstimateRequest(fresh)); cx.Bucket != BucketC2 {
+		t.Fatalf("刚下指令时应判 C2，实际 %s（score=%.2f）", cx.Bucket, cx.Score)
+	}
+
+	stale := &ir.Request{
+		Model:  ir.AliasAuto,
+		Params: ir.GenParams{ReasoningEffort: "high"},
+		Tools:  []ir.Tool{{Name: "bash", Description: "运行命令"}},
+		Messages: []ir.Message{
+			{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartText, Text: instruction}}},
+			{Role: ir.RoleAssistant, Parts: []ir.Part{{Kind: ir.PartToolUse, ToolCallID: "t1", ToolName: "read", Input: []byte(`{}`)}}},
+			{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartToolResult, ToolCallID: "t1", Output: []byte(`"ok"`)}}},
+			{Role: ir.RoleAssistant, Parts: []ir.Part{{Kind: ir.PartToolUse, ToolCallID: "t2", ToolName: "write", Input: []byte(`{}`)}}},
+			{Role: ir.RoleUser, Parts: []ir.Part{{Kind: ir.PartToolResult, ToolCallID: "t2", Output: []byte(`"ok"`)}}},
+		},
+	}
+	cx := ScoreComplexity(stale, cfg, token.EstimateRequest(stale))
+	if !cx.Stale {
+		t.Errorf("经过 2 个 assistant 回合后应判为指令过期，features=%v", cx.Features)
+	}
+	if cx.Bucket == BucketC2 {
+		t.Fatalf("执行中的回合不应判 C2，实际 score=%.2f features=%v", cx.Score, cx.Features)
+	}
+	if cx.Features[FeatureCodeMathKW] != 0 || cx.Features[FeatureMultiStepKW] != 0 || cx.Features[FeatureLongOutput] != 0 {
+		t.Errorf("过期指令的关键词特征应归零: %v", cx.Features)
+	}
+}

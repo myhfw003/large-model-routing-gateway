@@ -410,6 +410,22 @@ type PinConfig struct {
 type ComplexityConfig struct {
 	Weights    map[string]float64 `yaml:"weights"`
 	Thresholds Thresholds         `yaml:"thresholds"`
+	// StaleInstructionTurns 是「指令过期」的判定阈值：最后一条带正文的用户消息
+	// 之后 assistant 回合达到这个数，说明当前是在执行而不是在下指令——此时
+	// 任务文本里的重任务/多步/长输出关键词不再作数，避免一条设计类指令让后续
+	// 所有例行执行回合都被判成 C2 走强模型。省略时为 2；0 表示关闭该判定。
+	StaleInstructionTurns *int `yaml:"stale_instruction_turns,omitempty"`
+}
+
+// DefaultStaleInstructionTurns 是指令过期判定的默认阈值（assistant 回合数）。
+const DefaultStaleInstructionTurns = 2
+
+// StaleTurns 返回指令过期判定阈值；配置省略时取默认值。
+func (c ComplexityConfig) StaleTurns() int {
+	if c.StaleInstructionTurns == nil {
+		return DefaultStaleInstructionTurns
+	}
+	return *c.StaleInstructionTurns
 }
 
 // Thresholds 是复杂度分档阈值。

@@ -538,6 +538,8 @@ curl -sS -X POST http://127.0.0.1:10007/v1/chat/completions \
 
 ### 4.13 Agent 流量对成本模型的影响
 
+- **指令过期判定 `routing.complexity.stale_instruction_turns`（默认 2，2026-12-28 新增）**：最后一条带正文的用户消息之后 assistant 回合达到阈值，就认为当前在「执行中」——任务文本里的重任务/多步/长输出关键词与 complex/simple 任务提示都不再作数，只按 prompt 规模、工具循环、回合数打分。原因：All-Agent 循环里一条「设计一套课程/重构模块」的指令会被后面几十轮例行执行回合一直沿用作复杂度依据，全判 C2 走强模型（247 实测一轮 24 万 token 扣 1.9% 窗口，是 light 档的 7.8 倍）。刚下指令的回合仍按关键词判档。
+
 - Agent 每轮**重发全量对话**（含工具结果），输入 token 随轮次线性增长 → 稳定前缀与上下文裁剪的收益被放大，但也更容易把 C0 任务误判成 C2。复杂度评分中 `prompt_tokens` 应按「增量 token」做衰减，或与 `turns` 分别归一，避免长会话一律走强模型。
 - Agent 自带重试（`request_max_retries` / `stream_max_retries`），网关侧 `max_attempts` 需与客户端错开，避免 2×2=4 次调用；响应头返回 `X-GW-Attempt`，日志按 `request_id` 去重。
 - 用户随时中断 → `r.Context()` 取消必须立即中止上游推理，否则继续烧输出 token（§12）。

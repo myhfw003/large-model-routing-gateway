@@ -82,6 +82,7 @@ type Complexity struct {
 	Score    float64            `json:"score"`
 	Bucket   string             `json:"bucket"`
 	Task     string             `json:"task,omitempty"`
+	Stale    bool               `json:"stale,omitempty"`
 	Features map[string]float64 `json:"features"`
 }
 
@@ -98,8 +99,14 @@ func ScoreComplexity(req *ir.Request, cfg *config.Config, promptTokens int) Comp
 		taskTokens = promptTokens
 	}
 
-	hardHit := hardTaskPatterns.match(taskText)
-	multiHit := multiStepPatterns.match(taskText)
+	// 指令过期（见 instructionStale）：执行中的回合不再按旧指令的关键词定档。
+	stale := instructionStale(req, cfg.Routing.Complexity.StaleTurns())
+	hardHit, multiHit, longHit := false, false, false
+	if !stale {
+		hardHit = hardTaskPatterns.match(taskText)
+		multiHit = multiStepPatterns.match(taskText)
+		longHit = longOutputPatterns.match(taskText)
+	}
 	f := map[string]float64{
 		FeaturePromptTokens:    promptTokenBucket(taskTokens),
 		FeatureCodeMathKW:      boolScore(hardHit),
@@ -107,7 +114,7 @@ func ScoreComplexity(req *ir.Request, cfg *config.Config, promptTokens int) Comp
 		FeatureMultiStepKW:     boolScore(multiHit),
 		FeatureTurns:           turnScore(req.TurnCount()),
 		FeatureReasoningEffort: effortScore(req.Params.ReasoningEffort),
-		FeatureLongOutput:      boolScore(longOutputPatterns.match(taskText)),
+		FeatureLongOutput:      boolScore(longHit),
 	}
 
 	var score float64
@@ -126,16 +133,21 @@ func ScoreComplexity(req *ir.Request, cfg *config.Config, promptTokens int) Comp
 	// 简单任务压档要求文本不长且不含重任务 / 多步信号，避免「总结性能优化方案」这类混合请求被误压。
 	th := cfg.Routing.Complexity.Thresholds
 	hint := TaskStandard
-	switch {
-	case complexTaskPatterns.match(taskText):
-		hint = TaskComplex
-		if score < th.C1 {
-			score = th.C1
-		}
-	case simpleTaskPatterns.match(taskText) && !hardHit && !multiHit && taskTokens <= simpleCapTokens:
-		hint = TaskSimple
-		if cap := th.C0 / 2; score > cap {
-			score = cap
+	if stale {
+		// 执行中的回合：文本是旧指令，显式任务类型同样不作数（否则
+		// 「设计方案」类指令会把抬到 C2 的结果一路带到每一轮执行回合）。
+	} else {
+		switch {
+		case complexTaskPatterns.match(taskText):
+			hint = TaskComplex
+			if score < th.C1 {
+				score = th.C1
+			}
+		case simpleTaskPatterns.match(taskText) && !hardHit && !multiHit && taskTokens <= simpleCapTokens:
+			hint = TaskSimple
+			if cap := th.C0 / 2; score > cap {
+				score = cap
+			}
 		}
 	}
 
@@ -146,7 +158,42 @@ func ScoreComplexity(req *ir.Request, cfg *config.Config, promptTokens int) Comp
 	case score < th.C1:
 		bucket = BucketC1
 	}
-	return Complexity{Score: score, Bucket: bucket, Task: hint, Features: f}
+	return Complexity{Score: score, Bucket: bucket, Task: hint, Stale: stale, Features: f}
+}
+
+// instructionStale 判断当前是不是在「执行中」：最后一条带正文的用户消息之后，
+// 已经过了至少 staleTurns 条 assistant 回合。
+//
+// Agent 循环里一条「设计一套课程」「重构模块」之类的指令之后，会连续跑很多轮
+// 例行执行回合；旧指令里的重任务/多步/长输出关键词如果一直作数，这些回合就全被
+// 判成 C2 走强模型。实例：2026-12-28 247 上「出 shell 练习题」的会话因为一条
+// 设计类指令，后续 10 多轮执行全部被判 C2 → M4，窗口消耗是 light 档的 7.8 倍。
+func instructionStale(req *ir.Request, staleTurns int) bool {
+	if staleTurns <= 0 {
+		return false
+	}
+	lastText := -1
+	for i, m := range req.Messages {
+		if m.Role != ir.RoleUser && m.Role != ir.RoleTool {
+			continue
+		}
+		for _, p := range m.Parts {
+			if p.Kind == ir.PartText && strings.TrimSpace(p.Text) != "" {
+				lastText = i
+				break
+			}
+		}
+	}
+	if lastText < 0 {
+		return false
+	}
+	assistant := 0
+	for _, m := range req.Messages[lastText+1:] {
+		if m.Role == ir.RoleAssistant {
+			assistant++
+		}
+	}
+	return assistant >= staleTurns
 }
 
 // currentTaskText 返回当前任务文本：最近一条带正文的用户消息。

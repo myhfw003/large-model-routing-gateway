@@ -196,6 +196,9 @@ func (c *Config) Validate() error {
 			SubscriptionExhaustedRoute, SubscriptionExhaustedPayg)
 	}
 
+	if v := c.Routing.Complexity.StaleInstructionTurns; v != nil && *v < 0 {
+		add("routing.complexity.stale_instruction_turns 不能为负")
+	}
 	if c.Context.CompressRatio < 0 || c.Context.CompressRatio > 1 {
 		add("context.compress_ratio 必须在 0 到 1 之间")
 	}
