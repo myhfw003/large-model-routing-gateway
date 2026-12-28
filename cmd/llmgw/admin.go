@@ -979,6 +979,8 @@ type usageRow struct {
 	// Switched 是换了模型的请求数；SwitchedUncached 是这些请求未命中缓存的输入 token。
 	Switched         int64 `json:"switched"`
 	SwitchedUncached int64 `json:"switched_uncached"`
+	// Unpriced 是所用模型没有配置价格的调用次数（费用未知）。
+	Unpriced int64 `json:"unpriced"`
 }
 
 // isNaturalDay 判断时间窗是否是「某个自然日的 00:00:00 ~ 23:59:59」。
@@ -1066,14 +1068,14 @@ func cmdUsage(args []string) error {
 	var footer []string
 	if resp.Period != "" {
 		header = []string{"PERIOD", "KEY", "CALLS", "OK", "ERR", "CANCEL", "HITS", "SWITCH",
-			"IN", "OUT", "CACHE", "TOTAL", "COST", "AVG_TTFT", "AVG_MS"}
+			"IN", "OUT", "CACHE", "TOTAL", "COST", "UNPRICED", "AVG_TTFT", "AVG_MS"}
 		for _, row := range resp.Rows {
 			rows = append(rows, append([]string{row.Period, orNone(row.Key)}, usageCells(row.usageRow)...))
 		}
 		footer = append([]string{"合计", ""}, usageCells(resp.Total)...)
 	} else {
 		header = []string{"KEY", "CALLS", "OK", "ERR", "CANCEL", "HITS", "SWITCH",
-			"IN", "OUT", "CACHE", "TOTAL", "COST", "AVG_TTFT", "AVG_MS"}
+			"IN", "OUT", "CACHE", "TOTAL", "COST", "UNPRICED", "AVG_TTFT", "AVG_MS"}
 		for _, row := range resp.Rows {
 			rows = append(rows, append([]string{orNone(row.Key)}, usageCells(row.usageRow)...))
 		}
@@ -1125,6 +1127,7 @@ func usageCells(row usageRow) []string {
 		formatWan(row.InputTokens), formatWan(row.OutputTokens),
 		formatWan(row.CacheReadTokens), formatWan(row.TotalTokens),
 		fmt.Sprintf("%.6f", row.Cost),
+		formatWan(row.Unpriced),
 		fmt.Sprintf("%.0f", row.AvgTTFTMs),
 		fmt.Sprintf("%.0f", row.AvgDurationMs),
 	}

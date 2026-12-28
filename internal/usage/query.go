@@ -43,6 +43,8 @@ type SummaryRow struct {
 	// SwitchedUncached 是这些请求里没命中上游缓存的输入 token。
 	// 它是「因为换模型而多付的钱」的量级。
 	SwitchedUncached int64 `json:"switched_uncached"`
+	// Unpriced 是所用模型没有配置价格的调用次数（费用未知，不按 0 计）。
+	Unpriced int64 `json:"unpriced"`
 }
 
 // SummaryResult 是按时间窗聚合后的汇总结果。
@@ -78,8 +80,10 @@ type PeriodRow struct {
 	AvgTTFTMs       float64 `json:"avg_ttft_ms"`
 	AvgDurationMs   float64 `json:"avg_duration_ms"`
 	// Switched 是换了模型的请求数；SwitchedUncached 是这些请求未命中缓存的输入 token。
-	Switched         int64 `json:"switched"`
-	SwitchedUncached int64 `json:"switched_uncached"`
+	Switched        int64   `json:"switched"`
+	SwitchedUncached int64  `json:"switched_uncached"`
+	// Unpriced 是所用模型没有配置价格的调用次数（费用未知，不按 0 计）。
+	Unpriced int64 `json:"unpriced"`
 }
 
 // PeriodResult 是按日历周期聚合后的结果，Rows 按周期倒序、周期内按调用数倒序。
@@ -303,7 +307,7 @@ func (s *Store) Summary(ctx context.Context, since time.Time, groupBy string, un
 		if err := rows.Scan(
 			&row.Key, &row.Calls, &row.OK, &row.Errors, &row.Cancelled, &row.CacheHits,
 			&row.InputTokens, &row.OutputTokens, &row.CacheReadTokens, &row.TotalTokens,
-			&row.Cost, &row.Switched, &row.SwitchedUncached,
+			&row.Cost, &row.Switched, &row.SwitchedUncached, &row.Unpriced,
 			&row.AvgTTFTMs, &row.AvgDurationMs,
 		); err != nil {
 			return res, fmt.Errorf("读取用量汇总: %w", err)
@@ -332,7 +336,7 @@ func (s *Store) totalSince(ctx context.Context, since time.Time) (SummaryRow, er
 	if err := s.roDB.QueryRowContext(ctx, query, since.UnixMilli()).Scan(
 		&total.Calls, &total.OK, &total.Errors, &total.Cancelled, &total.CacheHits,
 		&total.InputTokens, &total.OutputTokens, &total.CacheReadTokens, &total.TotalTokens,
-		&total.Cost, &total.Switched, &total.SwitchedUncached,
+		&total.Cost, &total.Switched, &total.SwitchedUncached, &total.Unpriced,
 		&total.AvgTTFTMs, &total.AvgDurationMs,
 	); err != nil && err != sql.ErrNoRows {
 		return total, fmt.Errorf("查询用量合计: %w", err)
@@ -349,7 +353,7 @@ func (s *Store) totalRange(ctx context.Context, since, until time.Time) (Summary
 	if err := s.roDB.QueryRowContext(ctx, query, since.UnixMilli(), until.UnixMilli()).Scan(
 		&total.Calls, &total.OK, &total.Errors, &total.Cancelled, &total.CacheHits,
 		&total.InputTokens, &total.OutputTokens, &total.CacheReadTokens, &total.TotalTokens,
-		&total.Cost, &total.Switched, &total.SwitchedUncached,
+		&total.Cost, &total.Switched, &total.SwitchedUncached, &total.Unpriced,
 		&total.AvgTTFTMs, &total.AvgDurationMs,
 	); err != nil && err != sql.ErrNoRows {
 		return total, fmt.Errorf("查询用量合计: %w", err)
@@ -378,7 +382,8 @@ const avgAggregates = `,
 	COALESCE(AVG(duration_ms), 0) AS avg_duration_ms`
 
 // summaryAggregates 是汇总视图的全部聚合列。
-const summaryAggregates = periodAggregates + avgAggregates
+const summaryAggregates = periodAggregates + `,
+	COALESCE(SUM(unpriced), 0) AS unpriced` + avgAggregates
 
 // Period 按日历周期（天/周/月）汇总用量，每个周期每个分组一行。
 func (s *Store) Period(ctx context.Context, since time.Time, period, groupBy string) (PeriodResult, error) {
@@ -409,7 +414,7 @@ func (s *Store) Period(ctx context.Context, since time.Time, period, groupBy str
 		if err := rows.Scan(
 			&row.Period, &row.Key, &row.Calls, &row.OK, &row.Errors, &row.Cancelled, &row.CacheHits,
 			&row.InputTokens, &row.OutputTokens, &row.CacheReadTokens, &row.TotalTokens, &row.Cost,
-			&row.Switched, &row.SwitchedUncached, &row.AvgTTFTMs, &row.AvgDurationMs,
+			&row.Switched, &row.SwitchedUncached, &row.Unpriced, &row.AvgTTFTMs, &row.AvgDurationMs,
 		); err != nil {
 			return res, fmt.Errorf("读取周期用量: %w", err)
 		}

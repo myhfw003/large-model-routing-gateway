@@ -20,9 +20,12 @@ func (s *Server) recordSideCall(client, agent string, m config.ModelConfig, usag
 	cfg := s.cfg.Get()
 	now := time.Now()
 	listCost := 0.0
+	priced := false
 	if v, ok := cost.EffectiveCostFor(m, cfg.Pricing, s.engine.Schedule(cfg), now, usage, true); ok {
 		listCost = v
+		priced = true
 	}
+	unpriced := (usage.InputTokens+usage.OutputTokens) > 0 && !priced
 	costYuan := 0.0
 	if m.Plan == "" {
 		// 没有订阅套餐的模型（按量）真实花钱；订阅模型记 0。
@@ -51,6 +54,7 @@ func (s *Server) recordSideCall(client, agent string, m config.ModelConfig, usag
 		DurationMs:     time.Since(started).Milliseconds(),
 		Cost:           costYuan,
 		ListCost:       listCost,
+		Unpriced:       unpriced,
 		Status:         "ok",
 		Kind:           kind,
 	}

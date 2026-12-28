@@ -42,7 +42,10 @@ type DecisionRecord struct {
 	Session string `json:"session,omitempty"`
 	// Kind 标记网关自身发起的旁路调用或识别出的辅助请求（如 classifier、
 	// agent_summary），普通请求留空。
-	Kind     string   `json:"kind,omitempty"`
+	Kind string `json:"kind,omitempty"`
+	// Unpriced 标记该次成功调用所用的模型在 pricing 里没有价格（费用按未知处理，
+	// 汇总里单列「未计价」次数，不当成免费）。
+	Unpriced bool     `json:"unpriced,omitempty"`
 	Absorbed []string `json:"absorbed,omitempty"`
 }
 

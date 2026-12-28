@@ -222,3 +222,21 @@ func TestModelPauseRules(t *testing.T) {
 		t.Fatalf("model-a 达到阈值应暂停: ok=%v reason=%s", ok, reason)
 	}
 }
+
+// 没用价目表的模型：成功调用标 unpriced，费用保持 0 但汇总里单列，不假装免费。
+func TestUnpricedModelMarked(t *testing.T) {
+	up := budgetOKUpstream(t)
+	defer up.Close()
+	cfg := testConfig(up.URL)
+	cfg.Pricing.Models = nil
+	srv, _, _ := newServer(t, cfg)
+	fake := &fakeUsage{}
+	srv.usage = fake
+	if rec := postChat(t, srv.Handler(), basicBody, "sk-test", nil); rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d；body=%s", rec.Code, rec.Body.String())
+	}
+	recs := fake.snapshot()
+	if len(recs) != 1 || !recs[0].Unpriced {
+		t.Fatalf("缺价目表的模型应标 unpriced: %+v", recs)
+	}
+}

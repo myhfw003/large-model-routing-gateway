@@ -125,3 +125,31 @@ func TestOpenMigratesOldDatabase(t *testing.T) {
 		t.Fatalf("按会话汇总失败: %v", err)
 	}
 }
+
+// 未计价调用在汇总与周期里单独计数。
+func TestSummaryCountsUnpriced(t *testing.T) {
+	s, _ := openTestStore(t, 0)
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	r1 := testRecord("req-1", now)
+	r1.Unpriced = true
+	r2 := testRecord("req-2", now.Add(time.Minute))
+	s.Record(r1)
+	s.Record(r2)
+	if !s.WaitIdle(5 * time.Second) {
+		t.Fatal("写入未完成")
+	}
+	res, err := s.Summary(context.Background(), now.Add(-time.Hour), GroupByModel)
+	if err != nil {
+		t.Fatalf("Summary: %v", err)
+	}
+	if res.Total.Unpriced != 1 {
+		t.Errorf("Total.Unpriced = %d，期望 1", res.Total.Unpriced)
+	}
+	per, err := s.Period(context.Background(), now.Add(-time.Hour), PeriodDay, GroupByModel)
+	if err != nil {
+		t.Fatalf("Period: %v", err)
+	}
+	if per.Total.Unpriced != 1 {
+		t.Errorf("Period Total.Unpriced = %d，期望 1", per.Total.Unpriced)
+	}
+}

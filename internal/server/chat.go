@@ -944,12 +944,16 @@ func (s *Server) logOutcome(r *http.Request, req *ir.Request, decision *router.D
 	// listCost 是按挂牌价估算的费用（订阅模型也按 pricing 折算），费用预算按它计；
 	// costYuan 是实际支出：payg 或没有订阅套餐的模型才算钱，订阅模型记 0（§6.5）。
 	listCost := 0.0
+	priced := false
 	m, hasModel := cfg.ModelByRef(decision.Provider, decision.Model)
 	if hasModel {
 		if v, ok := cost.EffectiveCostFor(m, cfg.Pricing, s.engine.Schedule(cfg), now, usage, true); ok {
 			listCost = v
+			priced = true
 		}
 	}
+	// 成功调用了没用价目表的模型：费用未知，汇总里单列「未计价」次数，不按免费处理。
+	unpriced := status == "ok" && (usage.InputTokens+usage.OutputTokens) > 0 && !priced
 	costYuan := 0.0
 	if status == "ok" && (decision.Payg || (hasModel && m.Plan == "")) {
 		costYuan = listCost
@@ -980,6 +984,7 @@ func (s *Server) logOutcome(r *http.Request, req *ir.Request, decision *router.D
 		DurationMs:     time.Since(started).Milliseconds(),
 		Cost:           costYuan,
 		ListCost:       listCost,
+		Unpriced:       unpriced,
 		Status:         status,
 		Error:          errMsg,
 		AttemptErrors:  attemptErrs,
