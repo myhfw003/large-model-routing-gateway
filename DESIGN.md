@@ -668,6 +668,8 @@ flowchart LR
 
 **成本优先的档位选择（2026-12-08）**：`mode: complexity` 且分档为 C0/C1 时，先不限定档位取全部候选，再按 tier 分区：light 有可用候选就选 light；light 全部被硬过滤才回退 strong。兜底链按「其余 light → strong」排列，首选失败仍可升档保质量。C2 始终 strong。`X-GW-Quality: high` 与 `auto:strong` 直接强制 strong，不受该规则影响。
 
+**失败分类与重试（2026-12-28 新增，参考 magpie 的失败行为约定）**：上游错误按性质区别对待——(1) 请求类 4xx（除 408/429）是请求本身的问题，不重试、不计入熔断，直接回给客户端；(2) 上下文超长（400/413/422 且文案命中 context length / prompt too long / 输入过长 等，见 `provider.IsContextOverflow`）不计熔断，路由跳过窗口不大于失败模型的候选、换窗口更大的候选重试，全都不行才回 400 `context_length_exceeded`（「输入过长」）；(3) 额度耗尽走套餐冷却、不重试同模型；(4) 429 普通限流、5xx、408、网络错误计入渠道失败并换候选；(5) 最后一个候选遇到瞬时错误时，按 `Retry-After`（无则 500ms，上限 8 秒，超过上限不重试直接返回 429）短暂等待后对同一模型再试一次，`X-GW-Attempt` 计入这次重试。客户端取消一律不计失败。实现见 `server/attempt_retry.go`、`provider/errors.go`。
+
 ### 5.4 效用打分
 
 ```

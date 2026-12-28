@@ -263,10 +263,19 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Reques
 	// MiniMax-M4 必然同样被拒。不跳过它，这一次请求就会把两次尝试
 	// 都浪费在同一个耗尽的套餐上，兜底链上的 deepseek 永远轮不到。
 	deadPlans := map[string]bool{}
+	// overflowCtx 记录因上下文超长失败过的最大窗口；后续窗口不大于它的候选直接跳过
+	// （同一个请求装不下小窗口，换同尺寸或更小的模型没有意义）。
+	overflowCtx := 0
+	// lastM / lastPayg 记录最后一次实际尝试的模型，用于最后候选的短暂重试。
+	var lastM config.ModelConfig
+	lastPayg := false
 
 	for _, at := range attemptModels(cfg, decision) {
 		m := at.model
 		if m.Plan != "" && deadPlans[m.Plan] {
+			continue
+		}
+		if overflowCtx > 0 && (m.ContextLimit == 0 || m.ContextLimit <= overflowCtx) {
 			continue
 		}
 		if attempts >= maxAttempts(cfg) {
@@ -297,6 +306,7 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Reques
 		// 思考开关与强度：adaptive 模式下由网关按任务复杂度档位定（§5.4）。
 		up.Thinking, up.Effort = resolveThinking(m, decision.Bucket)
 		attempts++
+		lastM, lastPayg = m, at.payg
 		resp, err = s.providers.Chat(ctx, up, req)
 		if err == nil {
 			s.settleReservation(ctx, res, resp.Usage)
@@ -311,14 +321,32 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Reques
 		if provider.IsQuotaExhausted(err) && m.Plan != "" {
 			deadPlans[m.Plan] = true
 		}
-		if ctx.Err() == nil {
-			s.healthFailure(m.ID)
-		} else {
-			// 客户端取消不是渠道故障，不计入失败。
-			s.healthRelease(m.ID)
+		if provider.IsContextOverflow(err) && m.ContextLimit > overflowCtx {
+			overflowCtx = m.ContextLimit
 		}
-		if ctx.Err() != nil || !provider.IsRetryable(err) {
+		s.noteAttemptFailure(ctx, m, err)
+		if ctx.Err() != nil || (!provider.IsRetryable(err) && !provider.IsContextOverflow(err)) {
 			break
+		}
+	}
+
+	// 最后候选遇到限流/瞬时故障时，按 Retry-After（上限 8 秒）短暂等待再试同一模型一次。
+	if resp == nil && ctx.Err() == nil && lastM.ID != "" {
+		if wait, ok := sameModelRetryDelay(lastErr); ok {
+			if sleepWithContext(ctx, wait) == nil {
+				if res2, ok2 := s.retrySameModel(ctx, &lastM, lastPayg, decision, req, true); ok2 {
+					attempts++
+					if res2.err == nil {
+						s.settleReservation(ctx, res2.res, res2.resp.Usage)
+						resp, used = res2.resp, lastM
+						s.healthSuccess(lastM.ID, time.Since(started))
+					} else {
+						attemptErrs = append(attemptErrs, attemptErrorLine(lastM.ID, res2.err))
+						lastErr = res2.err
+						s.noteAttemptFailure(ctx, lastM, res2.err)
+					}
+				}
+			}
 		}
 	}
 
@@ -338,6 +366,9 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Reques
 		case isBreakerOpen(lastErr):
 			writeErrorFor(w, req.Protocol, http.StatusServiceUnavailable, "service_unavailable",
 				"候选模型均处于熔断状态，请稍后重试", router.CodeModelUnavailable)
+		case provider.IsContextOverflow(lastErr):
+			writeErrorFor(w, req.Protocol, http.StatusBadRequest, "invalid_request_error",
+				"输入过长：超过候选模型的上下文窗口", "context_length_exceeded")
 		default:
 			writeUpstreamError(w, lastErr, req.Protocol)
 		}
@@ -404,10 +435,17 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 	var attemptErrs []string
 	// deadPlans 记录因额度耗尽而作废的套餐，理由同 complete（§6.5）。
 	deadPlans := map[string]bool{}
+	// overflowCtx 与 lastM / lastPayg 含义同 complete。
+	overflowCtx := 0
+	var lastM config.ModelConfig
+	lastPayg := false
 
 	for _, at := range attemptModels(cfg, decision) {
 		m := at.model
 		if m.Plan != "" && deadPlans[m.Plan] {
+			continue
+		}
+		if overflowCtx > 0 && (m.ContextLimit == 0 || m.ContextLimit <= overflowCtx) {
 			continue
 		}
 		if attempts >= maxAttempts(cfg) {
@@ -440,6 +478,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 		// 思考开关与强度：adaptive 模式下由网关按任务复杂度档位定（§5.4）。
 		up.Thinking, up.Effort = resolveThinking(m, decision.Bucket)
 		attempts++
+		lastM, lastPayg = m, at.payg
 		ch, err = s.providers.ChatStream(streamCtx, up, req)
 		if err == nil {
 			used = m
@@ -453,13 +492,31 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 		if provider.IsQuotaExhausted(err) && m.Plan != "" {
 			deadPlans[m.Plan] = true
 		}
-		if r.Context().Err() == nil {
-			s.healthFailure(m.ID)
-		} else {
-			s.healthRelease(m.ID)
+		if provider.IsContextOverflow(err) && m.ContextLimit > overflowCtx {
+			overflowCtx = m.ContextLimit
 		}
-		if r.Context().Err() != nil || !provider.IsRetryable(err) {
+		s.noteAttemptFailure(streamCtx, m, err)
+		if r.Context().Err() != nil || (!provider.IsRetryable(err) && !provider.IsContextOverflow(err)) {
 			break
+		}
+	}
+
+	// 最后候选的短暂重试（同 complete）：流式尚未向客户端写任何字节，可以安全重试。
+	if ch == nil && r.Context().Err() == nil && lastM.ID != "" {
+		if wait, ok := sameModelRetryDelay(lastErr); ok {
+			if sleepWithContext(streamCtx, wait) == nil {
+				if res2, ok2 := s.retrySameModel(streamCtx, &lastM, lastPayg, decision, req, false); ok2 {
+					attempts++
+					if res2.err == nil {
+						ch, used = res2.ch, lastM
+						res = res2.res
+					} else {
+						attemptErrs = append(attemptErrs, attemptErrorLine(lastM.ID, res2.err))
+						lastErr = res2.err
+						s.noteAttemptFailure(streamCtx, lastM, res2.err)
+					}
+				}
+			}
 		}
 	}
 
@@ -479,6 +536,9 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 		case isBreakerOpen(lastErr):
 			writeErrorFor(w, req.Protocol, http.StatusServiceUnavailable, "service_unavailable",
 				"候选模型均处于熔断状态，请稍后重试", router.CodeModelUnavailable)
+		case provider.IsContextOverflow(lastErr):
+			writeErrorFor(w, req.Protocol, http.StatusBadRequest, "invalid_request_error",
+				"输入过长：超过候选模型的上下文窗口", "context_length_exceeded")
 		default:
 			writeUpstreamError(w, lastErr, req.Protocol)
 		}
