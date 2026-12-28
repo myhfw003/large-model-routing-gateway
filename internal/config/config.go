@@ -359,6 +359,12 @@ type ModelConfig struct {
 	// 值为 low / medium / high / off（off 表示该档位不思考）。
 	// 缺省时：c0 不思考、c1 低强度、c2 高强度。
 	ThinkingEffort map[string]string `yaml:"thinking_effort,omitempty"`
+	// Priority 是同一档位内的偏好顺序（默认 0，数字越大越优先）。
+	// 通过全部硬过滤（能力、质量下限、熔断、额度闸门）后，先按 Priority 降序、
+	// 再按 utility 降序选模型：比如让 OpenCode Go 套餐（priority 1）排在 MiniMax
+	// 套餐（0）前面，先花 OpenCode 的额度；它额度用尽被闸门拦下时自然落到 MiniMax。
+	// Priority 不绕过任何硬过滤，只在同一 tier 的候选里排序。
+	Priority int `yaml:"priority,omitempty"`
 }
 
 // IsEnabled 判断模型是否参与候选集。未显式配置时默认启用。

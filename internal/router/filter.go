@@ -43,6 +43,8 @@ type ModelScore struct {
 	Payg bool `json:"payg,omitempty"`
 	// Sticky 表示该候选是本会话上一轮用过的模型，享受了粘性加成（§7）。
 	Sticky bool `json:"sticky,omitempty"`
+	// Priority 是模型配置里的同档偏好顺序（越大越优先）。
+	Priority int `json:"priority,omitempty"`
 }
 
 // constraints 是硬过滤与打分的输入。
@@ -137,10 +139,15 @@ func evaluate(req *ir.Request, cfg *config.Config, c constraints, h Health, q Qu
 			Model: m.ID, Provider: m.Provider, Tier: m.Tier,
 			Utility: utility, Cost: est, Quality: m.Quality,
 			LatencyMS: latency.Milliseconds(), Payg: payg, Sticky: sticky,
+			Priority: m.Priority,
 		})
 	}
 
 	sort.SliceStable(accepted, func(i, j int) bool {
+		// 同档内先看显式 Priority（额度优先级），再看 utility。
+		if accepted[i].Priority != accepted[j].Priority {
+			return accepted[i].Priority > accepted[j].Priority
+		}
 		if accepted[i].Utility == accepted[j].Utility {
 			return accepted[i].Cost < accepted[j].Cost
 		}

@@ -674,6 +674,8 @@ utility = wq·Quality − wc·EffectiveCost + ws·QuotaRemainRatio − wl·Laten
 
 **结果示例**：C1 任务、`MiniMax` 额度余量 72% → `MiniMax-M4` 因 `EffectiveCost=0 + 订阅加权` 排第一；额度耗尽后该模型被硬过滤，`deepseek-flash`（空闲时段）升为首选。
 
+**同档优先级 `models[].priority`（默认 0，2026-12-28 新增）**：同一 tier 内通过全部硬过滤的候选先按 `priority` 降序、再按 utility 降序排序，用于指定先消耗哪个套餐的额度（例如 OpenCode Go 的 `deepseek-v4.1-flash` 配 `priority: 1`，MiniMax 的 light 模型保持 0，就能先用 OpenCode 额度；OpenCode 窗口用尽被额度闸门拦下后自然落到 MiniMax）。priority 只影响同档排序，不绕过能力、质量下限、熔断、额度闸门等任何硬过滤；strong 与 light 仍先按 tier 分区，不跨档。
+
 **`strong_only` 质量优先模式（保留为可选项）**：`routing.mode: strong_only` 时，`auto` 与 `auto:strong` 等价 strong 档，复杂度分档只写入日志，不参与选型。适用场景是 `quality` 尚无测量依据、宁可保守的场景。
 
 **2026-12-08 决策：默认切到 `complexity`**：复杂度分类器与成本优先档位选择已按上述精度修订实现，基线配置 `configs/config.yaml`、`configs/config.example.yaml` 与 `llmgw init` 模板的 `routing.mode` 均改为 `complexity`。依据是决策日志实测——`complexity` 模式运行 73 条请求，72 条成功，选型分布 `MiniMax-M3.1-Flash` 54 / `deepseek-flash` 12 / `deepseek-v4-pro` 7（C0 17 / C1 50 / C2 6），总成本 0.0115 元。C2 档仍强制 strong 档，兜底链为「其余 light → strong」，首选取失败时仍能升档保质量。`strong_only` 保留为配置项，需要时可通过 `routing.mode` 热切换回退。
