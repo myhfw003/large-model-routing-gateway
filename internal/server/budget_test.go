@@ -150,3 +150,36 @@ func TestBudgetCacheHitReleasesHold(t *testing.T) {
 		t.Fatalf("缓存命中不应改变预算已用: before=%+v after=%+v", before, after)
 	}
 }
+
+// 决策记录里带会话键短哈希：同一会话一致、不同会话不同，且不含原文。
+func TestSessionHashRecorded(t *testing.T) {
+	up := budgetOKUpstream(t)
+	defer up.Close()
+	srv, _, _ := newServer(t, testConfig(up.URL))
+	fake := &fakeUsage{}
+	srv.usage = fake
+
+	h1 := map[string]string{"X-GW-Session": "chat-one"}
+	h2 := map[string]string{"X-GW-Session": "chat-two"}
+	for _, h := range []map[string]string{h1, h1, h2} {
+		if rec := postChat(t, srv.Handler(), basicBody, "sk-test", h); rec.Code != http.StatusOK {
+			t.Fatalf("状态码 = %d；body=%s", rec.Code, rec.Body.String())
+		}
+	}
+	got := fake.snapshot()
+	if len(got) != 3 {
+		t.Fatalf("记录数 = %d", len(got))
+	}
+	if got[0].Session == "" || len(got[0].Session) != 16 {
+		t.Fatalf("会话哈希格式不对: %q", got[0].Session)
+	}
+	if got[0].Session != got[1].Session {
+		t.Errorf("同一会话哈希应一致: %q vs %q", got[0].Session, got[1].Session)
+	}
+	if got[0].Session == got[2].Session {
+		t.Errorf("不同会话哈希应不同: %q", got[0].Session)
+	}
+	if strings.Contains(got[0].Session, "chat-one") {
+		t.Errorf("会话哈希不应包含原文: %q", got[0].Session)
+	}
+}

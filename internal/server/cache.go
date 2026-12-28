@@ -43,6 +43,7 @@ func (s *Server) logCacheHit(r *http.Request, req *ir.Request, decision router.D
 		Status:         "ok",
 		CacheHit:       true,
 		PrefixHash:     cache.PrefixHash(req),
+		Session:        sessionHash(r),
 		Absorbed:       req.Absorbed,
 		DurationMs:     time.Since(started).Milliseconds(),
 	}

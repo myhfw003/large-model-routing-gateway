@@ -112,7 +112,7 @@ func usage() {
   status · config get|set|unset|reload|diff · model list|show|enable|disable|pin|unpin|pins
   quota status|set|cooldown clear · agent list|snippet · decision tail|replay · key list
   payg on|off|status        临时放行按量模型（MiniMax 额度用尽时用 DeepSeek 顶上）
-  usage [--since 24h] [--group-by model] [--json]   按模型/厂商/客户端/Agent 汇总用量
+  usage [--since 24h] [--group-by model] [--json]   按模型/厂商/客户端/Agent/会话(session) 汇总用量
   usage --by day|week|month [--since 30d|2026-11-01] [--group-by model] [--json]
                                                       按天/周/月汇总每个模型的用量
 `)

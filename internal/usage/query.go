@@ -19,6 +19,8 @@ const (
 	GroupByProvider = "provider"
 	GroupByClient   = "client"
 	GroupByAgent    = "agent"
+	// GroupBySession 按会话键短哈希分组（跨 Agent、跨模型的整段对话成本）。
+	GroupBySession = "session"
 )
 
 // SummaryRow 是一个分组维度的用量汇总。
@@ -134,8 +136,10 @@ func groupColumn(groupBy string) (string, error) {
 		return "client", nil
 	case GroupByAgent:
 		return "agent", nil
+	case GroupBySession:
+		return "session", nil
 	default:
-		return "", fmt.Errorf("不支持的分组维度 %q（可选 model / provider / client / agent）", groupBy)
+		return "", fmt.Errorf("不支持的分组维度 %q（可选 model / provider / client / agent / session）", groupBy)
 	}
 }
 
@@ -474,6 +478,7 @@ type RecentRecord struct {
 	Provider   string  `json:"provider"`
 	Client     string  `json:"client"`
 	Agent      string  `json:"agent"`
+	Session    string  `json:"session,omitempty"`
 	Protocol   string  `json:"protocol"`
 	Mode       string  `json:"mode"`
 	Status     string  `json:"status"`
@@ -498,7 +503,7 @@ func (s *Store) Recent(ctx context.Context, limit int) ([]RecentRecord, error) {
 		limit = 200
 	}
 
-	rows, err := s.roDB.QueryContext(ctx, `SELECT ts, model, provider, client, agent,
+	rows, err := s.roDB.QueryContext(ctx, `SELECT ts, model, provider, client, agent, session,
 		protocol, mode, status, error, cost, duration_ms, attempts
 		FROM usage_records ORDER BY ts DESC LIMIT ?`, limit)
 	if err != nil {
@@ -508,7 +513,7 @@ func (s *Store) Recent(ctx context.Context, limit int) ([]RecentRecord, error) {
 	for rows.Next() {
 		var r RecentRecord
 		if err := rows.Scan(
-			&r.TS, &r.Model, &r.Provider, &r.Client, &r.Agent,
+			&r.TS, &r.Model, &r.Provider, &r.Client, &r.Agent, &r.Session,
 			&r.Protocol, &r.Mode, &r.Status, &r.Error, &r.Cost, &r.DurationMs, &r.Attempts,
 		); err != nil {
 			return out, fmt.Errorf("读取最近记录: %w", err)

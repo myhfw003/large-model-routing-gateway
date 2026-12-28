@@ -38,7 +38,9 @@ type DecisionRecord struct {
 	PinConflict   bool     `json:"pin_conflict,omitempty"`
 	CacheHit      bool     `json:"cache_hit,omitempty"`
 	PrefixHash    string   `json:"prefix_hash,omitempty"`
-	Absorbed      []string `json:"absorbed,omitempty"`
+	// Session 是会话键的短哈希（不含消息正文与会话标识原文），用于按会话汇总成本。
+	Session  string   `json:"session,omitempty"`
+	Absorbed []string `json:"absorbed,omitempty"`
 }
 
 // DecisionLogger 串行写入 JSON Lines 文件。并发安全。

@@ -917,6 +917,7 @@ func (s *Server) logOutcome(r *http.Request, req *ir.Request, decision *router.D
 		AttemptErrors:  attemptErrs,
 		PinConflict:    decision.PinConflict,
 		PrefixHash:     cache.PrefixHash(req),
+		Session:        sessionHash(r),
 		Absorbed:       req.Absorbed,
 	}
 	if err := s.decisions.Log(rec); err != nil {

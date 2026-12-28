@@ -201,3 +201,16 @@ func sessionHeader(r *http.Request) string {
 	}
 	return strings.TrimSpace(r.Header.Get("X-Conversation-ID"))
 }
+
+// sessionHash 返回本次请求会话键的短哈希（16 位十六进制）。
+//
+// 只用于用量/决策日志按会话汇总成本：不含消息正文，也不暴露客户端自带的
+// 会话标识原文（参考 magpie 的会话历史不留消息正文）。
+func sessionHash(r *http.Request) string {
+	key, _ := r.Context().Value(ctxStickyKey).(string)
+	if key == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:8])
+}

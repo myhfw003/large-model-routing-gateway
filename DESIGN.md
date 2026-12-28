@@ -582,6 +582,8 @@ HTTP 请求 → Identify(Profile) → Auth(ClientIdentity) → 独立 IR Request
 - 进门按估算输入做在途预留，请求结束时用上游返回的真实 usage 结算（`logOutcome` / `logCacheHit`），缓存命中与失败前未到上游的请求只释放预留不记账；在途预留计入已用，并发请求不会一起冲过上限。一笔用量记在发起时所在窗口，跨零点结算不算进次日。
 - 重启后由启动流程从用量库（SQLite）汇总当日/本周用量回填，预算不归零；用量库未配置时只在进程内有效。
 
+**按会话汇总（2026-12-28 新增，参考 magpie 的会话用量聚合）**：决策日志与用量库新增 `session` 字段，值为会话键（`client + agent + id:<X-GW-Session>` 或首条消息指纹）的 16 位 SHA-256 短哈希——不含消息正文，也不暴露客户端自带的会话标识原文。`llmgw usage --group-by session` 可看整段对话跨模型、跨 Agent 的成本与 token（会话粘性让多数轮次在同一模型上，切模型轮次的高价开销也能看出来）。
+
 **按模型预算 `isolation.limits.per_model`**（2026-12-28 新增）：`model` 支持 `provider/model`、`provider/*`、纯模型 ID；同一模型跨所有 Agent 汇总日/周 token 与挂牌价费用。路由阶段检查（`router.ModelBudgetGate`，由闸门实现），到上限的模型被硬过滤并把原因写进决策日志（「模型预算未通过：…」），请求改走其他候选；模型维度不预留在途，并发可能略超。典型用法是给 `minimax/MiniMax-M4` 单独设日上限，作为 `routing.quota_pressure` 之外的第二道闸。
 
 **并发排队 `isolation.limits.queue_wait_ms`**（2026-12-28 新增，参考 magpie 的并发 lane）：并发槽位满时最多排队等待这么多毫秒（20ms 轮询申请，响应 ctx 取消），等不到才 429；0 表示立即拒绝（原行为）。只对并发排队，RPM/TPM/预算超限不排队。
