@@ -25,8 +25,10 @@ type DecisionRecord struct {
 	TTFTMs         int64           `json:"ttft_ms"`
 	DurationMs     int64           `json:"duration_ms"`
 	Cost           float64         `json:"cost"`
-	Status         string          `json:"status"` // ok | error | cancelled
-	Error          string          `json:"error,omitempty"`
+	// ListCost 是按挂牌价估算的成本（含订阅模型；cost 对订阅模型记 0）。
+	ListCost float64 `json:"list_cost,omitempty"`
+	Status   string  `json:"status"` // ok | error | cancelled
+	Error    string  `json:"error,omitempty"`
 	// AttemptErrors 记录每一次上游尝试的失败原因（模型名 + 错误摘要）。
 	//
 	// 兜底成功时最终错误为空，光看它无法判断第一跳错在哪：

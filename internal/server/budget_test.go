@@ -1,0 +1,152 @@
+package server
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/myhfw003/large-model-routing-gateway/internal/cache"
+	"github.com/myhfw003/large-model-routing-gateway/internal/config"
+)
+
+const budgetAgentKey = "test\x00openai-generic"
+
+func budgetOKUpstream(t *testing.T) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],
+		  "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`)
+	}))
+}
+
+// 预算按上游返回的真实 usage 结算，而不是进门时的估算；在途预留随之释放。
+func TestBudgetSettlesActualUsage(t *testing.T) {
+	up := budgetOKUpstream(t)
+	defer up.Close()
+	cfg := testConfig(up.URL)
+	cfg.Isolation.Limits.PerAgent.DailyTokens = 100000
+	srv, _, _ := newServer(t, cfg)
+
+	if rec := postChat(t, srv.Handler(), basicBody, "sk-test", nil); rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d；body=%s", rec.Code, rec.Body.String())
+	}
+	st := srv.limiter.BudgetUsed(budgetAgentKey, time.Now())
+	if st.DailyTokens != 15 || st.WeeklyTokens != 15 {
+		t.Fatalf("应按真实用量 15 结算，实际 %+v", st)
+	}
+}
+
+// 超预算时 429，且被拒请求不占预算、不留预留。
+func TestBudgetDeniedNotCounted(t *testing.T) {
+	up := budgetOKUpstream(t)
+	defer up.Close()
+	cfg := testConfig(up.URL)
+	cfg.Isolation.Limits.PerAgent.DailyTokens = 1
+	srv, _, _ := newServer(t, cfg)
+
+	rec := postChat(t, srv.Handler(), basicBody, "sk-test", nil)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("状态码 = %d，期望 429；body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "今日 token 预算已用完") {
+		t.Errorf("错误文案不对: %s", rec.Body.String())
+	}
+	if st := srv.limiter.BudgetUsed(budgetAgentKey, time.Now()); st.DailyTokens != 0 || st.WeeklyTokens != 0 {
+		t.Fatalf("被拒请求不应计入预算: %+v", st)
+	}
+}
+
+// 重启回填：用量库里当天的用量计入预算，重启后不会归零。
+func TestBudgetSeededFromUsage(t *testing.T) {
+	up := budgetOKUpstream(t)
+	defer up.Close()
+	cfg := testConfig(up.URL)
+	cfg.Isolation.Limits.PerAgent.DailyTokens = 20
+	srv, _, _ := newServer(t, cfg)
+
+	now := time.Now()
+	srv.SeedBudgets(
+		[]BudgetSeed{{Client: "test", Agent: "openai-generic", Provider: "deepseek", Model: "model-a", Tokens: 19, Cost: 0.1}},
+		[]BudgetSeed{{Client: "test", Agent: "openai-generic", Provider: "deepseek", Model: "model-a", Tokens: 19, Cost: 0.1}},
+		now,
+	)
+	rec := postChat(t, srv.Handler(), basicBody, "sk-test", nil)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("回填后 19 + 本轮估算超 20 应 429，实际 %d；body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// 费用预算按挂牌价估算：按量模型的花费计入，超限 429。
+func TestBudgetCostDenied(t *testing.T) {
+	up := budgetOKUpstream(t)
+	defer up.Close()
+	cfg := testConfig(up.URL)
+	cfg.Isolation.Limits.PerAgent.DailyCost = 0.000001
+	srv, _, _ := newServer(t, cfg)
+
+	first := postChat(t, srv.Handler(), basicBody, "sk-test", nil)
+	if first.Code != http.StatusOK {
+		t.Fatalf("首笔应通过（进门估算费用为 0），实际 %d；body=%s", first.Code, first.Body.String())
+	}
+	if st := srv.limiter.BudgetUsed(budgetAgentKey, time.Now()); st.DailyCost <= 0 {
+		t.Fatalf("结算后应有挂牌价费用，实际 %+v", st)
+	}
+	second := postChat(t, srv.Handler(), basicBody, "sk-test", nil)
+	if second.Code != http.StatusTooManyRequests || !strings.Contains(second.Body.String(), "费用预算已用完") {
+		t.Fatalf("超费用预算应 429，实际 %d；body=%s", second.Code, second.Body.String())
+	}
+}
+
+// 模型预算到上限时路由改走其他模型。
+func TestModelBudgetRejectsModelInRouting(t *testing.T) {
+	var gotModel string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotModel, _ = body["model"].(string)
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],
+		  "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`)
+	}))
+	defer up.Close()
+	cfg := testConfig(up.URL)
+	cfg.Isolation.Limits.PerModel = []config.ModelLimitsConfig{{Model: "deepseek/model-a", DailyTokens: 100}}
+	srv, _, _ := newServer(t, cfg)
+	srv.limiter.AddModelBudgetUsage("deepseek/model-a", 99, 0, time.Now())
+
+	if rec := postChat(t, srv.Handler(), basicBody, "sk-test", nil); rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d；body=%s", rec.Code, rec.Body.String())
+	}
+	if gotModel != "model-b" {
+		t.Fatalf("model-a 模型预算不足应改走 model-b，实际上游收到 %q", gotModel)
+	}
+}
+
+// L1 缓存命中不消耗预算，也不遗留预留。
+func TestBudgetCacheHitReleasesHold(t *testing.T) {
+	up := budgetOKUpstream(t)
+	defer up.Close()
+	cfg := testConfig(up.URL)
+	cfg.Cache.L1Exact.Enabled = true
+	cfg.Cache.L1Exact.TTL = config.Duration(time.Hour)
+	cfg.Isolation.Limits.PerAgent.DailyTokens = 1000
+	srv, _, _ := newServer(t, cfg)
+	srv.cache = cache.NewMemory(0, 0)
+
+	first := postChat(t, srv.Handler(), basicBody, "sk-test", nil)
+	if first.Code != http.StatusOK {
+		t.Fatalf("首个请求状态码 = %d", first.Code)
+	}
+	before := srv.limiter.BudgetUsed(budgetAgentKey, time.Now())
+	second := postChat(t, srv.Handler(), basicBody, "sk-test", nil)
+	if second.Header().Get("X-GW-Cache") != "hit" {
+		t.Fatalf("第二次应为缓存命中，X-GW-Cache = %q", second.Header().Get("X-GW-Cache"))
+	}
+	after := srv.limiter.BudgetUsed(budgetAgentKey, time.Now())
+	if after != before {
+		t.Fatalf("缓存命中不应改变预算已用: before=%+v after=%+v", before, after)
+	}
+}

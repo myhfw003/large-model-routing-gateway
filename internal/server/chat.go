@@ -159,16 +159,14 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 		return
 	}
 
-	// 日/周 token 预算（§4.14，参考 magpie 的 gateway-key limit）：防止某个 Agent
-	// 循环或多 subagent 把订阅窗口一口气烧光。按 (client, agent) 归组。
-	if daily, weekly := cfg.Isolation.Limits.PerAgent.DailyTokens, cfg.Isolation.Limits.PerAgent.WeeklyTokens; daily > 0 || weekly > 0 {
-		if denied, dayUsed, weekUsed := s.limiter.AllowBudgets(limitKey(clientName(r), req.AgentProfile), daily, weekly, int64(newTokens), time.Now()); denied != "" {
-			var err error
-			if denied == "day" {
-				err = fmt.Errorf("今日 token 预算已用完：已用 %d，上限 %d（本地零点重置）", dayUsed, daily)
-			} else {
-				err = fmt.Errorf("本周 token 预算已用完：已用 %d，上限 %d（本地周一零点重置）", weekUsed, weekly)
-			}
+	// 日/周 token 与费用预算（§4.14，参考 magpie 的 gateway-key limit）：防止某个
+	// Agent 循环或多 subagent 把订阅窗口一口气烧光。按 (client, agent) 归组。
+	// 进门按估算量做在途预留，logOutcome / logCacheHit 里按真实用量结算，
+	// 重启后由用量库回填（见 SeedBudgets）。
+	if bl := budgetLimits(cfg.Isolation.Limits.PerAgent); bl.Any() {
+		res := s.limiter.ReserveBudget(req.RequestID, limitKey(clientName(r), req.AgentProfile), bl, int64(newTokens), 0, time.Now())
+		if !res.Allowed {
+			err := budgetDeniedError(res, bl)
 			s.logFailure(r, req, nil, started, 0, err)
 			writeErrorFor(w, req.Protocol, http.StatusTooManyRequests, "rate_limit_exceeded",
 				err.Error(), "rate_limit_exceeded")
@@ -191,7 +189,7 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 		}
 	}
 
-	decision, err := s.engine.Decide(req, cfg, s.health, s.quota, time.Now(), estTokens)
+	decision, err := s.engine.Decide(req, cfg, s.health, routingGate{s}, time.Now(), estTokens)
 	if err != nil {
 		s.logFailure(r, req, decision, started, 0, err)
 		writeRouterError(w, err, req.Protocol)
@@ -875,15 +873,21 @@ func (s *Server) logOutcome(r *http.Request, req *ir.Request, decision *router.D
 	}
 	cfg := s.cfg.Get()
 	now := time.Now()
-	costYuan := 0.0
-	if status == "ok" {
-		if m, ok := cfg.ModelByRef(decision.Provider, decision.Model); ok {
-			// payg 请求按按量价格计费，而不是订阅模型的 0（§6.5）。
-			if v, ok := cost.EffectiveCostFor(m, cfg.Pricing, s.engine.Schedule(cfg), now, usage, decision.Payg); ok {
-				costYuan = v
-			}
+	// listCost 是按挂牌价估算的费用（订阅模型也按 pricing 折算），费用预算按它计；
+	// costYuan 是实际支出：payg 或没有订阅套餐的模型才算钱，订阅模型记 0（§6.5）。
+	listCost := 0.0
+	m, hasModel := cfg.ModelByRef(decision.Provider, decision.Model)
+	if hasModel {
+		if v, ok := cost.EffectiveCostFor(m, cfg.Pricing, s.engine.Schedule(cfg), now, usage, true); ok {
+			listCost = v
 		}
 	}
+	costYuan := 0.0
+	if status == "ok" && (decision.Payg || (hasModel && m.Plan == "")) {
+		costYuan = listCost
+	}
+	// 预算结算：用真实 usage 替换进门时的估算预留，并记录模型预算用量。
+	s.settleBudgets(req.RequestID, decision.Provider, decision.Model, usage, listCost, started)
 
 	// 记住本轮被上游缓存命中的 token 数：下一轮 TPM 按「新增 token」计时要用它抵扣。
 	if status == "ok" && usage.CacheReadTokens > 0 {
@@ -907,6 +911,7 @@ func (s *Server) logOutcome(r *http.Request, req *ir.Request, decision *router.D
 		TTFTMs:         ttft.Milliseconds(),
 		DurationMs:     time.Since(started).Milliseconds(),
 		Cost:           costYuan,
+		ListCost:       listCost,
 		Status:         status,
 		Error:          errMsg,
 		AttemptErrors:  attemptErrs,

@@ -25,6 +25,7 @@ import (
 	"github.com/myhfw003/large-model-routing-gateway/internal/cost"
 	"github.com/myhfw003/large-model-routing-gateway/internal/health"
 	"github.com/myhfw003/large-model-routing-gateway/internal/identity"
+	"github.com/myhfw003/large-model-routing-gateway/internal/limit"
 	"github.com/myhfw003/large-model-routing-gateway/internal/metrics"
 	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/responses"
 	"github.com/myhfw003/large-model-routing-gateway/internal/provider"
@@ -242,6 +243,28 @@ func cmdServe(args []string) error {
 	})
 	if err != nil {
 		return err
+	}
+	// 重启后从用量库回填日/周预算已用量，避免预算归零后当天的额度被重复放行。
+	if usageStore != nil && usageStore.Available() {
+		now := time.Now()
+		seed := func(since time.Time) []server.BudgetSeed {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			totals, err := usageStore.BudgetTotals(ctx, since)
+			if err != nil {
+				log.Printf("读取预算回填用量失败: %v", err)
+				return nil
+			}
+			out := make([]server.BudgetSeed, 0, len(totals))
+			for _, t := range totals {
+				out = append(out, server.BudgetSeed{
+					Client: t.Client, Agent: t.Agent, Provider: t.Provider, Model: t.Model,
+					Tokens: t.Tokens, Cost: t.Cost,
+				})
+			}
+			return out
+		}
+		srv.SeedBudgets(seed(limit.DayStart(now)), seed(limit.WeekStart(now)), now)
 	}
 
 	// reload 是所有热加载路径的唯一入口：基线 ⊕ 上游 ⊕ overrides → 校验 → 原子替换。

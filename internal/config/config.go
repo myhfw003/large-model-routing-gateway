@@ -169,11 +169,50 @@ type IsolationConfig struct {
 
 // LimitsConfig 是限流阈值。
 type LimitsConfig struct {
-	PerAgent AgentLimits  `yaml:"per_agent"`
-	Global   GlobalLimits `yaml:"global"`
+	PerAgent AgentLimits `yaml:"per_agent"`
+	// PerModel 是按模型的预算上限：同一模型跨所有 (client, agent) 汇总，
+	// 用来给强档模型（如 MiniMax-M4）单独设日/周上限，防止它把订阅窗口烧光。
+	// 路由阶段检查：到上限的模型被硬过滤掉，请求改走其他模型。
+	PerModel []ModelLimitsConfig `yaml:"per_model,omitempty"`
+	Global   GlobalLimits        `yaml:"global"`
 	// QueueWaitMillis 是并发槽位满时最多排队等待多少毫秒，0 表示立刻 429。
 	// 只对并发限制排队；RPM/TPM/预算超限不排队。
 	QueueWaitMillis int `yaml:"queue_wait_ms,omitempty"`
+}
+
+// ModelLimitsConfig 是单个模型（或一组模型）的预算上限。
+//
+// Model 支持三种写法：
+//
+//	"minimax/MiniMax-M4"  provider/model 精确匹配
+//	"minimax/*"           该 provider 下所有模型
+//	"MiniMax-M4"          只按模型 ID 匹配（任意 provider）
+type ModelLimitsConfig struct {
+	Model        string  `yaml:"model"`
+	DailyTokens  int64   `yaml:"daily_tokens,omitempty"`
+	WeeklyTokens int64   `yaml:"weekly_tokens,omitempty"`
+	DailyCost    float64 `yaml:"daily_cost,omitempty"`
+	WeeklyCost   float64 `yaml:"weekly_cost,omitempty"`
+}
+
+// Matches 判断模型是否命中该条限额。
+func (r ModelLimitsConfig) Matches(m ModelConfig) bool {
+	p := strings.TrimSpace(r.Model)
+	if p == "" {
+		return false
+	}
+	if prov, rest, ok := strings.Cut(p, "/"); ok {
+		if prov != m.Provider {
+			return false
+		}
+		return rest == "*" || rest == m.ID
+	}
+	return p == m.ID
+}
+
+// Any 判断是否配置了任何预算上限。
+func (r ModelLimitsConfig) Any() bool {
+	return r.DailyTokens > 0 || r.WeeklyTokens > 0 || r.DailyCost > 0 || r.WeeklyCost > 0
 }
 
 // AgentLimits 是单 Agent 的限流阈值。
@@ -186,6 +225,11 @@ type AgentLimits struct {
 	// gateway-key limit）。
 	DailyTokens  int64 `yaml:"daily_tokens,omitempty"`
 	WeeklyTokens int64 `yaml:"weekly_tokens,omitempty"`
+	// DailyCost / WeeklyCost 是按挂牌价估算的费用预算（元，0 表示不限）。
+	// 订阅模型也按 pricing 里的挂牌价折算，便于给 OpenCode 这类按挂牌价计量
+	// 额度的套餐设费用上限；与 token 预算同时生效（都满足才放行）。
+	DailyCost  float64 `yaml:"daily_cost,omitempty"`
+	WeeklyCost float64 `yaml:"weekly_cost,omitempty"`
 	// TPMScope 决定 TPM 桶按什么归组：
 	//   agent（默认）  同一 client+agent 的请求共用一个桶
 	//   session        每个会话（含 subagent）各自一个桶，并发 subagent 不再互相挤占

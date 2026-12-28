@@ -495,3 +495,47 @@ func TestValidateTPMScope(t *testing.T) {
 		t.Errorf("非法 tpm_scope 应报错: %v", err)
 	}
 }
+
+// 按模型预算：匹配写法（provider/model、provider/*、纯 id）与校验。
+func TestValidatePerModelLimits(t *testing.T) {
+	mustParse(t, validConfig+`
+isolation:
+  limits:
+    per_agent:
+      daily_cost: 5
+      weekly_cost: 30
+    per_model:
+      - { model: "deepseek/deepseek-flash", daily_tokens: 1000 }
+      - { model: "deepseek/*", daily_cost: 1.5 }
+      - { model: "deepseek-flash", weekly_tokens: 1000 }
+`)
+	for _, tc := range []struct {
+		src, want string
+	}{
+		{"    per_model:\n      - { model: \"deepseek/nope\", daily_tokens: 1 }\n", "没有匹配"},
+		{"    per_model:\n      - { model: \"deepseek-flash\" }\n", "至少配置一项"},
+		{"    per_model:\n      - { model: \"\", daily_tokens: 1 }\n", "model 不能为空"},
+		{"    per_model:\n      - { model: \"deepseek-flash\", daily_tokens: -1 }\n", "不能为负"},
+	} {
+		_, err := Parse([]byte(validConfig + "\nisolation:\n  limits:\n" + tc.src))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("期望报错含 %q，实际 %v", tc.want, err)
+		}
+	}
+	_, err := Parse([]byte(validConfig + "\nisolation:\n  limits:\n    per_agent:\n      daily_cost: -1\n"))
+	if err == nil || !strings.Contains(err.Error(), "daily_cost") {
+		t.Errorf("负的 daily_cost 应报错: %v", err)
+	}
+
+	r := ModelLimitsConfig{Model: "deepseek/*"}
+	m := ModelConfig{ID: "deepseek-flash", Provider: "deepseek"}
+	if !r.Matches(m) || r.Matches(ModelConfig{ID: "deepseek-flash", Provider: "other"}) {
+		t.Error("provider/* 应只匹配该 provider 下的模型")
+	}
+	if !(ModelLimitsConfig{Model: "deepseek-flash"}).Matches(m) {
+		t.Error("纯模型 ID 应匹配")
+	}
+	if !(ModelLimitsConfig{Model: "deepseek/deepseek-flash"}).Matches(m) {
+		t.Error("provider/model 应精确匹配")
+	}
+}

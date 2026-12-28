@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS usage_records (
   cache_read_tokens INTEGER NOT NULL DEFAULT 0,
   total_tokens     INTEGER NOT NULL DEFAULT 0,
   cost             REAL NOT NULL DEFAULT 0,
+  list_cost        REAL NOT NULL DEFAULT 0,    -- 按挂牌价估算（含订阅模型）
   status           TEXT NOT NULL DEFAULT '',
   error            TEXT NOT NULL DEFAULT '',
   ttft_ms          INTEGER NOT NULL DEFAULT 0,
@@ -169,6 +170,7 @@ func migrateSchema(db *sql.DB) error {
 	for _, col := range []struct{ name, ddl string }{
 		{"switched_from", "TEXT NOT NULL DEFAULT ''"},
 		{"sticky_hit", "INTEGER NOT NULL DEFAULT 0"},
+		{"list_cost", "REAL NOT NULL DEFAULT 0"},
 	} {
 		if have[col.name] {
 			continue
@@ -290,11 +292,11 @@ func (s *Store) writeBatch(batch []telemetry.DecisionRecord) {
 	}
 	stmt, err := tx.PrepareContext(ctx, `INSERT OR REPLACE INTO usage_records (
 	  request_id, ts, client, agent, protocol, requested_model, model, provider, tier, mode,
-	  complexity, input_tokens, output_tokens, cache_read_tokens, total_tokens, cost,
+	  complexity, input_tokens, output_tokens, cache_read_tokens, total_tokens, cost, list_cost,
 	  status, error, ttft_ms, duration_ms, attempts, usage_estimated, cache_hit,
 	  prefix_hash, prefix_state, prefix_break, shadow_model, absorbed,
 	  switched_from, sticky_hit
-	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		_ = tx.Rollback()
 		log.Printf("用量库准备语句失败（丢弃 %d 条）: %v", len(batch), err)
@@ -308,7 +310,7 @@ func (s *Store) writeBatch(batch []telemetry.DecisionRecord) {
 		if _, err := stmt.ExecContext(ctx,
 			rec.RequestID, rec.TS.UnixMilli(), rec.Client, rec.Agent, rec.Protocol,
 			rec.RequestedModel, rec.Decision.Model, rec.Decision.Provider, rec.Decision.Tier, rec.Decision.Mode,
-			rec.Decision.Complexity, rec.InputTokens, rec.OutputTokens, rec.CacheRead, rec.TotalTokens, rec.Cost,
+			rec.Decision.Complexity, rec.InputTokens, rec.OutputTokens, rec.CacheRead, rec.TotalTokens, rec.Cost, rec.ListCost,
 			rec.Status, rec.Error, rec.TTFTMs, rec.DurationMs, rec.Attempts, boolInt(rec.UsageEstimated), boolInt(rec.CacheHit),
 			rec.PrefixHash, rec.Decision.PrefixState, rec.Decision.PrefixBreak, rec.Decision.ShadowModel, string(absorbed),
 			rec.Decision.SwitchedFrom, boolInt(rec.Decision.Sticky),

@@ -215,6 +215,36 @@ func (c *Config) Validate() error {
 	if c.Isolation.Limits.PerAgent.WeeklyTokens < 0 {
 		add("isolation.limits.per_agent.weekly_tokens 不能为负")
 	}
+	if c.Isolation.Limits.PerAgent.DailyCost < 0 {
+		add("isolation.limits.per_agent.daily_cost 不能为负")
+	}
+	if c.Isolation.Limits.PerAgent.WeeklyCost < 0 {
+		add("isolation.limits.per_agent.weekly_cost 不能为负")
+	}
+	for i, r := range c.Isolation.Limits.PerModel {
+		prefix := fmt.Sprintf("isolation.limits.per_model[%d]", i)
+		if strings.TrimSpace(r.Model) == "" {
+			add("%s.model 不能为空", prefix)
+		}
+		if r.DailyTokens < 0 || r.WeeklyTokens < 0 || r.DailyCost < 0 || r.WeeklyCost < 0 {
+			add("%s 的预算上限不能为负", prefix)
+		}
+		if r.Model != "" && !r.Any() {
+			add("%s 至少配置一项预算上限（daily_tokens/weekly_tokens/daily_cost/weekly_cost）", prefix)
+		}
+		if r.Model != "" {
+			matched := false
+			for _, m := range c.Models {
+				if r.Matches(m) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				add("%s.model %q 没有匹配到任何已配置的模型", prefix, r.Model)
+			}
+		}
+	}
 	if c.Isolation.Limits.QueueWaitMillis < 0 {
 		add("isolation.limits.queue_wait_ms 不能为负")
 	}

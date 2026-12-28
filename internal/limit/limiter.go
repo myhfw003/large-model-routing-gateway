@@ -16,11 +16,7 @@ type Limiter struct {
 	reqLog   map[string][]time.Time
 	tokenLog map[string][]tokenEntry
 	budgets  map[string][]budgetEntry
-}
-
-type budgetEntry struct {
-	at     time.Time
-	tokens int64
+	holds    map[string]budgetHold
 }
 
 type tokenEntry struct {
@@ -35,6 +31,7 @@ func New() *Limiter {
 		reqLog:   make(map[string][]time.Time),
 		tokenLog: make(map[string][]tokenEntry),
 		budgets:  make(map[string][]budgetEntry),
+		holds:    make(map[string]budgetHold),
 	}
 }
 
@@ -172,77 +169,4 @@ func (l *Limiter) AcquireWait(ctx context.Context, key string, perAgent, globalL
 			return release, true
 		}
 	}
-}
-
-// AllowBudgets 同时检查日/周 token 预算（都通过才计入），返回拒绝的周期
-// （"" 表示通过）与各自当前已用量。daily/weekly <= 0 表示不限。
-func (l *Limiter) AllowBudgets(key string, daily, weekly int64, tokens int64, now time.Time) (denied string, dayUsed, weekUsed int64) {
-	if tokens < 0 {
-		tokens = 0
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	dayStart, weekStart := dayPeriodStart(now), weekPeriodStart(now)
-	dayKey, weekKey := key+"\x00day", key+"\x00week"
-	dayLog := pruneBudget(l.budgets[dayKey], dayStart)
-	weekLog := pruneBudget(l.budgets[weekKey], weekStart)
-	for _, e := range dayLog {
-		dayUsed += e.tokens
-	}
-	for _, e := range weekLog {
-		weekUsed += e.tokens
-	}
-	if daily > 0 && dayUsed+tokens > daily {
-		l.budgets[dayKey] = dayLog
-		l.budgets[weekKey] = weekLog
-		return "day", dayUsed, weekUsed
-	}
-	if weekly > 0 && weekUsed+tokens > weekly {
-		l.budgets[dayKey] = dayLog
-		l.budgets[weekKey] = weekLog
-		return "week", dayUsed, weekUsed
-	}
-	if tokens > 0 {
-		dayLog = append(dayLog, budgetEntry{at: now, tokens: tokens})
-		weekLog = append(weekLog, budgetEntry{at: now, tokens: tokens})
-	}
-	l.budgets[dayKey] = dayLog
-	l.budgets[weekKey] = weekLog
-	return "", dayUsed, weekUsed
-}
-
-// BudgetUsed 返回该键当前日/周已用 token。
-func (l *Limiter) BudgetUsed(key string, now time.Time) (dayUsed, weekUsed int64) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	for _, e := range pruneBudget(l.budgets[key+"\x00day"], dayPeriodStart(now)) {
-		dayUsed += e.tokens
-	}
-	for _, e := range pruneBudget(l.budgets[key+"\x00week"], weekPeriodStart(now)) {
-		weekUsed += e.tokens
-	}
-	return dayUsed, weekUsed
-}
-
-func dayPeriodStart(now time.Time) time.Time {
-	y, m, d := now.Date()
-	return time.Date(y, m, d, 0, 0, 0, 0, now.Location())
-}
-
-// weekPeriodStart 返回本地周一零点。
-func weekPeriodStart(now time.Time) time.Time {
-	day := dayPeriodStart(now)
-	offset := (int(day.Weekday()) + 6) % 7 // 周一=0
-	return day.AddDate(0, 0, -offset)
-}
-
-func pruneBudget(log []budgetEntry, start time.Time) []budgetEntry {
-	i := 0
-	for i < len(log) && log[i].at.Before(start) {
-		i++
-	}
-	if i == 0 {
-		return log
-	}
-	return log[i:]
 }

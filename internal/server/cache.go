@@ -29,6 +29,9 @@ func (s *Server) logCacheHit(r *http.Request, req *ir.Request, decision router.D
 	decision.PrefixState = ""
 	decision.PrefixBreak = ""
 
+	// 缓存命中不经过上游：释放进门时的预算预留，不计任何 token 与费用。
+	s.limiter.SettleBudget(req.RequestID, 0, 0)
+
 	rec := telemetry.DecisionRecord{
 		TS:             time.Now(),
 		RequestID:      req.RequestID,
