@@ -24,6 +24,9 @@ const (
 	// ctxStickyKey 保存本次请求的会话键：裁剪上下文会改变消息列表，
 	// 会话键必须在裁剪之前算好，后面才能按同一个键记粘性状态。
 	ctxStickyKey
+	// ctxHelperKind 保存识别出的辅助请求类型（如 agent_summary），
+	// 写决策记录时落到 Kind 字段，分类器也不再为它调用模型。
+	ctxHelperKind
 )
 
 func withRequestID(next http.Handler) http.Handler {

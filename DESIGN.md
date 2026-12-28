@@ -582,7 +582,7 @@ HTTP 请求 → Identify(Profile) → Auth(ClientIdentity) → 独立 IR Request
 - 进门按估算输入做在途预留，请求结束时用上游返回的真实 usage 结算（`logOutcome` / `logCacheHit`），缓存命中与失败前未到上游的请求只释放预留不记账；在途预留计入已用，并发请求不会一起冲过上限。一笔用量记在发起时所在窗口，跨零点结算不算进次日。
 - 重启后由启动流程从用量库（SQLite）汇总当日/本周用量回填，预算不归零；用量库未配置时只在进程内有效。
 
-**旁路调用标记 `kind`（2026-12-28 新增）**：决策日志与用量库新增 `kind` 字段，标记网关自身发起的调用或识别出的辅助请求——目前 `classifier` 是意图分类器调用；普通请求留空。后续识别 Claude Code 的标题/摘要类辅助请求时沿用该字段。
+**旁路调用标记 `kind`（2026-12-28 新增）**：决策日志与用量库新增 `kind` 字段，标记网关自身发起的调用或识别出的辅助请求——`classifier` 是意图分类器调用；`agent_summary` 是识别出的 Claude Code AgentSummary 辅助请求（Messages 协议且最后一条用户消息以 "Describe your most recent action in 3-5 words" 开头）；普通请求留空。`agent_summary` 这类辅助请求直接按 simple 定档、不调用意图分类器（给它跑分类器比请求本身还贵），仍照常计入用量与预算（参考 magpie 对 Claude Code helper requests 的 inferredKind）。
 
 **按会话汇总（2026-12-28 新增，参考 magpie 的会话用量聚合）**：决策日志与用量库新增 `session` 字段，值为会话键（`client + agent + id:<X-GW-Session>` 或首条消息指纹）的 16 位 SHA-256 短哈希——不含消息正文，也不暴露客户端自带的会话标识原文。`llmgw usage --group-by session` 可看整段对话跨模型、跨 Agent 的成本与 token（会话粘性让多数轮次在同一模型上，切模型轮次的高价开销也能看出来）。
 

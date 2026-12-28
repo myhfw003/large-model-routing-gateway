@@ -174,9 +174,17 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 		}
 	}
 
+	// 辅助小请求（如 Claude Code 的 AgentSummary）：标注 Kind，按简单任务直接定档，
+	// 不调用意图分类器（给它跑一次分类器比请求本身还贵）。
+	if kind := detectHelperRequest(req); kind != "" {
+		r = r.WithContext(context.WithValue(r.Context(), ctxHelperKind, kind))
+		req.IntentHint = "simple"
+	}
 	// 意图分类器（§5.2）：启用时用小模型给当前任务判档，取代关键词打分。
-	if hint := s.classifyIntent(r.Context(), clientName(r), req.AgentProfile, req, cfg); hint != "" {
-		req.IntentHint = hint
+	if helperKind(r) == "" {
+		if hint := s.classifyIntent(r.Context(), clientName(r), req.AgentProfile, req, cfg); hint != "" {
+			req.IntentHint = hint
+		}
 	}
 
 	// L1 精确缓存：命中直接返回，不参与路由、不消耗推理与额度（§7.2）。
@@ -978,6 +986,7 @@ func (s *Server) logOutcome(r *http.Request, req *ir.Request, decision *router.D
 		PinConflict:    decision.PinConflict,
 		PrefixHash:     cache.PrefixHash(req),
 		Session:        sessionHash(r),
+		Kind:           helperKind(r),
 		Absorbed:       req.Absorbed,
 	}
 	if err := s.decisions.Log(rec); err != nil {
