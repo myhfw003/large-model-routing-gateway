@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"log"
 	"net/http"
@@ -172,6 +173,25 @@ func recoverPanic(next http.Handler) http.Handler {
 		}()
 		next.ServeHTTP(w, r)
 	})
+}
+
+// upstreamSessionID 生成可以放进 HTTP 头的会话标识：客户端自带的会话头原样用
+// （只接受可见 ASCII，否则哈希）；没有就用会话键的哈希（会话键含 NUL 分隔符）。
+func upstreamSessionID(r *http.Request, sessionKey string) string {
+	if sid := sessionHeader(r); sid != "" && headerSafe(sid) {
+		return sid
+	}
+	sum := sha256.Sum256([]byte(sessionKey))
+	return hex.EncodeToString(sum[:16])
+}
+
+func headerSafe(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x21 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return len(s) <= 128
 }
 
 // sessionHeader 取客户端自带的会话标识：X-GW-Session 优先，其次 X-Conversation-ID。
