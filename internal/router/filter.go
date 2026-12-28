@@ -70,7 +70,7 @@ func evaluate(req *ir.Request, cfg *config.Config, c constraints, h Health, q Qu
 		// 默认不参与：订阅额度一不可用就自动切到 DeepSeek 这类按量端点，钱是悄悄
 		// 花掉的。免费模型池（无套餐、价格为 0）不受影响。
 		// 客户端点名或全局 pin 走的不是这条路径，不受影响（§6.5）。
-		if cost.BillablePayg(m, cfg.Pricing) && !c.AllowPayg {
+		if cost.BillablePayg(m, cfg.Pricing) && !c.AllowPayg && !m.Included {
 			rejected = append(rejected, ModelScore{
 				Model: m.ID, Provider: m.Provider, Tier: m.Tier,
 				RejectReason: "按量模型不参与常规选型（订阅模型可用时按量模型不进候选集）",

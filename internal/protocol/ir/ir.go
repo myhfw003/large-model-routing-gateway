@@ -115,6 +115,9 @@ type Request struct {
 	// StickyModel 是会话粘性提示：上一轮实际调用的模型（provider/model）。
 	// 由网关填写，路由在打分时给它一点加成，以保住上游的前缀缓存（§7）。
 	StickyModel string
+	// SessionID 是当前会话的标识（网关算出的会话键，或客户端自带的会话头）。
+	// 有些上游（如 OpenCode）要求请求带会话标识头。
+	SessionID string
 	// IntentHint 是意图分类器给出的档位（simple / standard / complex）。
 	// 非空时复杂度评分按它直接定档（§5.2）。
 	IntentHint string

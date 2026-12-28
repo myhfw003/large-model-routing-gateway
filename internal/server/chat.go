@@ -108,6 +108,12 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 	}
 	r = r.WithContext(context.WithValue(r.Context(), ctxStickyKey, sessionKey))
 	req.StickyModel = s.sticky.Get(sessionKey)
+	// 传给上游的会话标识：客户端自带会话头就用它，否则用网关算的会话键。
+	if sid := sessionHeader(r); sid != "" {
+		req.SessionID = sid
+	} else {
+		req.SessionID = sessionKey
+	}
 
 	// 上下文超限时裁剪历史，而不是把长会话误判为不可服务（§4.13）。
 	trimmed := s.trimForContext(req, cfg)

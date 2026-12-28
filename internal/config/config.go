@@ -275,6 +275,9 @@ type ProviderConfig struct {
 	// TextToolCall 打开后，上游把工具调用写成正文文本（MiniMax 文本模式）时，
 	// 由网关转成结构化工具调用，Agent 循环才不会断。默认关闭，见 internal/provider/texttool.go。
 	TextToolCall bool `yaml:"text_tool_call"`
+	// SessionHeader 是上游要求的会话标识头（如 OpenCode 的 X-Opencode-Session：
+	// 缺这个头，上游直接 400）。有值时网关把当前会话标识写进该头。
+	SessionHeader string `yaml:"session_header,omitempty"`
 }
 
 // PricingConfig 是按量计费模型的定价表，单位为元 / 百万 token。
@@ -346,6 +349,9 @@ type ModelConfig struct {
 	//   adaptive  网关按任务复杂度档位自己定：C0 不思考、C1 低强度、C2 高强度。
 	//              客户端的 thinking 与 reasoning_effort 在这个模式下不作数。
 	Thinking string `yaml:"thinking,omitempty"`
+	// Included 表示「已付费订阅、但按量计价」的模型（例如 OpenCode Go 月度额度里的
+	// 模型）：照常参与自动选型与成本核算，不受「按量模型不参与常规选型」的限制。
+	Included bool `yaml:"included,omitempty"`
 	// ThinkingEffort 是 adaptive 模式下的强度表：键为 c0 / c1 / c2（不区分大小写），
 	// 值为 low / medium / high / off（off 表示该档位不思考）。
 	// 缺省时：c0 不思考、c1 低强度、c2 高强度。

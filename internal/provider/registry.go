@@ -32,6 +32,8 @@ type Upstream struct {
 	// Thinking 是模型级思考开关（models[].thinking）：auto / enabled / disabled /
 	// adaptive，空表示不干预。见 upstreamThinking。
 	Thinking string
+	// SessionHeader 是上游要求的会话标识头名（providers.<name>.session_header）。
+	SessionHeader string
 	// Effort 是本次调用的思考强度（low / medium / high），非空时覆盖客户端给的
 	// reasoning_effort。adaptive 模式由网关按任务复杂度定档，见 server.resolveThinking。
 	Effort string
@@ -153,13 +155,14 @@ func (r *Registry) UpstreamFor(m config.ModelConfig, preferSubscription bool) (*
 		return nil, err
 	}
 	return &Upstream{
-		Provider:     m.Provider,
-		BaseURL:      strings.TrimRight(p.BaseURL, "/"),
-		APIKey:       key,
-		Model:        m.ID,
-		Timeout:      p.Timeout.Std(),
-		TextToolCall: p.TextToolCall,
-		Thinking:     m.Thinking,
+		Provider:      m.Provider,
+		BaseURL:       strings.TrimRight(p.BaseURL, "/"),
+		APIKey:        key,
+		Model:         m.ID,
+		Timeout:       p.Timeout.Std(),
+		TextToolCall:  p.TextToolCall,
+		SessionHeader: p.SessionHeader,
+		Thinking:      m.Thinking,
 	}, nil
 }
 

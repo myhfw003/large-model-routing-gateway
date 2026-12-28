@@ -357,6 +357,10 @@ func (r *Registry) post(ctx context.Context, up *Upstream, req *ir.Request, stre
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+up.APIKey)
+	// 上游要求会话标识头时（如 OpenCode 缺 X-Opencode-Session 直接 400）带上会话标识。
+	if up.SessionHeader != "" && req.SessionID != "" {
+		httpReq.Header.Set(up.SessionHeader, req.SessionID)
+	}
 	httpReq.Header.Set("Accept", "text/event-stream, application/json")
 	// 注意：X-GW-* 是网关控制头，绝不转发上游（§5.7）。
 
