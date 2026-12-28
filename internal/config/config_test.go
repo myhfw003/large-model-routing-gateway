@@ -561,3 +561,22 @@ isolation:
 		}
 	}
 }
+
+func TestValidateUsageAliases(t *testing.T) {
+	mustParse(t, validConfig+`
+usage_aliases:
+  deepseek-flash: DeepSeek-Flash
+`)
+	for _, tc := range []struct {
+		src, want string
+	}{
+		{"usage_aliases:\n  nope: X\n", "不是模型池里的模型 ID"},
+		{"usage_aliases:\n  deepseek-flash: deepseek-flash\n", "不能指向自己"},
+		{"usage_aliases:\n  deepseek-flash: \"\"\n", "不能为空"},
+	} {
+		_, err := Parse([]byte(validConfig + "\n" + tc.src))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("期望报错含 %q，实际 %v", tc.want, err)
+		}
+	}
+}

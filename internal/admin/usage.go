@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/myhfw003/large-model-routing-gateway/internal/usage"
@@ -37,6 +38,9 @@ func (s *Server) handleUsageSummary(w http.ResponseWriter, r *http.Request) {
 	if !s.usageReady(w) {
 		return
 	}
+	if !rejectUnknownParams(w, r, "since", "group_by") {
+		return
+	}
 	now := time.Now()
 	since := usage.PeriodStart(usage.PeriodDay, now)
 	until := endOfDay(since)
@@ -63,7 +67,7 @@ func (s *Server) handleUsageSummary(w http.ResponseWriter, r *http.Request) {
 	}
 	if !usage.ValidGroupBy(groupBy) {
 		writeAdminError(w, http.StatusBadRequest,
-			"group_by 必须是 model / provider / client / agent")
+			"group_by 必须是 model / provider / client / agent / session")
 		return
 	}
 
@@ -77,6 +81,9 @@ func (s *Server) handleUsageSummary(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeAdminError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if groupBy == usage.GroupByModel {
+		res.Rows = usage.MergeAliasSummary(res.Rows, s.usageAliases())
 	}
 	writeAdminJSON(w, http.StatusOK, map[string]any{
 		"available": true,
@@ -101,6 +108,9 @@ func (s *Server) handleUsagePeriod(w http.ResponseWriter, r *http.Request) {
 	if !s.usageReady(w) {
 		return
 	}
+	if !rejectUnknownParams(w, r, "by", "since", "group_by") {
+		return
+	}
 	period := r.URL.Query().Get("by")
 	if period == "" {
 		period = usage.PeriodDay
@@ -115,7 +125,7 @@ func (s *Server) handleUsagePeriod(w http.ResponseWriter, r *http.Request) {
 	}
 	if !usage.ValidGroupBy(groupBy) {
 		writeAdminError(w, http.StatusBadRequest,
-			"group_by 必须是 model / provider / client / agent")
+			"group_by 必须是 model / provider / client / agent / session")
 		return
 	}
 
@@ -148,6 +158,9 @@ func (s *Server) handleUsagePeriod(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if groupBy == usage.GroupByModel {
+		res.Rows = usage.MergeAliasPeriod(res.Rows, s.usageAliases())
+	}
 	writeAdminJSON(w, http.StatusOK, map[string]any{
 		"available": true,
 		"since":     res.Since,
@@ -164,6 +177,9 @@ func (s *Server) handleUsageSeries(w http.ResponseWriter, r *http.Request) {
 	if !s.usageReady(w) {
 		return
 	}
+	if !rejectUnknownParams(w, r, "since", "group_by", "bucket") {
+		return
+	}
 	window, err := parseUsageWindow(r, time.Hour)
 	if err != nil {
 		writeAdminError(w, http.StatusBadRequest, err.Error())
@@ -176,7 +192,7 @@ func (s *Server) handleUsageSeries(w http.ResponseWriter, r *http.Request) {
 	}
 	if !usage.ValidGroupBy(groupBy) {
 		writeAdminError(w, http.StatusBadRequest,
-			"group_by 必须是 model / provider / client / agent")
+			"group_by 必须是 model / provider / client / agent / session")
 		return
 	}
 
@@ -208,6 +224,9 @@ func (s *Server) handleUsageSeries(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeAdminError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if groupBy == usage.GroupByModel {
+		res.Rows = usage.MergeAliasSeries(res.Rows, s.usageAliases())
 	}
 	writeAdminJSON(w, http.StatusOK, map[string]any{
 		"available": true,
@@ -254,4 +273,31 @@ func parseUsageWindow(r *http.Request, def time.Duration) (time.Duration, error)
 		return 0, fmt.Errorf("since 必须在 1m 到 365d 之间")
 	}
 	return window, nil
+}
+
+// rejectUnknownParams 拒绝不认识的查询参数：静默忽略会让调用方误以为过滤生效
+// （例如把 bucket 传给 summary 却拿到默认窗口），暴露参数写错（参考 magpie 的严格校验）。
+func rejectUnknownParams(w http.ResponseWriter, r *http.Request, allowed ...string) bool {
+	for k := range r.URL.Query() {
+		ok := false
+		for _, a := range allowed {
+			if k == a {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			writeAdminError(w, http.StatusBadRequest,
+				fmt.Sprintf("不支持的参数 %q（可用：%s）", k, strings.Join(allowed, " / ")))
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) usageAliases() map[string]string {
+	if s.deps.Config == nil {
+		return nil
+	}
+	return s.deps.Config.Get().UsageAliases
 }

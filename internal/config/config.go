@@ -51,6 +51,9 @@ type Config struct {
 	Protocols    ProtocolsConfig           `yaml:"protocols"`
 	Agents       AgentsConfig              `yaml:"agents"`
 	ModelAliases map[string]string         `yaml:"model_aliases"`
+	// UsageAliases 只影响用量报表：把同一模型的不同 id 合并为一行显示
+	// （计价、预算与请求列表仍按各自 id）。键是模型 ID，值是报表里的显示名。
+	UsageAliases map[string]string `yaml:"usage_aliases,omitempty"`
 	Providers    map[string]ProviderConfig `yaml:"providers"`
 	Pricing      PricingConfig             `yaml:"pricing"`
 	Plans        map[string]PlanConfig     `yaml:"plans"`

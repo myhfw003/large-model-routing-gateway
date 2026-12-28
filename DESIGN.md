@@ -586,6 +586,10 @@ HTTP 请求 → Identify(Profile) → Auth(ClientIdentity) → 独立 IR Request
 
 **未计价调用单列（2026-12-28 新增，参考 magpie 的 What a model costs）**：模型在 `pricing.models` 里没有价格时，成功调用记 `unpriced`（决策日志与用量库同名字段），费用保持 0 但 `usage`/看板汇总里有 `UNPRICED` 列单独计数，不把未知成本假装成免费（参考 magpie 把没价格的调用称作 unpriced 并从金额合计外单列）。
 
+**报表别名 `usage_aliases`（2026-12-28 新增，参考 magpie 的 usageAliases）**：顶层 `usage_aliases` 把同一模型的不同 id 在用量报表（`/admin/usage/*`、`llmgw usage`、看板）里合并成一行显示（键是模型 ID，值是显示名；仅按模型分组时生效，汇总/周期/时间序列都合并，数值相加、均值按调用数加权）。只影响展示，计价、预算、请求列表仍按各自 id。本次配置里 `minimax/DeepSeek-Flash` 与 `opencode/deepseek-v4.1-flash` 都是同一个上游模型，可合并为一行看总消耗。
+
+**管理查询参数严格校验（2026-12-28 新增，参考 magpie 的用量接口）**：`/admin/usage/summary|period|series` 遇到不认识的查询参数直接 400 并点名参数，不静默忽略（避免 `bucket` 传给 summary 却拿到默认窗口这类误判）；`group_by` 支持 `model / provider / client / agent / session`。
+
 **按会话汇总（2026-12-28 新增，参考 magpie 的会话用量聚合）**：决策日志与用量库新增 `session` 字段，值为会话键（`client + agent + id:<X-GW-Session>` 或首条消息指纹）的 16 位 SHA-256 短哈希——不含消息正文，也不暴露客户端自带的会话标识原文。`llmgw usage --group-by session` 可看整段对话跨模型、跨 Agent 的成本与 token（会话粘性让多数轮次在同一模型上，切模型轮次的高价开销也能看出来）。
 
 **按模型预算与暂停时段 `isolation.limits.per_model`**（2026-12-28 新增）：`model` 支持 `provider/model`、`provider/*`、纯模型 ID；同一模型跨所有 Agent 汇总日/周 token 与挂牌价费用。路由阶段检查（`router.ModelBudgetGate`，由闸门实现），到上限的模型被硬过滤并把原因写进决策日志（「模型规则未通过：…」），请求改走其他候选；模型维度不预留在途，并发可能略超。典型用法是给 `minimax/MiniMax-M4` 单独设日上限，作为 `routing.quota_pressure` 之外的第二道闸。

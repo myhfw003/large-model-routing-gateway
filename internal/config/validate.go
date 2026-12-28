@@ -502,6 +502,20 @@ func (c *Config) validatePool(add func(format string, args ...any)) {
 		}
 	}
 
+	for src, dst := range c.UsageAliases {
+		if strings.TrimSpace(src) == "" || strings.TrimSpace(dst) == "" {
+			add("usage_aliases 的键和值都不能为空")
+			continue
+		}
+		if src == dst {
+			add("usage_aliases.%s 不能指向自己", src)
+			continue
+		}
+		if _, ok := c.ModelByID(src); !ok {
+			add("usage_aliases.%s 不是模型池里的模型 ID", src)
+		}
+	}
+
 	for name, p := range c.Pricing.Models {
 		for label, price := range map[string]Price{"peak": p.Peak, "off": p.Off} {
 			if price.In < 0 || price.Out < 0 || price.CacheHit < 0 {
