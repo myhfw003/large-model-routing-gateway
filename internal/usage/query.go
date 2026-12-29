@@ -80,8 +80,8 @@ type PeriodRow struct {
 	AvgTTFTMs       float64 `json:"avg_ttft_ms"`
 	AvgDurationMs   float64 `json:"avg_duration_ms"`
 	// Switched 是换了模型的请求数；SwitchedUncached 是这些请求未命中缓存的输入 token。
-	Switched        int64   `json:"switched"`
-	SwitchedUncached int64  `json:"switched_uncached"`
+	Switched         int64 `json:"switched"`
+	SwitchedUncached int64 `json:"switched_uncached"`
 	// Unpriced 是所用模型没有配置价格的调用次数（费用未知，不按 0 计）。
 	Unpriced int64 `json:"unpriced"`
 }

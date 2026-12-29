@@ -398,14 +398,14 @@ type ModelConfig struct {
 	UpstreamModel string `yaml:"upstream_model,omitempty"`
 	// DisplayName 是报表/看板里的基础显示名（可选，默认用 ID）；最终显示名为
 	// 「厂商 display_prefix + "-" + DisplayName」，只影响展示，不影响实际调用。
-	DisplayName string   `yaml:"display_name,omitempty"`
-	Tier          string   `yaml:"tier"`
-	Plan          string   `yaml:"plan"`
-	Quality       float64  `yaml:"quality"`
-	Capabilities  []string `yaml:"capabilities"`
-	ContextLimit  int      `yaml:"context_limit"`
-	MaxOutput     int      `yaml:"max_output"`
-	Enabled       *bool    `yaml:"enabled"` // 省略视为启用；CLI 热启停时不改动其他字段
+	DisplayName  string   `yaml:"display_name,omitempty"`
+	Tier         string   `yaml:"tier"`
+	Plan         string   `yaml:"plan"`
+	Quality      float64  `yaml:"quality"`
+	Capabilities []string `yaml:"capabilities"`
+	ContextLimit int      `yaml:"context_limit"`
+	MaxOutput    int      `yaml:"max_output"`
+	Enabled      *bool    `yaml:"enabled"` // 省略视为启用；CLI 热启停时不改动其他字段
 	// Thinking 控制要不要替客户端决定上游的思考开关（上游 thinking.type）。
 	//
 	//   ""（省略）  不干预：网关不发 thinking 字段，行为与旧版一致。

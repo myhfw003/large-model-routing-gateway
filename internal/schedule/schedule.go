@@ -225,4 +225,3 @@ func (s *Schedule) NextOffPeak(now time.Time, holidays []string) (time.Time, boo
 	}
 	return time.Time{}, false
 }
-

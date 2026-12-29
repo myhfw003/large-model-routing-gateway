@@ -324,14 +324,8 @@ function renderSubstats(d) {
   if (!u || !u.available) return;
   const t = u.total;
   const errRate = t.calls > 0 ? (t.errors / t.calls) * 100 : 0;
-  const cacheRate = t.calls > 0 ? (t.cache_hits / t.calls) * 100 : 0;
   const items = [
     { label: '失败率', value: fmtPct(errRate), note: fmtInt(t.errors) + ' 次失败' },
-    {
-      label: 'L1 缓存命中',
-      value: fmtPct(cacheRate),
-      note: 'L1 精确缓存命中 ' + fmtInt(t.cache_hits) + ' 次（只覆盖非流式请求；Claude Code 全流式，这里长期为 0 属正常）',
-    },
     { label: '平均耗时', value: fmtInt(t.avg_duration_ms), unit: 'ms', note: '请求从进入到完成' },
     { label: '平均首包', value: fmtInt(t.avg_ttft_ms), unit: 'ms', note: '流式响应首个数据块' },
   ];

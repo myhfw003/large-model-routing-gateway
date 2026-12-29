@@ -26,7 +26,6 @@ func TestNextOffPeakAlwaysPeak(t *testing.T) {
 	}
 }
 
-
 func TestActiveSpanStart(t *testing.T) {
 	s, err := Parse("Mon-Fri 08:30-12:00,14:00-18:00 Asia/Shanghai")
 	if err != nil {
