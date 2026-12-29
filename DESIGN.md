@@ -1211,6 +1211,8 @@ models:                       # quality 全部是占位值，没有测量依据�
     max_output: 384000
 ```
 
+**上游模型名 `models[].upstream_model`（可选，2026-12-29 新增）**：模型 ID 在整个模型池里必须唯一，定价、额度折算与用量都按 ID 记；同一上游模型经不同厂商渠道接入时（例如 DeepSeek 按量渠道的 `deepseek-v4-pro` 与 OpenCode Go 套餐的 `deepseek-v4-pro-oc`），用 `upstream_model` 指定真正发给上游的模型名，ID 只在本网关上用。
+
 **模型级思考开关 `models[].thinking`**（2026-12-18，MiniMax 的 `DeepSeek-Flash` 实测）：
 
 | 取值 | 行为 |

@@ -42,18 +42,18 @@ func (d Duration) MarshalYAML() (any, error) {
 
 // Config 是 config.yaml 的完整结构。
 type Config struct {
-	Server       ServerConfig              `yaml:"server"`
-	Admin        AdminConfig               `yaml:"admin"`
-	UI           UIConfig                  `yaml:"ui"`
-	Isolation    IsolationConfig           `yaml:"isolation"`
-	Redis        RedisConfig               `yaml:"redis"`
-	Health       HealthConfig              `yaml:"health"`
-	Protocols    ProtocolsConfig           `yaml:"protocols"`
-	Agents       AgentsConfig              `yaml:"agents"`
-	ModelAliases map[string]string         `yaml:"model_aliases"`
+	Server       ServerConfig      `yaml:"server"`
+	Admin        AdminConfig       `yaml:"admin"`
+	UI           UIConfig          `yaml:"ui"`
+	Isolation    IsolationConfig   `yaml:"isolation"`
+	Redis        RedisConfig       `yaml:"redis"`
+	Health       HealthConfig      `yaml:"health"`
+	Protocols    ProtocolsConfig   `yaml:"protocols"`
+	Agents       AgentsConfig      `yaml:"agents"`
+	ModelAliases map[string]string `yaml:"model_aliases"`
 	// UsageAliases 只影响用量报表：把同一模型的不同 id 合并为一行显示
 	// （计价、预算与请求列表仍按各自 id）。键是模型 ID，值是报表里的显示名。
-	UsageAliases map[string]string `yaml:"usage_aliases,omitempty"`
+	UsageAliases map[string]string         `yaml:"usage_aliases,omitempty"`
 	Providers    map[string]ProviderConfig `yaml:"providers"`
 	Pricing      PricingConfig             `yaml:"pricing"`
 	Plans        map[string]PlanConfig     `yaml:"plans"`
@@ -387,15 +387,19 @@ type WindowConfig struct {
 
 // ModelConfig 是模型池里的一个模型。
 type ModelConfig struct {
-	ID           string   `yaml:"id"`
-	Provider     string   `yaml:"provider"`
-	Tier         string   `yaml:"tier"`
-	Plan         string   `yaml:"plan"`
-	Quality      float64  `yaml:"quality"`
-	Capabilities []string `yaml:"capabilities"`
-	ContextLimit int      `yaml:"context_limit"`
-	MaxOutput    int      `yaml:"max_output"`
-	Enabled      *bool    `yaml:"enabled"` // 省略视为启用；CLI 热启停时不改动其他字段
+	ID       string `yaml:"id"`
+	Provider string `yaml:"provider"`
+	// UpstreamModel 是发给上游的模型名；为空时用 ID。同一上游模型经不同厂商
+	// 渠道接入、但又需要不同模型 ID（ID 必须全池唯一，定价与额度折算按 ID 记）
+	// 时使用，例如 opencode 渠道的 deepseek-v4-pro-oc → upstream_model: deepseek-v4-pro。
+	UpstreamModel string   `yaml:"upstream_model,omitempty"`
+	Tier          string   `yaml:"tier"`
+	Plan          string   `yaml:"plan"`
+	Quality       float64  `yaml:"quality"`
+	Capabilities  []string `yaml:"capabilities"`
+	ContextLimit  int      `yaml:"context_limit"`
+	MaxOutput     int      `yaml:"max_output"`
+	Enabled       *bool    `yaml:"enabled"` // 省略视为启用；CLI 热启停时不改动其他字段
 	// Thinking 控制要不要替客户端决定上游的思考开关（上游 thinking.type）。
 	//
 	//   ""（省略）  不干预：网关不发 thinking 字段，行为与旧版一致。

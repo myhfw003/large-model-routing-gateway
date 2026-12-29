@@ -140,6 +140,14 @@ func warningsFor(cfg *config.Config, getenv func(string) string) []string {
 	return warnings
 }
 
+// upstreamModel 返回发给上游的模型名：优先 models[].upstream_model，空则用模型 ID。
+func upstreamModel(m config.ModelConfig) string {
+	if s := strings.TrimSpace(m.UpstreamModel); s != "" {
+		return s
+	}
+	return m.ID
+}
+
 // UpstreamFor 为模型选择上游地址与密钥。
 //
 // preferSubscription 为 true 且模型属于订阅套餐时使用订阅 Key；
@@ -158,7 +166,7 @@ func (r *Registry) UpstreamFor(m config.ModelConfig, preferSubscription bool) (*
 		Provider:      m.Provider,
 		BaseURL:       strings.TrimRight(p.BaseURL, "/"),
 		APIKey:        key,
-		Model:         m.ID,
+		Model:         upstreamModel(m),
 		Timeout:       p.Timeout.Std(),
 		TextToolCall:  p.TextToolCall,
 		SessionHeader: p.SessionHeader,
