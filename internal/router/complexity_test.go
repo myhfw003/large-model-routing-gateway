@@ -299,3 +299,42 @@ func TestEngineQuotaPressureDowngradesStrong(t *testing.T) {
 		t.Errorf("没实现 PressureGate 的闸门不应降档，实际 tier=%s", d.Tier)
 	}
 }
+
+// 多个强档套餐时，只要有一个窗口余量充足就不降档（quota_pressure 取最大而非最小）。
+func TestQuotaPressureSkipsWhenOneStrongPlanHasRoom(t *testing.T) {
+	cfg := complexityConfig()
+	cfg.Routing.Mode = config.ModeComplexity
+	cfg.Routing.QuotaPressure = config.QuotaPressureConfig{Enabled: true, MinRemainingPct: 20}
+	cfg.Plans["opencode_go"] = config.PlanConfig{}
+	cfg.Models = append(cfg.Models, config.ModelConfig{
+		ID: "opencode-pro", Provider: "deepseek", Tier: config.TierStrong, Plan: "opencode_go",
+		Quality: 0.94, Capabilities: []string{"tools"}, ContextLimit: 100_000,
+	})
+	vendorGate := multiPlanGate{minimax: 5, opencode: 90}
+	req := simpleRequest(ir.AliasAuto)
+	req.Messages[0].Parts[0].Text = "请从零实现一个分布式一致性协议，并做根因分析"
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	d, err := NewEngine().Decide(req, cfg, nil, vendorGate, now, token.EstimateRequest(req))
+	if err != nil {
+		t.Fatalf("Decide: %v", err)
+	}
+	if d.Tier != config.TierStrong {
+		t.Fatalf("一个强档套餐有余量时不应降档，实际 tier=%s（%s）", d.Tier, d.Reason)
+	}
+	if d.Model != "opencode-pro" {
+		t.Errorf("应选优先的强档订阅模型 opencode-pro，实际 %s", d.Model)
+	}
+}
+
+type multiPlanGate struct{ minimax, opencode float64 }
+
+func (g multiPlanGate) Allowed(config.ModelConfig, int, time.Time) (bool, string) { return true, "" }
+func (g multiPlanGate) RemainingWindowPct(plan string) (float64, bool) {
+	switch plan {
+	case "minimax_tokenplan_max":
+		return g.minimax, true
+	case "opencode_go":
+		return g.opencode, true
+	}
+	return 0, false
+}

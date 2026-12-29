@@ -84,7 +84,8 @@ func (e *Engine) Schedule(cfg *config.Config) *cost.Schedule {
 // req.Model 必须是 Resolve 解析后的档位；req.Pin 非 nil 时走固定模型直连。
 // est 是调用方在裁剪历史后统一估算的输入 token 数，与 TPM 预扣、额度预扣、
 // 用量估算、影子流量共用同一份，避免各环节重复估算出不同结果。
-// strongPlanRemaining 返回强档订阅套餐 5 小时窗口的剩余百分比（取各套餐里最小的）。
+// strongPlanRemaining 返回强档订阅套餐 5 小时窗口里最充裕的剩余百分比（取最大）：
+// 只要还有一个强档套餐有额度，就不该把复杂任务降档到 light。全部低于阈值才降档。
 // 额度闸门没实现 PressureGate 或没有快照时返回 ok=false，不降档。
 func strongPlanRemaining(cfg *config.Config, q QuotaGate) (float64, bool) {
 	pg, ok := q.(PressureGate)
@@ -102,7 +103,7 @@ func strongPlanRemaining(cfg *config.Config, q QuotaGate) (float64, bool) {
 		if !ok {
 			continue
 		}
-		if !found || pct < best {
+		if !found || pct > best {
 			best, found = pct, true
 		}
 	}
