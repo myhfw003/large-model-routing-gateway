@@ -580,3 +580,35 @@ usage_aliases:
 		}
 	}
 }
+
+// 报表显示名：厂商前缀 + 显示名（默认模型 ID）；只改展示不改模型 ID。
+func TestModelDisplayName(t *testing.T) {
+	c := &Config{
+		Providers: map[string]ProviderConfig{
+			"opencode": {DisplayPrefix: "oc"},
+			"minimax":  {DisplayPrefix: " mm "},
+			"deepseek": {},
+		},
+		Models: []ModelConfig{
+			{ID: "deepseek-v4.1-flash", Provider: "opencode"},
+			{ID: "deepseek-v4-pro-oc", Provider: "opencode", UpstreamModel: "deepseek-v4-pro", DisplayName: "deepseek-v4-pro"},
+			{ID: "MiniMax-M4", Provider: "minimax"},
+			{ID: "deepseek-v4-pro", Provider: "deepseek"},
+		},
+	}
+	for id, want := range map[string]string{
+		"deepseek-v4.1-flash": "oc-deepseek-v4.1-flash",
+		"deepseek-v4-pro-oc":  "oc-deepseek-v4-pro",
+		"MiniMax-M4":          "mm-MiniMax-M4",
+		"deepseek-v4-pro":     "deepseek-v4-pro",
+		"unknown-model":       "unknown-model",
+		"":                    "",
+	} {
+		if got := c.ModelDisplayName(id); got != want {
+			t.Errorf("ModelDisplayName(%q) = %q，期望 %q", id, got, want)
+		}
+	}
+	if c.Models[1].ID != "deepseek-v4-pro-oc" || c.Models[1].UpstreamModel != "deepseek-v4-pro" {
+		t.Error("显示名不应改变模型 ID 与上游模型名")
+	}
+}

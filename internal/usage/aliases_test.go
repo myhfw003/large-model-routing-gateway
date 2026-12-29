@@ -45,3 +45,19 @@ func TestMergeAliasPeriodAndSeries(t *testing.T) {
 		t.Fatalf("时间序列合并不对: %+v", s)
 	}
 }
+
+func TestRenameModels(t *testing.T) {
+	up := func(s string) string { return "oc-" + s }
+	s := RenameSummaryModels([]SummaryRow{{Key: "a", Calls: 2}, {Key: "", Calls: 1}}, up)
+	if s[0].Key != "oc-a" || s[1].Key != "" {
+		t.Errorf("汇总改名不对: %+v", s)
+	}
+	p := RenamePeriodModels([]PeriodRow{{Key: "b"}}, up)
+	if p[0].Key != "oc-b" {
+		t.Errorf("周期改名不对: %+v", p)
+	}
+	se := RenameSeriesModels([]SeriesRow{{Key: "c"}}, up)
+	if se[0].Key != "oc-c" {
+		t.Errorf("序列改名不对: %+v", se)
+	}
+}

@@ -386,6 +386,8 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("汇总用量失败: %v", err)})
 		return
 	}
+	// 看板只展示带厂商前缀的显示名（oc- / mm- / dp-），模型实际 ID 与调用不变。
+	usage.RenameSummaryModels(summary.Rows, cfg.ModelDisplayName)
 	series, err := s.deps.Usage.Series(r.Context(), win.Since, usage.DefaultBucket(win.Span), usage.GroupByModel)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("查询时间序列失败: %v", err)})
@@ -403,6 +405,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		}
 		series.Rows = kept
 	}
+	usage.RenameSeriesModels(series.Rows, cfg.ModelDisplayName)
 	recent, err := s.deps.Usage.Recent(r.Context(), 30)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("查询最近记录失败: %v", err)})
@@ -414,6 +417,11 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		"total":     summary.Total,
 		"by_model":  summary.Rows,
 		"series":    series,
+	}
+	for i := range recent {
+		if recent[i].Model != "" {
+			recent[i].Model = cfg.ModelDisplayName(recent[i].Model)
+		}
 	}
 	out["recent"] = recent
 	writeJSON(w, http.StatusOK, out)
@@ -486,7 +494,8 @@ func (s *Server) modelsView(cfg *config.Config) []map[string]any {
 	out := make([]map[string]any, 0, len(cfg.Models))
 	for _, m := range cfg.Models {
 		item := map[string]any{
-			"id":            m.ID,
+			"id":            cfg.ModelDisplayName(m.ID),
+			"model_id":      m.ID,
 			"provider":      m.Provider,
 			"tier":          m.Tier,
 			"plan":          m.Plan,

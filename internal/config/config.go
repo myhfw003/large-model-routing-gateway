@@ -333,6 +333,9 @@ type ProviderConfig struct {
 	// SessionHeader 是上游要求的会话标识头（如 OpenCode 的 X-Opencode-Session：
 	// 缺这个头，上游直接 400）。有值时网关把当前会话标识写进该头。
 	SessionHeader string `yaml:"session_header,omitempty"`
+	// DisplayPrefix 是报表/看板里该厂商渠道模型名的前缀（如 oc / mm / dp），
+	// 只影响展示，不改模型 ID、请求名与上游调用。
+	DisplayPrefix string `yaml:"display_prefix,omitempty"`
 }
 
 // PricingConfig 是按量计费模型的定价表，单位为元 / 百万 token。
@@ -392,7 +395,10 @@ type ModelConfig struct {
 	// UpstreamModel 是发给上游的模型名；为空时用 ID。同一上游模型经不同厂商
 	// 渠道接入、但又需要不同模型 ID（ID 必须全池唯一，定价与额度折算按 ID 记）
 	// 时使用，例如 opencode 渠道的 deepseek-v4-pro-oc → upstream_model: deepseek-v4-pro。
-	UpstreamModel string   `yaml:"upstream_model,omitempty"`
+	UpstreamModel string `yaml:"upstream_model,omitempty"`
+	// DisplayName 是报表/看板里的基础显示名（可选，默认用 ID）；最终显示名为
+	// 「厂商 display_prefix + "-" + DisplayName」，只影响展示，不影响实际调用。
+	DisplayName string   `yaml:"display_name,omitempty"`
 	Tier          string   `yaml:"tier"`
 	Plan          string   `yaml:"plan"`
 	Quality       float64  `yaml:"quality"`
@@ -431,6 +437,31 @@ func (m ModelConfig) IsEnabled() bool { return m.Enabled == nil || *m.Enabled }
 
 // Ref 返回 provider/model 形式的引用。
 func (m ModelConfig) Ref() string { return m.Provider + "/" + m.ID }
+
+// ModelDisplayName 返回模型在报表/看板里的显示名：厂商配置了 display_prefix 时
+// 加前缀（如 oc-、mm-、dp-），模型配置了 display_name 时用它替代 ID 作为基础名；
+// 都未配置时就是模型 ID。只用于展示，不改变模型 ID、路由与上游调用。
+func (c *Config) ModelDisplayName(id string) string {
+	if id == "" {
+		return ""
+	}
+	m, ok := c.ModelByID(id)
+	if !ok {
+		return id
+	}
+	base := strings.TrimSpace(m.DisplayName)
+	if base == "" {
+		base = m.ID
+	}
+	prefix := ""
+	if p, ok := c.Providers[m.Provider]; ok {
+		prefix = strings.TrimSpace(p.DisplayPrefix)
+	}
+	if prefix == "" {
+		return base
+	}
+	return prefix + "-" + base
+}
 
 // HasCapability 判断模型是否具备某项能力。
 func (m ModelConfig) HasCapability(name string) bool {

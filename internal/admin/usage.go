@@ -84,6 +84,7 @@ func (s *Server) handleUsageSummary(w http.ResponseWriter, r *http.Request) {
 	}
 	if groupBy == usage.GroupByModel {
 		res.Rows = usage.MergeAliasSummary(res.Rows, s.usageAliases())
+		res.Rows = usage.RenameSummaryModels(res.Rows, s.modelDisplayName())
 	}
 	writeAdminJSON(w, http.StatusOK, map[string]any{
 		"available": true,
@@ -160,6 +161,7 @@ func (s *Server) handleUsagePeriod(w http.ResponseWriter, r *http.Request) {
 	}
 	if groupBy == usage.GroupByModel {
 		res.Rows = usage.MergeAliasPeriod(res.Rows, s.usageAliases())
+		res.Rows = usage.RenamePeriodModels(res.Rows, s.modelDisplayName())
 	}
 	writeAdminJSON(w, http.StatusOK, map[string]any{
 		"available": true,
@@ -227,6 +229,7 @@ func (s *Server) handleUsageSeries(w http.ResponseWriter, r *http.Request) {
 	}
 	if groupBy == usage.GroupByModel {
 		res.Rows = usage.MergeAliasSeries(res.Rows, s.usageAliases())
+		res.Rows = usage.RenameSeriesModels(res.Rows, s.modelDisplayName())
 	}
 	writeAdminJSON(w, http.StatusOK, map[string]any{
 		"available": true,
@@ -300,4 +303,13 @@ func (s *Server) usageAliases() map[string]string {
 		return nil
 	}
 	return s.deps.Config.Get().UsageAliases
+}
+
+// modelDisplayName 返回报表里模型键的显示名转换（厂商前缀 + 显示名）；
+// 只影响展示，不改模型实际 ID 与调用。
+func (s *Server) modelDisplayName() func(string) string {
+	if s.deps.Config == nil {
+		return func(id string) string { return id }
+	}
+	return s.deps.Config.Get().ModelDisplayName
 }
