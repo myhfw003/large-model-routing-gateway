@@ -436,8 +436,10 @@ async function renderPin() {
   const modelList = h('datalist', { id: 'pin-model-list' });
   (models.models || []).forEach((m) => modelList.appendChild(h('option', { value: m.ref })));
 
-  const scopeIn = input({ placeholder: 'global / agent:<name> / client:<name>', list: 'pin-scope-list' });
-  const modelIn = input({ placeholder: 'provider/model', list: 'pin-model-list' });
+  const scopeIn = input({ placeholder: 'global / agent:<name> / client:<name>' });
+  scopeIn.setAttribute('list', 'pin-scope-list');
+  const modelIn = input({ placeholder: 'provider/model' });
+  modelIn.setAttribute('list', 'pin-model-list');
   const setBtn = btn('设置固定', 'btn primary inline', async () => {
     $('global-error').textContent = '';
     try {
