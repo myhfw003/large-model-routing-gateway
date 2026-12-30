@@ -88,7 +88,6 @@ func ParseOpenCodeUsage(plan config.PlanConfig, body []byte, now time.Time) (Sna
 	if !ok {
 		return Snapshot{}, fmt.Errorf("OpenCode usage 响应里没有 rolling 窗口")
 	}
-	weekly := in.Usage["weekly"]
 	resetAt, err := time.Parse(time.RFC3339, rolling.ResetsAt)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("解析 rolling.resetsAt: %w", err)
@@ -98,15 +97,32 @@ func ParseOpenCodeUsage(plan config.PlanConfig, body []byte, now time.Time) (Sna
 		// 窗口还没开始（官方给的是「现在 + 5 小时」）。
 		windowStart = now
 	}
-	return Snapshot{
+	snap := Snapshot{
 		PctRemaining:   rem(rolling),
-		WeeklyPct:      rem(weekly),
 		IntervalStatus: statusOf(rolling),
-		WeeklyStatus:   statusOf(weekly),
 		WindowStart:    windowStart,
 		ResetAt:        resetAt,
 		SyncedAt:       now,
-	}, nil
+	}
+	// weekly / monthly 是可选窗口：接口没返回就不标记为可用，看板不展示。
+	// 重置时间解析失败不拖垮整次同步，只是少一个重置时间。
+	if weekly, ok := in.Usage["weekly"]; ok {
+		snap.WeeklyAvailable = true
+		snap.WeeklyPct = rem(weekly)
+		snap.WeeklyStatus = statusOf(weekly)
+		if t, err := time.Parse(time.RFC3339, weekly.ResetsAt); err == nil {
+			snap.WeeklyResetAt = t
+		}
+	}
+	if monthly, ok := in.Usage["monthly"]; ok {
+		snap.MonthlyAvailable = true
+		snap.MonthlyPct = rem(monthly)
+		snap.MonthlyStatus = statusOf(monthly)
+		if t, err := time.Parse(time.RFC3339, monthly.ResetsAt); err == nil {
+			snap.MonthlyResetAt = t
+		}
+	}
+	return snap, nil
 }
 
 // ParseRemains 解析官方余量响应，取「通用」窗口的百分比与边界（§6.1）。
@@ -136,15 +152,23 @@ func ParseRemains(plan config.PlanConfig, body []byte, now time.Time) (Snapshot,
 		if pct > 100 {
 			pct = 100
 		}
-		return Snapshot{
+		snap := Snapshot{
 			PctRemaining:   pct,
-			WeeklyPct:      entry.WeeklyPercent,
 			IntervalStatus: entry.IntervalStatus,
-			WeeklyStatus:   entry.WeeklyStatus,
 			WindowStart:    time.UnixMilli(entry.StartTime),
 			ResetAt:        time.UnixMilli(entry.EndTime),
 			SyncedAt:       now,
-		}, nil
+		}
+		// MiniMax remains 对 general 条目总会带周额度字段；只有带窗口边界时才认为有效。
+		if entry.WeeklyStartTime != 0 || entry.WeeklyEndTime != 0 {
+			snap.WeeklyAvailable = true
+			snap.WeeklyPct = entry.WeeklyPercent
+			snap.WeeklyStatus = entry.WeeklyStatus
+			if entry.WeeklyEndTime != 0 {
+				snap.WeeklyResetAt = time.UnixMilli(entry.WeeklyEndTime)
+			}
+		}
+		return snap, nil
 	}
 	return Snapshot{}, fmt.Errorf("remains 响应中没有 model_name=%q 的条目", want)
 }

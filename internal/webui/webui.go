@@ -461,6 +461,7 @@ func (s *Server) quotaView(ctx context.Context) []map[string]any {
 	if s.deps.Quota == nil {
 		return out
 	}
+	plans := s.deps.Config.Get().Plans
 	for _, st := range s.deps.Quota.Statuses(ctx) {
 		item := map[string]any{
 			"plan":         st.Plan,
@@ -468,11 +469,31 @@ func (s *Server) quotaView(ctx context.Context) []map[string]any {
 			"inflight_pct": st.InflightPct,
 			"sync_error":   st.SyncError,
 		}
+		// 周额度标称「无限制」的套餐（例如旧 Token Plan Max）不展示周剩余百分比，
+		// 否则会把官方固定返回的 100% 误读成实测额度。
+		if p, ok := plans[st.Plan]; ok && p.Week == "unlimited" {
+			item["week_unlimited"] = true
+		}
 		if st.Snapshot != nil {
-			item["pct_remaining"] = st.Snapshot.PctRemaining
-			item["window_start"] = st.Snapshot.WindowStart
-			item["reset_at"] = st.Snapshot.ResetAt
-			item["synced_at"] = st.Snapshot.SyncedAt
+			snap := st.Snapshot
+			item["pct_remaining"] = snap.PctRemaining
+			item["window_start"] = snap.WindowStart
+			item["reset_at"] = snap.ResetAt
+			item["synced_at"] = snap.SyncedAt
+			if snap.WeeklyAvailable {
+				item["weekly_pct_remaining"] = snap.WeeklyPct
+				item["weekly_status"] = snap.WeeklyStatus
+				if !snap.WeeklyResetAt.IsZero() {
+					item["weekly_reset_at"] = snap.WeeklyResetAt
+				}
+			}
+			if snap.MonthlyAvailable {
+				item["monthly_pct_remaining"] = snap.MonthlyPct
+				item["monthly_status"] = snap.MonthlyStatus
+				if !snap.MonthlyResetAt.IsZero() {
+					item["monthly_reset_at"] = snap.MonthlyResetAt
+				}
+			}
 		}
 		if st.Cooldown != nil {
 			item["cooldown_until"] = *st.Cooldown

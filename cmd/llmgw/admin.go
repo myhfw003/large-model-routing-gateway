@@ -704,13 +704,19 @@ func printQuota(data json.RawMessage) {
 			Plan     string `json:"plan"`
 			Mode     string `json:"mode"`
 			Snapshot *struct {
-				PctRemaining   float64   `json:"pct_remaining"`
-				WeeklyPct      float64   `json:"weekly_pct_remaining"`
-				IntervalStatus int       `json:"interval_status"`
-				WeeklyStatus   int       `json:"weekly_status"`
-				WindowStart    time.Time `json:"window_start"`
-				ResetAt        time.Time `json:"reset_at"`
-				SyncedAt       time.Time `json:"synced_at"`
+				PctRemaining     float64   `json:"pct_remaining"`
+				WeeklyPct        float64   `json:"weekly_pct_remaining"`
+				WeeklyAvailable  bool      `json:"weekly_available"`
+				WeeklyResetAt    time.Time `json:"weekly_reset_at"`
+				MonthlyPct       float64   `json:"monthly_pct_remaining"`
+				MonthlyAvailable bool      `json:"monthly_available"`
+				MonthlyResetAt   time.Time `json:"monthly_reset_at"`
+				IntervalStatus   int       `json:"interval_status"`
+				WeeklyStatus     int       `json:"weekly_status"`
+				MonthlyStatus    int       `json:"monthly_status"`
+				WindowStart      time.Time `json:"window_start"`
+				ResetAt          time.Time `json:"reset_at"`
+				SyncedAt         time.Time `json:"synced_at"`
 			} `json:"snapshot"`
 			InflightPct    float64            `json:"inflight_pct"`
 			Cooldown       *time.Time         `json:"cooldown_until"`
@@ -736,8 +742,24 @@ func printQuota(data json.RawMessage) {
 				p.Snapshot.WindowStart.Local().Format("01-02 15:04"),
 				p.Snapshot.ResetAt.Local().Format("01-02 15:04"),
 				p.Snapshot.SyncedAt.Local().Format("15:04:05"))
-			fmt.Printf("  周额度 %.0f%%，官方状态 窗口 %d / 周 %d\n",
-				p.Snapshot.WeeklyPct, p.Snapshot.IntervalStatus, p.Snapshot.WeeklyStatus)
+			if p.Snapshot.WeeklyAvailable {
+				week := fmt.Sprintf("  周额度 %.0f%%", p.Snapshot.WeeklyPct)
+				if !p.Snapshot.WeeklyResetAt.IsZero() {
+					week += "，重置 " + p.Snapshot.WeeklyResetAt.Local().Format("01-02 15:04")
+				}
+				fmt.Println(week)
+			}
+			if p.Snapshot.MonthlyAvailable {
+				month := fmt.Sprintf("  月额度 %.0f%%", p.Snapshot.MonthlyPct)
+				if !p.Snapshot.MonthlyResetAt.IsZero() {
+					month += "，重置 " + p.Snapshot.MonthlyResetAt.Local().Format("01-02 15:04")
+				}
+				fmt.Println(month)
+			}
+			if p.Snapshot.WeeklyAvailable || p.Snapshot.MonthlyAvailable {
+				fmt.Printf("  官方状态 窗口 %d / 周 %d / 月 %d\n",
+					p.Snapshot.IntervalStatus, p.Snapshot.WeeklyStatus, p.Snapshot.MonthlyStatus)
+			}
 			// 消耗速度与耗尽预测：让人提前知道窗口会不会突然见底（参考 magpie 的
 			// 余额趋势预测与窗口续期提醒）。
 			if p.BurnPctPerHour > 0 && p.Snapshot.PctRemaining > 0 {

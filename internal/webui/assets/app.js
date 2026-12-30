@@ -347,7 +347,54 @@ function renderSubstats(d) {
   });
 }
 
-/* 额度：单一比例对上限，用计量条 */
+/* 额度：每个套餐按窗口展示（当前 5 小时窗口 + 可选的周/月限额），一条比例对上限用计量条 */
+function meterClass(pct) {
+  return pct <= 5 ? 'bad' : (pct <= 20 ? 'warn' : '');
+}
+
+// fmtUntil 把重置时间写成「多久之后」，已过期返回空串。
+function fmtUntil(ts) {
+  const ms = new Date(ts).getTime() - Date.now();
+  if (!isFinite(ms) || ms <= 0) return '';
+  return fmtDuration(ms / 1000) + '后';
+}
+
+// quotaWindow 画一个额度窗口：标题、剩余比例（或「无限制」/「未知」）、计量条、重置时间。
+function quotaWindow(opts) {
+  const { label, pct, text, resetAt, note } = opts;
+  let value;
+  if (pct !== undefined) {
+    value = h('span', { class: 'qpct' }, [fmtNum(pct, 0), h('span', { class: 'unit', text: '% 剩余' })]);
+  } else {
+    value = h('span', { class: 'qwin-value', text: text || '未知' });
+  }
+  const children = [
+    h('div', { class: 'qwin-top' }, [h('span', { class: 'qwin-label', text: label }), value]),
+  ];
+  if (pct !== undefined) {
+    const meter = h('div', { class: 'meter ' + meterClass(pct) });
+    meter.appendChild(h('i', { style: 'width:' + Math.max(0, Math.min(100, pct)) + '%' }));
+    children.push(meter);
+  }
+  const meta = [];
+  if (resetAt) {
+    const until = fmtUntil(resetAt);
+    meta.push('重置 ' + fmtTime(resetAt) + (until ? '（' + until + '）' : ''));
+  }
+  if (note) meta.push(note);
+  if (meta.length) children.push(h('div', { class: 'qwin-meta', text: meta.join(' · ') }));
+  return h('div', { class: 'qwin' }, children);
+}
+
+// mainWindowLabel 根据官方窗口边界判断主窗口时长，拿不到时退回中性名称。
+function mainWindowLabel(q) {
+  if (q.window_start && q.reset_at) {
+    const hrs = (new Date(q.reset_at).getTime() - new Date(q.window_start).getTime()) / 3600000;
+    if (hrs > 0.01 && Math.abs(hrs - 5) < 0.5) return '5 小时窗口';
+  }
+  return '当前窗口';
+}
+
 function renderQuota(d) {
   const host = $('quota');
   clear(host);
@@ -357,31 +404,40 @@ function renderQuota(d) {
     return;
   }
   list.forEach((q) => {
-    const pct = q.pct_remaining;
-    const cls = pct === undefined ? '' : (pct <= 5 ? 'bad' : (pct <= 20 ? 'warn' : ''));
+    const wins = [];
+    if (q.pct_remaining !== undefined) {
+      wins.push(quotaWindow({ label: mainWindowLabel(q), pct: q.pct_remaining, resetAt: q.reset_at }));
+    } else {
+      wins.push(quotaWindow({ label: '当前窗口', text: '未知', note: '尚无官方余量快照' }));
+    }
+    // 周/月限额是可选字段：接口没有提供就不展示这一格。
+    if (q.week_unlimited) {
+      wins.push(quotaWindow({ label: '周限额', text: '无限制', note: '该套餐周额度不限' }));
+    } else if (q.weekly_pct_remaining !== undefined) {
+      wins.push(quotaWindow({
+        label: '周限额',
+        pct: q.weekly_pct_remaining,
+        resetAt: q.weekly_reset_at,
+      }));
+    }
+    if (q.monthly_pct_remaining !== undefined) {
+      wins.push(quotaWindow({
+        label: '月限额',
+        pct: q.monthly_pct_remaining,
+        resetAt: q.monthly_reset_at,
+      }));
+    }
+
     const meta = [];
-    if (q.window_start) meta.push('窗口起点 ' + fmtTime(q.window_start));
-    if (q.reset_at) meta.push('重置 ' + fmtTime(q.reset_at));
     if (q.synced_at) meta.push('同步于 ' + fmtClock(q.synced_at));
     if (q.inflight_pct) meta.push('在途 ' + q.inflight_pct.toFixed(2) + '%');
     if (q.cooldown_until) meta.push('冷却至 ' + fmtTime(q.cooldown_until));
     if (q.sync_error) meta.push('同步失败：' + q.sync_error);
 
-    const meter = h('div', { class: 'meter ' + cls });
-    if (pct !== undefined) {
-      meter.appendChild(h('i', { style: 'width:' + Math.max(0, Math.min(100, pct)) + '%' }));
-    }
-
     host.appendChild(h('div', { class: 'quota-row' }, [
-      h('div', { class: 'qhead' }, [
-        h('span', { class: 'qname', text: q.plan }),
-        h('span', { class: 'qpct' }, [
-          pct === undefined ? '未知' : fmtNum(pct, 0),
-          pct === undefined ? null : h('span', { class: 'unit', text: '% 剩余' }),
-        ]),
-      ]),
-      meter,
-      h('div', { class: 'qmeta', text: meta.join('　') }),
+      h('div', { class: 'qhead' }, [h('span', { class: 'qname', text: q.plan })]),
+      h('div', { class: 'qwins' }, wins),
+      meta.length ? h('div', { class: 'qmeta', text: meta.join('　') }) : null,
     ]));
   });
 }

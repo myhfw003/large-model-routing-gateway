@@ -80,6 +80,15 @@ func TestParseRemains(t *testing.T) {
 	if snap.WindowStart.UnixMilli() != 1796626800000 || snap.ResetAt.UnixMilli() != 1796644800000 {
 		t.Errorf("窗口边界错误: %+v", snap)
 	}
+	if !snap.WeeklyAvailable || snap.WeeklyPct != 100 {
+		t.Errorf("周限额应可用且 100%%，实际 available=%v pct=%.0f", snap.WeeklyAvailable, snap.WeeklyPct)
+	}
+	if snap.WeeklyResetAt.UnixMilli() != 1797177600000 {
+		t.Errorf("周限额重置时间错误: %v", snap.WeeklyResetAt)
+	}
+	if snap.MonthlyAvailable {
+		t.Error("MiniMax remains 没有月限额，不应标记月限额可用")
+	}
 }
 
 func TestParseRemainsRejects(t *testing.T) {
@@ -495,6 +504,20 @@ func TestParseOpenCodeUsage(t *testing.T) {
 	if !snap.WindowStart.Equal(snap.ResetAt.Add(-5 * time.Hour)) {
 		t.Errorf("WindowStart 应为重置前 5 小时: %v", snap.WindowStart)
 	}
+	if !snap.WeeklyAvailable || snap.WeeklyPct != 0 || snap.WeeklyStatus != 1 {
+		t.Errorf("周限额应可用且剩余 0%%，实际 available=%v pct=%.0f status=%d",
+			snap.WeeklyAvailable, snap.WeeklyPct, snap.WeeklyStatus)
+	}
+	if !snap.WeeklyResetAt.Equal(time.Date(2027, 1, 4, 0, 0, 0, 0, time.UTC)) {
+		t.Errorf("WeeklyResetAt 解析错误: %v", snap.WeeklyResetAt)
+	}
+	if !snap.MonthlyAvailable || snap.MonthlyPct != 50 || snap.MonthlyStatus != 1 {
+		t.Errorf("月限额应可用且剩余 50%%，实际 available=%v pct=%.0f status=%d",
+			snap.MonthlyAvailable, snap.MonthlyPct, snap.MonthlyStatus)
+	}
+	if !snap.MonthlyResetAt.Equal(time.Date(2027, 1, 15, 0, 0, 0, 0, time.UTC)) {
+		t.Errorf("MonthlyResetAt 解析错误: %v", snap.MonthlyResetAt)
+	}
 
 	// 窗口还没开始（已用 0%）：resetsAt 是现在 + 5 小时，WindowStart 取 now。
 	fresh := []byte(`{"usage":{
@@ -509,6 +532,9 @@ func TestParseOpenCodeUsage(t *testing.T) {
 	}
 	if snap.WeeklyStatus != 2 {
 		t.Errorf("rate-limited 应记状态 2，实际 %d", snap.WeeklyStatus)
+	}
+	if snap.MonthlyAvailable {
+		t.Error("响应没有 monthly 时不应标记月限额可用")
 	}
 	if _, err := ParseSnapshot(plan, []byte(`{"usage":{}}`), now); err == nil {
 		t.Error("缺 rolling 应报错")

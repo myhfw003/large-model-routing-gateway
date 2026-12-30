@@ -21,7 +21,15 @@ type Snapshot struct {
 	// WeeklyPct 是周额度剩余百分比。订阅套餐的周额度可能是无限的（返回 100），
 	// 但余量接口同时给出它与两个状态码，留着才能判断官方到底在按哪条线判定。
 	WeeklyPct float64 `json:"weekly_pct_remaining"`
-	// IntervalStatus 与 WeeklyStatus 是官方给的两个状态码，语义未公开，
+	// WeeklyAvailable 表示上游接口确实给出了周额度；为 false 时 WeeklyPct 无意义。
+	WeeklyAvailable bool      `json:"weekly_available,omitempty"`
+	WeeklyResetAt   time.Time `json:"weekly_reset_at,omitempty"`
+	// MonthlyPct 是月额度剩余百分比（0~100），仅部分平台提供（如 OpenCode Go）。
+	MonthlyPct       float64   `json:"monthly_pct_remaining,omitempty"`
+	MonthlyAvailable bool      `json:"monthly_available,omitempty"`
+	MonthlyResetAt   time.Time `json:"monthly_reset_at,omitempty"`
+	MonthlyStatus    int       `json:"monthly_status,omitempty"`
+	// IntervalStatus 与 WeeklyStatus、MonthlyStatus 是官方给的状态码，语义未公开，
 	// 原样保留供排查（曾经见过窗口已空而周额度仍为 100 的组合）。
 	IntervalStatus int       `json:"interval_status"`
 	WeeklyStatus   int       `json:"weekly_status"`

@@ -267,8 +267,31 @@ select:focus-visible { outline: 2px solid var(--series-1); outline-offset: 1px; 
 .substat .note { color: var(--ink-3); font-size: 11px; margin-top: 2px; }
 
 /* ---------- 额度计量条 ---------- */
-.quota-list { display: flex; flex-direction: column; gap: 16px; margin-top: 12px; }
+.quota-list { display: flex; flex-direction: column; gap: 18px; margin-top: 12px; }
 .quota-row .qhead {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+.qname { font-weight: 600; }
+.qwins {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+.qwin {
+  flex: 1 1 220px;
+  max-width: 360px;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-raised);
+}
+.qwin-top {
   display: flex;
   justify-content: space-between;
   align-items: baseline;
@@ -276,10 +299,12 @@ select:focus-visible { outline: 2px solid var(--series-1); outline-offset: 1px; 
   margin-bottom: 8px;
   flex-wrap: wrap;
 }
-.qname { font-weight: 600; }
+.qwin-label { color: var(--ink-2); font-size: 12px; font-weight: 500; }
 .qpct { font-size: 20px; font-weight: 650; }
-.qpct .unit { font-size: 12px; font-weight: 400; color: var(--ink-2); margin-left: 3px; }
-.qmeta { color: var(--ink-2); font-size: 12px; }
+.qpct .unit { font-size: 11px; font-weight: 400; color: var(--ink-2); margin-left: 3px; }
+.qwin-value { font-size: 15px; font-weight: 600; color: var(--ink-2); }
+.qwin-meta { color: var(--ink-2); font-size: 11px; margin-top: 8px; }
+.qmeta { color: var(--ink-2); font-size: 12px; margin-top: 10px; }
 /* 计量条：填充色承载严重程度，轨道用同一色相的更暗一档 */
 .meter {
   height: 10px;

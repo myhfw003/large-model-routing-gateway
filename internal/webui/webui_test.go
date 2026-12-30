@@ -12,6 +12,7 @@ import (
 
 	"github.com/myhfw003/large-model-routing-gateway/internal/config"
 	"github.com/myhfw003/large-model-routing-gateway/internal/health"
+	"github.com/myhfw003/large-model-routing-gateway/internal/quota"
 	"github.com/myhfw003/large-model-routing-gateway/internal/usage"
 )
 
@@ -444,5 +445,65 @@ func TestStaticAssetPathRejected(t *testing.T) {
 	s.Handler().ServeHTTP(rec, req)
 	if rec.Code == http.StatusOK && strings.Contains(rec.Body.String(), "package webui") {
 		t.Fatal("静态资源目录穿越未被拦截")
+	}
+}
+
+// 看板额度视图要透出可选的周/月限额与重置时间；标称无限制的套餐单独标记。
+func TestQuotaViewWeeklyMonthly(t *testing.T) {
+	raw := baseYAML + `
+plans:
+  oc:
+    sync: { enabled: true, url: "https://example.com/usage", key_env: OC_KEY }
+    week: unlimited
+  plain:
+    sync: { enabled: true, url: "https://example.com/usage", key_env: PLAIN_KEY }
+`
+	cfg, err := config.Parse([]byte(raw))
+	if err != nil {
+		t.Fatalf("解析配置: %v", err)
+	}
+	store := config.NewStore(cfg)
+	backend := quota.NewMemoryBackend()
+	mgr := quota.NewManager(store, backend, "memory", nil, nil)
+	now := time.Now()
+	ctx := context.Background()
+	if err := backend.SetSnapshot(ctx, "oc", quota.Snapshot{
+		PctRemaining: 70, WeeklyPct: 50, WeeklyAvailable: true, WeeklyResetAt: now.Add(72 * time.Hour),
+		MonthlyPct: 25, MonthlyAvailable: true, MonthlyResetAt: now.Add(500 * time.Hour),
+		WindowStart: now.Add(-time.Hour), ResetAt: now.Add(4 * time.Hour), SyncedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.SetSnapshot(ctx, "plain", quota.Snapshot{
+		PctRemaining: 80, WeeklyPct: 60, WeeklyAvailable: true,
+		WindowStart: now.Add(-time.Hour), ResetAt: now.Add(4 * time.Hour), SyncedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &Server{deps: Deps{Config: store, Quota: mgr}}
+	byPlan := map[string]map[string]any{}
+	for _, item := range s.quotaView(ctx) {
+		byPlan[item["plan"].(string)] = item
+	}
+	oc := byPlan["oc"]
+	if v, ok := oc["weekly_pct_remaining"].(float64); !ok || v != 50 {
+		t.Errorf("oc 周限额 = %v，期望 50", oc["weekly_pct_remaining"])
+	}
+	if v, ok := oc["monthly_pct_remaining"].(float64); !ok || v != 25 {
+		t.Errorf("oc 月限额 = %v，期望 25", oc["monthly_pct_remaining"])
+	}
+	if _, ok := oc["monthly_reset_at"].(time.Time); !ok {
+		t.Errorf("oc 缺月限额重置时间: %v", oc["monthly_reset_at"])
+	}
+	if oc["week_unlimited"] != true {
+		t.Errorf("oc 应标记周额度无限制，实际 %v", oc["week_unlimited"])
+	}
+	plain := byPlan["plain"]
+	if _, ok := plain["monthly_pct_remaining"]; ok {
+		t.Error("没有月限额的套餐不应出现 monthly_pct_remaining")
+	}
+	if plain["week_unlimited"] != nil {
+		t.Error("普通套餐不应标记周额度无限制")
 	}
 }
