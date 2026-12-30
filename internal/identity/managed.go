@@ -44,6 +44,8 @@ type ManagedKey struct {
 	Note      string    `json:"note,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 	ExpiresAt string    `json:"expires_at,omitempty"`
+	// Pin 可选：该 Key 的请求固定到 provider/model（与 server.api_keys[].pin 同义）。
+	Pin string `json:"pin,omitempty"`
 }
 
 type managedEntry struct {
@@ -199,6 +201,37 @@ func (m *ManagedStore) Revoke(name string) error {
 	}
 	m.keys = next
 	return nil
+}
+
+// SetPin 设置或清除（pin=""）托管 Key 的固定模型。立即生效，不需要热加载。
+func (m *ManagedStore) SetPin(name, pin string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.keys[name]
+	if !ok {
+		return ErrManagedKeyNotFound
+	}
+	if e.key.Pin == pin {
+		return nil
+	}
+	next := m.cloneLocked()
+	e.key.Pin = pin
+	next[name] = e
+	if err := m.persistLocked(next); err != nil {
+		return err
+	}
+	m.keys = next
+	return nil
+}
+
+// PinFor 返回托管 Key 的固定模型；Key 不存在或无固定模型时返回空串。
+func (m *ManagedStore) PinFor(name string) string {
+	if m == nil || name == "" {
+		return ""
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.keys[name].key.Pin
 }
 
 // Lookup 按密钥查找托管 Key。已过期的 Key 不会被命中。
@@ -385,6 +418,7 @@ func ListKeyInfos(cfg *config.Config, m *ManagedStore) []KeyInfo {
 			Name:      k.Name,
 			Source:    "managed",
 			Note:      k.Note,
+			Pin:       k.Pin,
 			Secret:    k.Secret,
 			CreatedAt: k.CreatedAt,
 			ExpiresAt: k.ExpiresAt,

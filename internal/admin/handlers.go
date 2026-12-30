@@ -52,7 +52,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"models": map[string]any{
 			"total": len(cfg.Models), "strong_enabled": enabledStrong, "light_enabled": enabledLight,
 		},
-		"pins":         pinsView(cfg),
+		"pins":         pinsView(cfg, s.deps.ManagedKeys),
 		"breakers":     s.deps.Health.Snapshot(),
 		"decision_log": s.deps.DecisionsPath,
 		"admin_addr":   s.deps.AdminAddr,
@@ -569,7 +569,7 @@ func (s *Server) handleModelToggle(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePinGet(w http.ResponseWriter, r *http.Request) {
-	writeAdminJSON(w, http.StatusOK, pinsView(s.deps.Config.Get()))
+	writeAdminJSON(w, http.StatusOK, pinsView(s.deps.Config.Get(), s.deps.ManagedKeys))
 }
 
 func (s *Server) handlePinSet(w http.ResponseWriter, r *http.Request) {
@@ -598,7 +598,7 @@ func (s *Server) handlePinSet(w http.ResponseWriter, r *http.Request) {
 		Remote: r.RemoteAddr, Command: "pin set", Path: body.Scope,
 		New: body.Model, Result: "成功",
 	})
-	out := pinResult(s.deps.Config.Get())
+	out := pinResult(s.deps.Config.Get(), s.deps.ManagedKeys)
 	if note != "" {
 		out["note"] = note
 	}
@@ -619,7 +619,7 @@ func (s *Server) handlePinDelete(w http.ResponseWriter, r *http.Request) {
 	s.audit.write(auditEntry{
 		Remote: r.RemoteAddr, Command: "pin delete", Path: scope, Result: "成功",
 	})
-	out := pinResult(s.deps.Config.Get())
+	out := pinResult(s.deps.Config.Get(), s.deps.ManagedKeys)
 	if note != "" {
 		out["note"] = note
 	}
@@ -668,19 +668,30 @@ func (s *Server) setPin(scope, model string) (string, error) {
 		note = "已写入补丁（" + config.PatchSectionAgents + "），只改这一项"
 	case strings.HasPrefix(scope, "client:"):
 		name := strings.TrimPrefix(scope, "client:")
-		if !hasAPIKey(cfg, name) {
-			return "", fmt.Errorf("虚拟 Key %q 不存在", name)
-		}
-		if model == "" {
-			if _, err := config.RemovePatch(overrides, config.PatchSectionKeys, "name", name); err != nil {
+		if hasAPIKey(cfg, name) {
+			if model == "" {
+				if _, err := config.RemovePatch(overrides, config.PatchSectionKeys, "name", name); err != nil {
+					return "", err
+				}
+			} else if err := config.SetPatch(overrides, config.PatchSectionKeys, "name", name,
+				map[string]any{"pin": model}); err != nil {
 				return "", err
 			}
-		} else if err := config.SetPatch(overrides, config.PatchSectionKeys, "name", name,
-			map[string]any{"pin": model}); err != nil {
+			note = "已写入补丁（" + config.PatchSectionKeys + "），只改这一项；" +
+				"配置文件里轮换虚拟 Key 仍然会生效"
+			break
+		}
+		// 托管 Key（看板/CLI 创建）的 pin 直接写 server.key_file，立即生效。
+		if s.deps.ManagedKeys == nil {
+			return "", fmt.Errorf("虚拟 Key %q 不存在", name)
+		}
+		if err := s.deps.ManagedKeys.SetPin(name, model); err != nil {
+			if errors.Is(err, identity.ErrManagedKeyNotFound) {
+				return "", fmt.Errorf("虚拟 Key %q 不存在", name)
+			}
 			return "", err
 		}
-		note = "已写入补丁（" + config.PatchSectionKeys + "），只改这一项；" +
-			"配置文件里轮换虚拟 Key 仍然会生效"
+		note = "已写入托管 Key（server.key_file），立即生效"
 	default:
 		return "", fmt.Errorf("scope 必须是 global / agent:<name> / client:<name>")
 	}
@@ -988,7 +999,7 @@ func (s *Server) handleKeyRevoke(w http.ResponseWriter, r *http.Request) {
 
 // --- 辅助 ---
 
-func pinsView(cfg *config.Config) map[string]any {
+func pinsView(cfg *config.Config, managed *identity.ManagedStore) map[string]any {
 	agents := map[string]string{}
 	for _, p := range cfg.Agents.Profiles {
 		if p.Pin != "" {
@@ -997,6 +1008,11 @@ func pinsView(cfg *config.Config) map[string]any {
 	}
 	clients := map[string]string{}
 	for _, k := range cfg.Server.APIKeys {
+		if k.Pin != "" {
+			clients[k.Name] = k.Pin
+		}
+	}
+	for _, k := range managed.List() {
 		if k.Pin != "" {
 			clients[k.Name] = k.Pin
 		}
@@ -1010,7 +1026,7 @@ func pinsView(cfg *config.Config) map[string]any {
 	}
 }
 
-func pinResult(cfg *config.Config) map[string]any { return pinsView(cfg) }
+func pinResult(cfg *config.Config, managed *identity.ManagedStore) map[string]any { return pinsView(cfg, managed) }
 
 // commitOverrides 串行写覆盖文件；apply=true 时触发热加载，失败回滚文件。
 func (s *Server) commitOverrides(overrides map[string]any, apply bool) error {

@@ -88,3 +88,41 @@ func TestAdminKeyLifecycle(t *testing.T) {
 		t.Errorf("审计日志缺少 Key 操作记录")
 	}
 }
+
+// 固定模型要支持管理端创建的托管 Key：pin 写进 server.key_file，立即生效。
+func TestAdminPinManagedKey(t *testing.T) {
+	h := newHarness(t)
+	rec := h.request(t, http.MethodPost, "/admin/keys", "admin-token", map[string]any{"name": "mac-opendesign"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("创建托管 Key 状态码 = %d：%s", rec.Code, rec.Body.String())
+	}
+	rec = h.request(t, http.MethodPut, "/admin/pin", "admin-token",
+		map[string]any{"scope": "client:mac-opendesign", "model": "deepseek/model-b"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("托管 Key pin 状态码 = %d：%s", rec.Code, rec.Body.String())
+	}
+	if got := h.managed.PinFor("mac-opendesign"); got != "deepseek/model-b" {
+		t.Errorf("托管 Key pin = %q，期望 deepseek/model-b", got)
+	}
+	rec = h.request(t, http.MethodGet, "/admin/pin", "admin-token", nil)
+	var pins struct {
+		Clients map[string]string `json:"clients"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &pins)
+	if pins.Clients["mac-opendesign"] != "deepseek/model-b" {
+		t.Errorf("pin 列表未显示托管 Key: %v", pins.Clients)
+	}
+	rec = h.request(t, http.MethodDelete, "/admin/pin?scope=client:mac-opendesign", "admin-token", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("取消 pin 状态码 = %d：%s", rec.Code, rec.Body.String())
+	}
+	if got := h.managed.PinFor("mac-opendesign"); got != "" {
+		t.Errorf("取消后托管 Key pin 仍为 %q", got)
+	}
+	// 不存在的 Key 仍然报错。
+	rec = h.request(t, http.MethodPut, "/admin/pin", "admin-token",
+		map[string]any{"scope": "client:no-such", "model": "deepseek/model-b"})
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("不存在 Key 的 pin 状态码 = %d，期望 400", rec.Code)
+	}
+}

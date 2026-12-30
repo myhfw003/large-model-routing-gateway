@@ -173,3 +173,36 @@ func TestKeyRingManagedCountsAsAvailable(t *testing.T) {
 		t.Fatalf("有托管 Key 时不应报错: %v", err)
 	}
 }
+
+func TestManagedStorePin(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "keys.json")
+	m, err := OpenManagedStore(path)
+	if err != nil {
+		t.Fatalf("OpenManagedStore: %v", err)
+	}
+	if _, err := m.Create("mac-opendesign", "", ""); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := m.SetPin("mac-opendesign", "opencode/deepseek-v4-pro-oc"); err != nil {
+		t.Fatalf("SetPin: %v", err)
+	}
+	if got := m.PinFor("mac-opendesign"); got != "opencode/deepseek-v4-pro-oc" {
+		t.Errorf("PinFor = %q", got)
+	}
+	m2, err := OpenManagedStore(path)
+	if err != nil {
+		t.Fatalf("重新打开: %v", err)
+	}
+	if got := m2.PinFor("mac-opendesign"); got != "opencode/deepseek-v4-pro-oc" {
+		t.Errorf("重启后 PinFor = %q", got)
+	}
+	if err := m2.SetPin("mac-opendesign", ""); err != nil {
+		t.Fatalf("清除 pin: %v", err)
+	}
+	if got := m2.PinFor("mac-opendesign"); got != "" {
+		t.Errorf("清除后 PinFor = %q", got)
+	}
+	if err := m2.SetPin("nope", "x"); !errors.Is(err, ErrManagedKeyNotFound) {
+		t.Errorf("不存在 Key 的 SetPin err = %v", err)
+	}
+}

@@ -70,6 +70,11 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 		}
 	}
 	clientPin := pinForClient(cfg, clientName(r))
+	if clientPin == "" {
+		if m := s.keyring().Managed(); m != nil {
+			clientPin = m.PinFor(clientName(r))
+		}
+	}
 
 	// 分时段调度：高峰期把可延迟请求入队，立即返回 202（§7.2）。
 	if dec := s.decideDefer(r, req, body, cfg); dec.deferIt {
