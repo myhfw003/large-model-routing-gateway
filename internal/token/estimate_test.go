@@ -2,6 +2,7 @@ package token
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/myhfw003/large-model-routing-gateway/internal/protocol/ir"
@@ -85,6 +86,28 @@ func TestEstimatePartToolResult(t *testing.T) {
 	want := len(p.Output)/4 + 8
 	if got := EstimatePart(p); got != want {
 		t.Errorf("EstimatePart = %d，期望 %d", got, want)
+	}
+}
+
+// tool_result 内嵌 base64 图片时按图片预算计，不能按 base64 原始字节/4。
+func TestEstimatePartToolResultWithImage(t *testing.T) {
+	big := strings.Repeat("A", 2<<20) // 2MB base64 图片，按旧口径会算成约 52 万 token
+	out := `[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + big +
+		`"}},{"type":"text","text":"abcd"}]`
+	got := EstimatePart(ir.Part{Kind: ir.PartToolResult, Output: json.RawMessage(out)})
+	// 8 + 1024 + EstimateText("abcd")=1
+	if want := 8 + 1024 + 1; got != want {
+		t.Errorf("EstimatePart = %d，期望 %d", got, want)
+	}
+	// OpenAI 风格的 image_url 块同样按图片预算。
+	out2 := `[{"type":"image_url","image_url":{"url":"data:image/png;base64,` + big + `"}}]`
+	if got := EstimatePart(ir.Part{Kind: ir.PartToolResult, Output: json.RawMessage(out2)}); got != 8+1024 {
+		t.Errorf("image_url 估算 = %d，期望 %d", got, 8+1024)
+	}
+	// 不含图片的块数组保持旧口径。
+	plain := `[{"type":"text","text":"abcd"}]`
+	if got, want := EstimatePart(ir.Part{Kind: ir.PartToolResult, Output: json.RawMessage(plain)}), len(plain)/4+8; got != want {
+		t.Errorf("无图 tool_result 估算 = %d，期望 %d", got, want)
 	}
 }
 
