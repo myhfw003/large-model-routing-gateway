@@ -200,7 +200,9 @@ cat <<EOF
 
 虚拟 Key（分发给客户端用）：
 
-$(grep -E '^(GATEWAY_API_KEY|GW_KEY_[A-Z0-9_]+)=' "${ENV_FILE}" | sed 's/^/  /')
+  尚未创建。启动后在 Web 看板（http://${LAN_IP}:10009）创建，或执行
+  llmgw key create <名称>（例如 llmgw key create laohu-mac），创建后立即生效。
+  不再使用环境变量里的默认客户端 Key。
 
 管理令牌（CLI 与看板登录用）：
 

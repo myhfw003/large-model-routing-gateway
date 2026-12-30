@@ -3,9 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"crypto/rand"
 	_ "embed"
-	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -29,7 +27,6 @@ type initOptions struct {
 	GeneratedAt     string
 	ServerAddr      string
 	AdminAddr       string
-	GatewayKeyEnv   string
 	DeepSeek        bool
 	MiniMax         bool
 	MiniMaxMode     string // subscription | payg
@@ -50,18 +47,6 @@ type initOptions struct {
 
 var namePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
 
-// genGatewayKey 生成随机虚拟 Key（16 字节，十六进制 32 位）。
-//
-// 与 install.sh 生成网关虚拟 Key 的做法一致：它是客户端访问网关用的凭据，
-// 不对应任何上游平台账号，自己随机一把最省事。
-func genGatewayKey() (string, error) {
-	buf := make([]byte, 16)
-	if _, err := rand.Read(buf); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(buf), nil
-}
-
 func cmdInit(args []string) error {
 	return runInit(args, os.Stdin, os.Stdout)
 }
@@ -72,7 +57,6 @@ func runInit(args []string, in io.Reader, out io.Writer) error {
 	outPath := fs.String("o", "configs/config.yaml", "生成的配置文件路径")
 	providerList := fs.String("provider", "", "启用哪些厂商，逗号分隔：deepseek,minimax,custom")
 	minimaxMode := fs.String("minimax-mode", "", "MiniMax 计费方式：subscription（订阅套餐，默认）或 payg（按量 Key）")
-	gatewayKeyEnv := fs.String("gateway-key-env", "GATEWAY_API_KEY", "网关虚拟 Key 的环境变量名")
 	serverAddr := fs.String("server-addr", "127.0.0.1:10007", "网关业务监听地址")
 	adminAddr := fs.String("admin-addr", "127.0.0.1:10008", "管理 API 监听地址（必须回环）")
 
@@ -146,7 +130,6 @@ func runInit(args []string, in io.Reader, out io.Writer) error {
 		GeneratedAt:     time.Now().Format("2006-01-02 15:04"),
 		ServerAddr:      strings.TrimSpace(*serverAddr),
 		AdminAddr:       strings.TrimSpace(*adminAddr),
-		GatewayKeyEnv:   strings.TrimSpace(*gatewayKeyEnv),
 		DeepSeek:        selected["deepseek"],
 		MiniMax:         selected["minimax"],
 		MiniMaxMode:     mode,
@@ -165,9 +148,6 @@ func runInit(args []string, in io.Reader, out io.Writer) error {
 
 	if opt.ServerAddr == "" {
 		return errors.New("--server-addr 不能为空")
-	}
-	if opt.GatewayKeyEnv == "" {
-		return errors.New("--gateway-key-env 不能为空")
 	}
 	if opt.Custom {
 		if interactive {
@@ -323,7 +303,7 @@ func printInitSummary(out io.Writer, opt *initOptions, cfg *config.Config, path 
 	fmt.Fprintf(out, "  模型池: %d 个（strong %d / light %d）\n", len(cfg.Models), strong, light)
 	fmt.Fprintf(out, "  兜底链: %s\n", strings.Join(opt.Fallback, " -> "))
 
-	envs := []struct{ name, desc string }{{opt.GatewayKeyEnv, "网关虚拟 Key"}, {"GW_ADMIN_TOKEN", "管理 API Token（可选，未设置时自动生成到 data/admin-token）"}}
+	envs := []struct{ name, desc string }{{"GW_ADMIN_TOKEN", "管理 API Token（可选，未设置时自动生成到 data/admin-token）"}}
 	if opt.DeepSeek {
 		envs = append(envs, struct{ name, desc string }{"DEEPSEEK_API_KEY", "DeepSeek 密钥"})
 	}
@@ -343,15 +323,6 @@ func printInitSummary(out io.Writer, opt *initOptions, cfg *config.Config, path 
 		if os.Getenv(e.name) != "" {
 			state = "已设置"
 		}
-		// 网关虚拟 Key 由网关自己生成并打印出来：它不是上游厂商的凭据，
-		// 不需要用户去任何平台注册。没有它服务起不来（server.allow_anonymous 默认 false），
-		// 让人自己编一个反而是多余的步骤。
-		if e.name == opt.GatewayKeyEnv && os.Getenv(e.name) == "" {
-			if key, err := genGatewayKey(); err == nil {
-				fmt.Fprintf(out, "  export %s=%s    # 已生成，直接用这串\n", e.name, key)
-				continue
-			}
-		}
 		fmt.Fprintf(out, "  export %s=<%s>    # %s\n", e.name, e.desc, state)
 	}
 
@@ -360,6 +331,9 @@ func printInitSummary(out io.Writer, opt *initOptions, cfg *config.Config, path 
 下一步:
   llmgw doctor -c %s
   llmgw serve  -c %s
+
+启动后在 Web 看板（默认 http://127.0.0.1:10009）创建虚拟 Key，
+或执行 llmgw key create <名称> 创建；创建后客户端即可接入，无需重启。
 
 Agent 接入地址:
   Claude Code / ccs（裸 origin，不要加 /v1）: %s

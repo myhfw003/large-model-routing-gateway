@@ -509,6 +509,9 @@ func watchSIGHUP(ctx context.Context, reload func() error) {
 func logStartup(cfg *config.Config, keys *identity.KeyRing, cfgPath string) {
 	log.Printf("llmgw %s 已加载配置 %s", version, cfgPath)
 	log.Printf("模型池: %d 个；虚拟 Key: %v", len(cfg.Models), keys.Names())
+	if keys.Empty() && !cfg.Server.AllowAnonymous {
+		log.Printf("提示: 尚未创建任何虚拟 Key，业务面请求会返回 401；请在 Web 看板（http://%s）或执行 llmgw key create 创建，创建后立即生效", cfg.UI.Addr)
+	}
 	log.Printf("路由模式: %s；兜底链: %v", cfg.Routing.Mode, cfg.Routing.Fallback)
 	if cfg.Scheduling.Enabled {
 		log.Printf("分时段调度: 已启用（并发 %d，队列上限 %d，轮询间隔 %s）；高峰期的 X-GW-Deferrable 请求返回 202 并在空闲时段执行",
@@ -598,11 +601,19 @@ func cmdDoctor(args []string) error {
 		} else if n := managed.ActiveCount(); n > 0 {
 			add("托管 Key", true, fmt.Sprintf("%s 中有 %d 把有效托管 Key", managed.Path(), n))
 		}
-		_, warnings, err := identity.NewKeyRingWithManaged(cfg, os.Getenv, managed)
+		kr, warnings, err := identity.NewKeyRingWithManaged(cfg, os.Getenv, managed)
 		if err != nil {
 			add("虚拟 Key", false, err.Error())
 		} else {
-			detail := "虚拟 Key 可用"
+			var detail string
+			switch {
+			case !kr.Empty():
+				detail = fmt.Sprintf("虚拟 Key 可用（%v）", kr.Names())
+			case cfg.Server.AllowAnonymous:
+				detail = "匿名模式（server.allow_anonymous=true，未创建任何虚拟 Key 也放行）"
+			default:
+				detail = "尚无虚拟 Key：可正常启动，业务请求会返回 401；请在看板或 llmgw key create 创建"
+			}
 			if len(warnings) > 0 {
 				detail += fmt.Sprintf("；%d 条告警: %v", len(warnings), warnings)
 			}

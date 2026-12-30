@@ -42,8 +42,9 @@ func NewKeyRing(cfg *config.Config, getenv func(string) string) (*KeyRing, []str
 
 // NewKeyRingWithManaged 在 NewKeyRing 基础上合并托管 Key。
 //
-// 某个 Key 的环境变量缺失只告警、不报错（可能是该 Agent 暂未接入）；
-// 但一个可用 Key 都没有且未显式允许匿名时返回错误，避免网关裸奔。
+// 某个 Key 的环境变量缺失只告警、不报错（可能是该 Agent 暂未接入）。
+// 没有任何可用 Key 时也返回空密钥环，不阻止启动；认证中间件会拒绝所有业务请求
+// （除非显式 allow_anonymous），等看板创建第一把 Key 后自动生效。
 func NewKeyRingWithManaged(cfg *config.Config, getenv func(string) string, managed *ManagedStore) (*KeyRing, []string, error) {
 	kr := &KeyRing{
 		keys:        make(map[string]keyEntry, len(cfg.Server.APIKeys)),
@@ -80,10 +81,8 @@ func NewKeyRingWithManaged(cfg *config.Config, getenv func(string) string, manag
 		}
 		kr.keys[secret] = entry
 	}
-	if len(kr.keys) == 0 && (managed == nil || managed.ActiveCount() == 0) && !cfg.Server.AllowAnonymous {
-		return nil, warnings, fmt.Errorf("没有可用的虚拟 Key（server.api_keys 引用的环境变量均未设置）；" +
-			"请设置至少一个，或显式配置 server.allow_anonymous: true")
-	}
+	// 没有任何可用虚拟 Key 也允许启动：业务面不会放行请求（认证一律 401），
+	// 等在看板或 CLI 创建第一把托管 Key 后立即可用。不再要求先配一把「自举 Key」。
 	return kr, warnings, nil
 }
 

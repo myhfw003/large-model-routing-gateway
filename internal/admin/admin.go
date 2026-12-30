@@ -38,8 +38,8 @@ type Deps struct {
 	Keys          *identity.KeyRing
 	// ManagedKeys 是看板/CLI 创建的托管虚拟 Key 存储；nil 表示托管 Key 未启用。
 	ManagedKeys *identity.ManagedStore
-	Quota         *quota.Manager
-	Usage         UsageQuerier
+	Quota       *quota.Manager
+	Usage       UsageQuerier
 	// Metrics 提供路由绕过计数；nil 表示指标未启用。
 	Metrics          *metrics.Metrics
 	DecisionsPath    string

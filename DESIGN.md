@@ -469,7 +469,9 @@ Agent 会发送它自己认定的模型名，网关**不能**返回 404。解析
 
 统一收口到一个虚拟 Key 校验器，输出 `ClientIdentity`。Agent 只持有网关虚拟 Key，厂商真实密钥永远不出网关。本机 Agent 场景建议默认监听 `127.0.0.1` 且仍要求虚拟 Key，避免局域网裸奔。
 
-**虚拟 Key 的两种来源（2026-12-30 新增）**：`server.api_keys` 继续引用环境变量（适合 systemd 注入与密钥轮换配置）；另外看板与 CLI 可以创建、撤销**托管 Key**，落盘在 `server.key_file`（默认 `data/virtual-keys.json`，权限 0600）。两者按名称合并，名称不得重复；托管 Key 明文存储——它是归因与限流凭据而非认证强度（§1.2），存哈希换不来实际安全收益，反而让看板无法再次展示。托管 Key 的增删即时生效（不需重启或热加载），撤销后同一进程内立刻认证失败；到期语义与 `expires_at` 一致。**每台主机/每个人一个 Key** 即得到按 `client` 维度的用量归属（`llmgw usage --group-by client`、看板「按 Key 用量」）。配置文件里的 Key 在看板只读，撤销需改配置。
+**虚拟 Key 的两种来源（2026-12-30 新增）**：默认只使用看板与 CLI 创建、撤销的**托管 Key**，落盘在 `server.key_file`（默认 `data/virtual-keys.json`，权限 0600）；`server.api_keys` 仍可从环境变量注入（保留给需要 systemd 注入的进阶场景，可选）。两者按名称合并，名称不得重复；托管 Key 明文存储——它是归因与限流凭据而非认证强度（§1.2），存哈希换不来实际安全收益，反而让看板无法再次展示。托管 Key 的增删即时生效（不需重启或热加载），撤销后同一进程内立刻认证失败；到期语义与 `expires_at` 一致。**每台主机/每个人一个 Key** 即得到按 `client` 维度的用量归属（`llmgw usage --group-by client`、看板「按 Key 用量」）。配置文件里的 Key 在看板只读，撤销需改配置。
+
+**零 Key 启动（2026-12-30）**：网关不再要求启动时至少有一把虚拟 Key，也不再生成/要求 `GATEWAY_API_KEY` 之类的默认自举 Key。没有任何可用 Key 时服务照常启动，业务面所有请求返回 401 并提示先创建 Key（`server.allow_anonymous: true` 时仍按匿名放行）；在看板或 `llmgw key create` 创建第一把 Key 后立即生效，无需重启。`llmgw init` 与 Debian 安装脚本不再生成默认客户端 Key，`llmgw doctor` 把「尚无虚拟 Key」列为正常提示而不是失败。
 
 ### 4.11 Agent 专有端点与字段保真
 
@@ -1032,13 +1034,10 @@ server:
   first_byte_timeout: 30s
   max_body_bytes: 10485760
   max_concurrent_streams: 64
-  api_keys:                  # 虚拟 Key，仅存哈希或引用环境变量；单 Key 也能多 Agent 并发
-    - { name: claude-code, env: GW_KEY_CLAUDE }
-    - { name: codex,       env: GW_KEY_CODEX }
-    - { name: workbuddy,   env: GW_KEY_WORKBUDDY }
-    - { name: generic,     env: GATEWAY_API_KEY }
-    # 可选 pin：该 Key 的请求固定到指定厂商模型（§5.7）
-    # - { name: batch, env: GW_KEY_BATCH, pin: "deepseek/deepseek-v4-pro" }
+  api_keys: []               # 虚拟 Key 默认在看板/CLI 创建（存入 server.key_file）
+  key_file: "data/virtual-keys.json"  # 托管 Key 落盘位置（JSON，0600）
+  # 可选：从环境变量注入时再写；可加 expires_at 到期轮换、pin 固定模型
+  # - { name: batch, env: GW_KEY_BATCH, pin: "deepseek/deepseek-v4-pro" }
 
 admin:                       # 管理面：CLI 与 loopback 管理 API，见 §10
   enabled: true

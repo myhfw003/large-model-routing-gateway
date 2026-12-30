@@ -64,7 +64,7 @@ sudo ./install.sh
 2. 把二进制装到 `/usr/bin/llmgw`，配置铺到 `/etc/llmgw/config.yaml`
    与 `/etc/llmgw/upstream.yaml`
 3. 生成密钥文件 `/etc/llmgw/llmgw.env`：所有 `change-me-` 占位值换成随机值，
-   包括网关虚拟 Key 与管理令牌，末尾打印出来
+   包括管理令牌；虚拟 Key 改为启动后在看板或 `llmgw key create` 创建
 4. 装 systemd 单元与更新脚本，`enable --now llmgw`
 
 ### 安装脚本的其它用法
@@ -111,7 +111,7 @@ sudo ./install.sh /tmp/llmgw
 
 ## 2. 填上游密钥
 
-脚本生成的是随机虚拟 Key，**上游厂商密钥是空的**，要去注册后填：
+脚本生成的是管理令牌与上游厂商占位符，**上游厂商密钥是空的**，要去注册后填：
 
 ```bash
 sudo nano /etc/llmgw/llmgw.env
@@ -145,7 +145,7 @@ Anthropic Messages 协议，`base_url` 填裸 origin，不要加 `/v1`：
 
 ```bash
 export ANTHROPIC_BASE_URL=http://192.168.1.50:10007
-export ANTHROPIC_AUTH_TOKEN=<虚拟 Key>       # 上面 GATEWAY_API_KEY 的值
+export ANTHROPIC_AUTH_TOKEN=<虚拟 Key>       # 看板或 llmgw key create 创建的 Key
 export ANTHROPIC_MODEL=auto
 export ANTHROPIC_DEFAULT_SONNET_MODEL=auto
 export ANTHROPIC_DEFAULT_OPUS_MODEL=auto
@@ -173,7 +173,7 @@ model_provider = "gateway"
 [model_providers.gateway]
 name = "llmgw"
 base_url = "http://192.168.1.50:10007/v1"
-env_key = "GATEWAY_API_KEY"
+env_key = "LLMGW_API_KEY"      # 环境变量名，值填看板/CLI 创建的虚拟 Key
 wire_api = "responses"
 ```
 
@@ -288,7 +288,7 @@ GitHub 目前没有发布发行版（`/releases` 返回空列表），所以在 
 ## 8. 安全边界
 
 - 网关不做 TLS，局域网内是明文 HTTP。**不要**做端口转发到公网。
-- 虚拟 Key 一人一把，泄露了就在 `server.api_keys` 里换掉；管理令牌同样。
+- 虚拟 Key 一人一把，泄露了在看板撤销并重建；管理令牌同样。
 - 管理面 10008 与指标 9090 只绑回环，不要改配置暴露出去。
 - 局域网之外要用，走 SSH 隧道或 WireGuard。
 

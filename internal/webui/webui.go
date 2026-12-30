@@ -55,15 +55,15 @@ type UsageQuerier interface {
 
 // Deps 是看板的依赖。
 type Deps struct {
-	Config  *config.Store
-	Usage   UsageQuerier
-	Quota   *quota.Manager
-	Health  *health.Registry
-	Token   string // 管理令牌，登录时校验
+	Config *config.Store
+	Usage  UsageQuerier
+	Quota  *quota.Manager
+	Health *health.Registry
+	Token  string // 管理令牌，登录时校验
 	// ManagedKeys 是看板创建/撤销的托管虚拟 Key 存储；nil 表示只读展示配置里的 Key。
 	ManagedKeys *identity.ManagedStore
 	Version     string
-	Addr    string
+	Addr        string
 	// SessionTTL 是登录会话有效期。
 	SessionTTL time.Duration
 	// SessionFile 是会话表落盘路径。非空时登录状态跨重启保留，

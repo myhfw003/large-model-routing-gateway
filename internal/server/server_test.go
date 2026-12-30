@@ -412,3 +412,33 @@ func TestChatStreamIdleTimeout(t *testing.T) {
 		t.Errorf("应提示客户端长时间未读取，body=%s", rec.Body.String())
 	}
 }
+
+// 零 Key 启动：网关能起来，业务面一律 401 并提示去创建 Key；显式匿名才放行。
+func TestZeroKeyStartup(t *testing.T) {
+	cfg := testConfig("http://127.0.0.1:1")
+	cfg.Server.APIKeys = nil
+	srv, _, _ := newServer(t, cfg)
+
+	rec := postChat(t, srv.Handler(), basicBody, "", nil)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("零 Key 时状态码 = %d，期望 401", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "尚未创建任何虚拟 Key") {
+		t.Errorf("错误信息应提示先创建 Key，实际: %s", rec.Body.String())
+	}
+	rec = postChat(t, srv.Handler(), basicBody, "sk-anything", nil)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("零 Key 时带任意 Key 状态码 = %d，期望 401", rec.Code)
+	}
+
+	anonCfg := testConfig("http://127.0.0.1:1")
+	anonCfg.Server.APIKeys = nil
+	anonCfg.Server.AllowAnonymous = true
+	anon, _, _ := newServer(t, anonCfg)
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	rec2 := httptest.NewRecorder()
+	anon.Handler().ServeHTTP(rec2, req)
+	if rec2.Code == http.StatusUnauthorized {
+		t.Errorf("allow_anonymous=true 且零 Key 时不应 401（实际 %d）", rec2.Code)
+	}
+}

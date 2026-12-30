@@ -78,15 +78,19 @@ func TestKeyRingMissingEnvIsWarning(t *testing.T) {
 	}
 }
 
-func TestKeyRingRefusesToStartWithoutKeys(t *testing.T) {
+func TestKeyRingAllowsEmptyStartup(t *testing.T) {
 	cfg := testConfig([]config.APIKey{{Name: "generic", Env: "GATEWAY_API_KEY"}}, false)
 
-	_, _, err := NewKeyRing(cfg, envFrom(nil))
-	if err == nil {
-		t.Fatal("没有任何可用 Key 且未允许匿名时应当报错")
+	// 没有任何可用 Key 也能构造：网关照常启动，业务面由认证中间件拒绝。
+	kr, _, err := NewKeyRing(cfg, envFrom(nil))
+	if err != nil {
+		t.Fatalf("空密钥环不应阻止启动: %v", err)
 	}
-	if !strings.Contains(err.Error(), "allow_anonymous") {
-		t.Errorf("错误信息应提示 allow_anonymous，实际: %v", err)
+	if !kr.Empty() {
+		t.Error("没有任何可用 Key 时 Empty() 应为 true")
+	}
+	if _, ok := kr.Lookup("anything"); ok {
+		t.Error("空密钥环不应命中任何 Key")
 	}
 }
 

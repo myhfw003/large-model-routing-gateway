@@ -48,9 +48,14 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 		cfg := s.cfg.Get()
 
 		keys := s.keyring()
-		// 匿名模式：没有配置任何可用 Key 且显式允许时放行。
+		// 没有任何可用 Key：显式允许匿名时才放行；否则一律拒绝，提示先创建 Key。
+		// 不能再按「空密钥环=匿名模式」放行——网关允许零 Key 启动后，那样会让业务面裸奔。
 		if keys.Empty() {
-			next.ServeHTTP(w, r)
+			if cfg.Server.AllowAnonymous {
+				next.ServeHTTP(w, r)
+				return
+			}
+			writeAuthError(w, protocolForPath(r.URL.Path), "网关尚未创建任何虚拟 Key，请先在看板或执行 llmgw key create 创建")
 			return
 		}
 
