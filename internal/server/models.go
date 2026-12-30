@@ -100,3 +100,17 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		"upstreams": s.health.Snapshot(),
 	})
 }
+
+// handleReadyz 返回就绪状态：配置已加载，且所有需要官方余量同步的套餐
+// 都有未过期的快照。未就绪返回 503，供负载均衡/监控探活使用。
+func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	ready, issues := s.quota.Readiness(r.Context())
+	body := map[string]any{"status": "ready"}
+	if !ready {
+		body["status"] = "not_ready"
+		body["issues"] = issues
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}
+	_ = json.NewEncoder(w).Encode(body)
+}

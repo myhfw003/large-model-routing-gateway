@@ -66,6 +66,9 @@ type Config struct {
 	Scheduling SchedulingConfig `yaml:"scheduling"`
 	Telemetry  TelemetryConfig  `yaml:"telemetry"`
 	Context    ContextConfig    `yaml:"context"`
+	// Alerts 是轻量告警：额度低、额度耗尽、预算超限时向 webhook 发 JSON。
+	// webhook_url 为空表示不启用。
+	Alerts AlertsConfig `yaml:"alerts"`
 
 	// skipPoolValidation 为 true 时跳过依赖模型池的校验。
 	// 模型可能定义在上游配置文件里，单独校验主配置时这些检查没有意义；
@@ -87,6 +90,14 @@ type ServerConfig struct {
 	MaxConcurrentStreams int      `yaml:"max_concurrent_streams"`
 	AllowAnonymous       bool     `yaml:"allow_anonymous"`
 	APIKeys              []APIKey `yaml:"api_keys"`
+	// ShutdownTimeout 是收到 SIGTERM 后等待在途请求（含长 SSE）结束的上限，默认 60s。
+	ShutdownTimeout Duration `yaml:"shutdown_timeout"`
+	// AuthFailLimit 是同一客户端 IP 在 AuthFailWindow 内认证失败次数的上限，
+	// 超过后暂时返回 429；省略默认 20，设为 -1 关闭。看门狗式限流，
+	// 防止虚拟 Key 被暴力枚举。
+	AuthFailLimit int `yaml:"auth_fail_limit"`
+	// AuthFailWindow 是认证失败计数的滑动窗口，默认 1m。
+	AuthFailWindow Duration `yaml:"auth_fail_window"`
 }
 
 // APIKey 是一个虚拟 Key 的声明。密钥本身只从环境变量读取，不落配置文件。
@@ -94,6 +105,17 @@ type APIKey struct {
 	Name string `yaml:"name"`
 	Env  string `yaml:"env"`
 	Pin  string `yaml:"pin"` // 可选：该 Key 的请求固定到 provider/model（§5.7）
+	// ExpiresAt 可选：到期时间（RFC3339 或 2006-01-02，按本地时区零点）。
+	// 过期的虚拟 Key 启动/热加载时不再加载（告警提示），用于轮换。
+	ExpiresAt string `yaml:"expires_at,omitempty"`
+}
+
+// AlertsConfig 是 webhook 告警参数。
+type AlertsConfig struct {
+	WebhookURL  string   `yaml:"webhook_url"`
+	MinInterval Duration `yaml:"min_interval"`  // 同一事件的最小重复间隔，默认 5m
+	QuotaLowPct float64  `yaml:"quota_low_pct"` // 套餐窗口剩余低于该百分比告警，默认 20
+	Timeout     Duration `yaml:"timeout"`       // 单次 webhook 超时，默认 5s
 }
 
 // AdminConfig 是管理面的监听与持久化参数（§10）。
@@ -502,11 +524,34 @@ type RoutingConfig struct {
 	// QuotaPressure 是额度压力降档：套餐窗口剩余低于阈值时，复杂任务也优先走
 	// light 档，避免强模型把窗口烧光（参考 magpie 的 pace 思路）。
 	QuotaPressure QuotaPressureConfig `yaml:"quota_pressure"`
+	// Retry 是最后候选短暂重试的参数（参考 magpie 的失败重试）。
+	Retry RetryConfig `yaml:"retry"`
 	// Renewal 是「快续期的套餐优先消耗」（参考 magpie 的 smart 配方）：
 	// 多个订阅模型同一档位、同一优先级时，窗口快到点（剩余额度过期作废）的套餐加分，
 	// 让快到期的额度先用掉。只作用于订阅模型，是 utility 的附加分（不是硬排序），
 	// 不绕过任何硬过滤；重置时间未知或窗口剩余为 0 时不加分。
 	Renewal RenewalConfig `yaml:"renewal"`
+}
+
+// RetryConfig 是最后候选的短暂重试参数。
+type RetryConfig struct {
+	// SameModelRetries 是最后一个候选遇到瞬时错误后，对同一模型额外重试的次数；
+	// 省略默认 1，0 表示不重试。
+	SameModelRetries *int     `yaml:"same_model_retries,omitempty"`
+	BaseBackoff      Duration `yaml:"base_backoff"` // 无 Retry-After 时的初始等待，默认 500ms
+	MaxWait          Duration `yaml:"max_wait"`     // 单次最多等多久，默认 8s（Retry-After 超过它就不重试）
+	Jitter           float64  `yaml:"jitter"`       // 0~1 的随机抖动比例，默认 0.2
+}
+
+// EffectiveSameModelRetries 返回实际生效的同模型重试次数。
+func (r RetryConfig) EffectiveSameModelRetries() int {
+	if r.SameModelRetries == nil {
+		return 1
+	}
+	if *r.SameModelRetries < 0 {
+		return 0
+	}
+	return *r.SameModelRetries
 }
 
 // RenewalConfig 是快续期优先的参数。
@@ -610,8 +655,10 @@ type ScoreWeights struct {
 
 // CacheConfig 是缓存参数。
 type CacheConfig struct {
-	L1Exact      L1Config `yaml:"l1_exact"`
-	L2Semantic   L2Config `yaml:"l2_semantic"`
+	L1Exact L1Config `yaml:"l1_exact"`
+	// L2Semantic 是遗留字段：语义缓存尚未实现，保留解析以兼容旧配置；
+	// enabled=true 会被校验拒绝，新配置不要写。
+	L2Semantic   L2Config `yaml:"l2_semantic,omitempty"`
 	StablePrefix bool     `yaml:"stable_prefix"`
 }
 
@@ -770,4 +817,19 @@ func (c *Config) ModelByRef(provider, id string) (ModelConfig, bool) {
 		}
 	}
 	return ModelConfig{}, false
+}
+
+// ParseKeyExpiry 解析虚拟 Key 的到期时间。支持 RFC3339 或 2006-01-02
+// （纯日期按本地时区当天 00:00 计，即当天起失效）。
+func ParseKeyExpiry(s string) (time.Time, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{time.RFC3339, "2006-01-02"} {
+		if t, err := time.ParseInLocation(layout, s, time.Local); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
 }

@@ -2,6 +2,7 @@ package server
 
 import (
 	"fmt"
+	"github.com/myhfw003/large-model-routing-gateway/internal/alert"
 	"time"
 
 	"github.com/myhfw003/large-model-routing-gateway/internal/config"
@@ -88,7 +89,15 @@ func (s *Server) modelBudgetAllowed(m config.ModelConfig, estTokens int, now tim
 		}
 		res := s.limiter.CheckModelBudget(ref, lim, int64(estTokens), now)
 		if !res.Allowed {
-			return false, fmt.Sprintf("模型 %s（规则 %s）%s", m.ID, r.Model, budgetDenyReason(res, lim))
+			reason := fmt.Sprintf("模型 %s（规则 %s）%s", m.ID, r.Model, budgetDenyReason(res, lim))
+			s.notifyAlert(alert.Event{
+				Event:    "model_budget_denied",
+				Severity: "warning",
+				Message:  reason,
+				Model:    m.ID,
+				Data:     map[string]any{"provider": m.Provider, "rule": r.Model},
+			})
+			return false, reason
 		}
 	}
 	return true, ""

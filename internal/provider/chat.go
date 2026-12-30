@@ -361,6 +361,10 @@ func (r *Registry) post(ctx context.Context, up *Upstream, req *ir.Request, stre
 	if up.SessionHeader != "" && req.SessionID != "" {
 		httpReq.Header.Set(up.SessionHeader, req.SessionID)
 	}
+	// 把网关请求 ID 透传给上游，方便双方日志对账排查。
+	if req.RequestID != "" {
+		httpReq.Header.Set("X-Request-Id", req.RequestID)
+	}
 	httpReq.Header.Set("Accept", "text/event-stream, application/json")
 	// 注意：X-GW-* 是网关控制头，绝不转发上游（§5.7）。
 

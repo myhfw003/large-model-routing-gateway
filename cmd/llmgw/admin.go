@@ -231,7 +231,7 @@ func printBypass(b struct {
 
 func cmdConfig(args []string) error {
 	if len(args) == 0 {
-		return &exitError{Code: 1, Msg: "用法: llmgw config get|set|unset|reload|diff|split"}
+		return &exitError{Code: 1, Msg: "用法: llmgw config get|set|unset|reload|diff|history|restore|split"}
 	}
 	// split 是纯本地的文件操作，不经过管理 API。
 	if args[0] == "split" {
@@ -316,6 +316,60 @@ func cmdConfig(args []string) error {
 			return err
 		}
 		fmt.Println("配置已重新加载")
+		return nil
+	case "history":
+		if id := argOr(args, 1); id != "" {
+			data, err := c.do(http.MethodGet, "/admin/config/history/"+url.PathEscape(id), nil)
+			if err != nil {
+				return err
+			}
+			if hasFlag(args, "--json") {
+				return printJSON(data)
+			}
+			var resp struct {
+				ID      string `json:"id"`
+				Content string `json:"content"`
+			}
+			if err := json.Unmarshal(data, &resp); err != nil {
+				return &exitError{Code: 1, Msg: err.Error()}
+			}
+			fmt.Print(resp.Content)
+			return nil
+		}
+		data, err := c.do(http.MethodGet, "/admin/config/history", nil)
+		if err != nil {
+			return err
+		}
+		if hasFlag(args, "--json") {
+			return printJSON(data)
+		}
+		var resp struct {
+			History []struct {
+				ID   string `json:"id"`
+				Time string `json:"time"`
+				Size int64  `json:"size"`
+			} `json:"history"`
+		}
+		if err := json.Unmarshal(data, &resp); err != nil {
+			return &exitError{Code: 1, Msg: err.Error()}
+		}
+		if len(resp.History) == 0 {
+			fmt.Println("暂无覆盖历史")
+			return nil
+		}
+		for _, h := range resp.History {
+			fmt.Printf("%s  %s  %d bytes\n", h.ID, h.Time, h.Size)
+		}
+		return nil
+	case "restore":
+		id := argOr(args, 1)
+		if id == "" {
+			return &exitError{Code: 1, Msg: "用法: llmgw config restore <历史快照ID>（先用 config history 查看）"}
+		}
+		if _, err := c.do(http.MethodPost, "/admin/config/restore", map[string]any{"id": id}); err != nil {
+			return err
+		}
+		fmt.Printf("已恢复覆盖配置 %s 并热加载\n", id)
 		return nil
 	case "diff":
 		data, err := c.do(http.MethodGet, "/admin/config/diff", nil)

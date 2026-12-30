@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"math/rand"
 	"time"
 
 	"github.com/myhfw003/large-model-routing-gateway/internal/config"
@@ -23,25 +24,50 @@ func (s *Server) noteAttemptFailure(ctx context.Context, m config.ModelConfig, e
 	s.healthFailure(m.ID)
 }
 
-// sameModelRetryMaxWait 是最后候选短暂重试愿意等待的上限（参考 magpie 的最长暂停 8 秒）。
+// sameModelRetryMaxWait 是未配置 routing.retry.max_wait 时的默认等待上限
+// （参考 magpie 的最长暂停 8 秒）。
 const sameModelRetryMaxWait = 8 * time.Second
 
-// sameModelRetryDelay 判断最后一次尝试失败后要不要等一会儿再试同一模型。
+// sameModelRetryDelay 判断第 attempt 次（从 0 开始）同模型重试前要不要等一会儿。
 //
-// 只对瞬时错误（429 限流、5xx、408、网络错误）重试一次：额度耗尽、上下文超长、
+// 只对瞬时错误（429 限流、5xx、408、网络错误）重试：额度耗尽、上下文超长、
 // 请求类 4xx 重试没有意义。有 Retry-After 就按它等，超过上限则不重试，
-// 直接返回错误让客户端退避。
-func sameModelRetryDelay(err error) (time.Duration, bool) {
+// 直接返回错误让客户端退避；否则按 base_backoff 指数退避并加随机抖动。
+func sameModelRetryDelay(err error, rc config.RetryConfig, attempt int) (time.Duration, bool) {
 	if err == nil || !provider.IsRetryable(err) || provider.IsQuotaExhausted(err) ||
 		provider.IsContextOverflow(err) || provider.IsClientError(err) {
 		return 0, false
 	}
-	wait := 500 * time.Millisecond
+	maxWait := rc.MaxWait.Std()
+	if maxWait <= 0 {
+		maxWait = sameModelRetryMaxWait
+	}
 	if ra := provider.RetryAfter(err); ra > 0 {
-		if ra > sameModelRetryMaxWait {
+		if ra > maxWait {
 			return 0, false
 		}
-		wait = ra
+		return ra, true
+	}
+	base := rc.BaseBackoff.Std()
+	if base <= 0 {
+		base = 500 * time.Millisecond
+	}
+	wait := base
+	for i := 0; i < attempt && wait < maxWait; i++ {
+		wait *= 2
+	}
+	if wait > maxWait {
+		wait = maxWait
+	}
+	if j := rc.Jitter; j > 0 {
+		if j > 1 {
+			j = 1
+		}
+		// 在 [1-j, 1+j] 内随机抖动，避免多个客户端同时重试形成尖峰。
+		wait = time.Duration(float64(wait) * (1 + j*(rand.Float64()*2-1)))
+	}
+	if wait < 0 {
+		wait = 0
 	}
 	return wait, true
 }

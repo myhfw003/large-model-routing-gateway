@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"time"
 
@@ -53,18 +54,38 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 			return
 		}
 
+		protocol := protocolForPath(r.URL.Path)
+		ip := clientIP(r)
+		now := time.Now()
+		limit := cfg.Server.AuthFailLimit
+		window := cfg.Server.AuthFailWindow.Std()
+		if ok, wait := s.authFails.allow(ip, limit, window, now); !ok {
+			secs := int(wait.Seconds())
+			if secs < 1 {
+				secs = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			writeErrorFor(w, protocol, http.StatusTooManyRequests, "rate_limit_exceeded",
+				"认证失败次数过多，请稍后再试", "rate_limit_exceeded")
+			return
+		}
+		failAuth := func(msg string) {
+			s.authFails.fail(ip, window, now)
+			writeAuthError(w, protocol, msg)
+		}
+
 		found := identity.ExtractKeys(cfg.Agents.AuthHeaders, r.Header.Get)
 		secret, present, conflict := identity.PrimaryKey(cfg.Agents.AuthHeaders, found)
-		protocol := protocolForPath(r.URL.Path)
 		if !present || conflict {
-			writeAuthError(w, protocol, "缺少认证信息或认证头冲突")
+			failAuth("缺少认证信息或认证头冲突")
 			return
 		}
 		client, ok := keys.Lookup(secret)
 		if !ok {
-			writeAuthError(w, protocol, "虚拟 Key 无效")
+			failAuth("虚拟 Key 无效")
 			return
 		}
+		s.authFails.succeed(ip)
 		ctx := context.WithValue(r.Context(), ctxClient, client)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})

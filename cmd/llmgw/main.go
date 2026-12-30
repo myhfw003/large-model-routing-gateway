@@ -110,7 +110,7 @@ func usage() {
   llmgw version                          版本信息
 
 管理命令（经 loopback 管理 API）:
-  status · config get|set|unset|reload|diff · model list|show|enable|disable|pin|unpin|pins
+  status · config get|set|unset|reload|diff|history|restore · model list|show|enable|disable|pin|unpin|pins
   quota status|set|cooldown clear · agent list|snippet · decision tail|replay · key list
   payg on|off|status        临时放行按量模型（MiniMax 额度用尽时用 DeepSeek 顶上）
   usage [--since 24h] [--group-by model] [--json]   按模型/厂商/客户端/Agent/会话(session) 汇总用量
@@ -268,6 +268,9 @@ func cmdServe(args []string) error {
 		srv.SeedBudgets(seed(limit.DayStart(now)), seed(limit.WeekStart(now)), now)
 	}
 
+	// 额度低/耗尽后台告警检查（alerts.webhook_url 未配置时不发请求）。
+	go srv.RunAlerts(ctx)
+
 	// reload 是所有热加载路径的唯一入口：基线 ⊕ 上游 ⊕ overrides → 校验 → 原子替换。
 	reload := func() error {
 		next, err := config.LoadLayeredMulti([]string{*cfgPath}, *upstreamPaths, store.Get().Admin.OverridesFile)
@@ -396,6 +399,7 @@ func cmdServe(args []string) error {
 	// 延迟任务 worker 可能正在执行任务，它还要写用量明细与决策日志，
 	// 这些依赖在函数返回后的 defer 里才关闭，必须等它收尾。
 	srv.WaitDeferred(10 * time.Second)
+	srv.WaitAlerts(2 * time.Second)
 	return err
 }
 

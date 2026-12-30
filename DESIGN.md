@@ -1950,3 +1950,36 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 - Router One 编程工具接入：https://router.one/use-cases/ai-coding-tools
 - DeepSeek 模型与定价：https://api-docs.deepseek.com
 - MiniMax 开放平台定价 / Token Plan：https://platform.minimaxi.com
+
+## 18. 生产化补强（P0/P1，2026-12-30）
+
+按 2026-12-30 生产就绪审查的 P0/P1 清单补齐，均为可独立开关、默认兼容旧配置的增量：
+
+- **优雅关停**：`server.shutdown_timeout`（默认 60s）控制 SIGTERM 后等待在途与长 SSE
+  请求的上限；`/readyz` 检查配置已加载且所有 `sync.enabled` 套餐都有未过期快照，
+  未就绪返回 503（`/healthz` 保持存活语义不变）。
+- **配置变更历史与回滚**：每次 `overrides.yaml` 成功变更后快照到
+  `<overrides 目录>/config-history/`（保留最近 100 份，同内容去重）。管理 API
+  `GET /admin/config/history`、`GET /admin/config/history/{id}`、
+  `POST /admin/config/restore`；CLI `llmgw config history [id]`、`llmgw config restore <id>`。
+  恢复走完整校验与热加载，校验失败自动回滚。
+- **Webhook 告警**：`alerts`（`webhook_url/min_interval/quota_low_pct/timeout`）。
+  触发：套餐额度耗尽（上游拒绝或快照归零）、后台每 30s 检查的套餐低余量、
+  Agent 日/周预算拒绝、按模型预算拦截。异步 POST JSON，带 `event/message/text/time`
+  与 `plan/model/client/agent/data`，同 key 在 `min_interval` 内去重。
+- **虚拟 Key 轮换**：`server.api_keys[].expires_at`（RFC3339 或 `YYYY-MM-DD`）到期后
+  该 Key 立即失效（无需重启），加载时对已过期 Key 告警提示。
+- **认证失败限流**：`server.auth_fail_limit`（默认 20，-1 关闭）与 `auth_fail_window`
+  （默认 1m）按客户端 IP 计数，超过返回 429 + Retry-After；回环反代（Caddy）场景取
+  `X-Forwarded-For` 最右项，非回环来源不信任该头。认证成功清零该 IP 计数。
+- **可配置重试**：`routing.retry`（`same_model_retries/base_backoff/max_wait/jitter`），
+  替代原先固定 500ms 单次重试；有 Retry-After 时按它等待并受 `max_wait` 上限约束。
+- **请求 ID 透传**：网关的 `X-Request-Id` 随上游请求转发，便于双方日志对账。
+- **清理死配置**：`cache.l2_semantic` 保留解析兼容旧配置，但 `enabled: true` 会被校验
+  明确拒绝，避免以为启用了语义缓存实际没有。
+- **备份与保留**：`scripts/backup.sh` + `deploy/debian/llmgw-backup.{service,timer}`
+  每日 04:30 备份配置、密钥环境文件、覆盖历史与 SQLite 在线备份的 usage.db，保留 14 天；
+  云端已设置 `usage_retention: 720h` 与显式日志轮转策略。
+
+仍未纳入（P1/P2 后续）：OpenTelemetry 追踪与结构化日志分级、内容安全/PII 护栏、
+完整的虚拟 Key CRUD（当前仍是配置文件 + 环境变量）、金丝雀/加权分流配方、容器镜像与 SBOM。

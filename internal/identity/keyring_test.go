@@ -3,6 +3,7 @@ package identity
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/myhfw003/large-model-routing-gateway/internal/config"
 )
@@ -175,5 +176,29 @@ func TestExtractKeysAndPrimary(t *testing.T) {
 					secret, present, conflict, tc.wantSecret, tc.wantPresent, tc.wantConfl)
 			}
 		})
+	}
+}
+
+func TestKeyRingSkipsExpiredAndRejectsAfterExpiry(t *testing.T) {
+	cfg := &config.Config{Server: config.ServerConfig{APIKeys: []config.APIKey{
+		{Name: "old", Env: "K_OLD", ExpiresAt: "2020-01-01"},
+		{Name: "soon", Env: "K_SOON", ExpiresAt: time.Now().Add(time.Second).Format(time.RFC3339)},
+	}}}
+	kr, warnings, err := NewKeyRing(cfg, envFrom(map[string]string{"K_OLD": "sk-old", "K_SOON": "sk-soon"}))
+	if err != nil {
+		t.Fatalf("NewKeyRing: %v", err)
+	}
+	if len(warnings) == 0 {
+		t.Error("过期 Key 应产生告警")
+	}
+	if _, ok := kr.Lookup("sk-old"); ok {
+		t.Error("已过期的 Key 不应可用")
+	}
+	if _, ok := kr.Lookup("sk-soon"); !ok {
+		t.Error("未到期的 Key 应可用")
+	}
+	time.Sleep(1100 * time.Millisecond)
+	if _, ok := kr.Lookup("sk-soon"); ok {
+		t.Error("运行中到期的 Key 应立即失效")
 	}
 }

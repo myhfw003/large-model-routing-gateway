@@ -13,6 +13,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/myhfw003/large-model-routing-gateway/internal/agent"
+	"github.com/myhfw003/large-model-routing-gateway/internal/alert"
 	"github.com/myhfw003/large-model-routing-gateway/internal/cache"
 	"github.com/myhfw003/large-model-routing-gateway/internal/config"
 	"github.com/myhfw003/large-model-routing-gateway/internal/health"
@@ -79,6 +80,10 @@ type Server struct {
 	intentCache intentCache
 	// pauseSchedules 缓存解析好的模型暂停时段（key 是 pause_hours 表达式）。
 	pauseSchedules sync.Map
+	// alerts 是 webhook 告警器（alerts.webhook_url 为空时不发送）。
+	alerts *alert.Notifier
+	// authFails 按 IP 限制认证失败频率，防虚拟 Key 暴力枚举。
+	authFails *authFailLimiter
 
 	shadowStats    shadowCounters
 	shadowInflight atomic.Int64
@@ -117,6 +122,13 @@ func New(d Deps) (*Server, error) {
 	}
 	s.keys.Store(d.Keys)
 	s.agents.Store(agent.New(d.Config.Get()))
+	s.authFails = newAuthFailLimiter()
+	s.alerts = alert.New(func() config.AlertsConfig {
+		if d.Config == nil || d.Config.Get() == nil {
+			return config.AlertsConfig{}
+		}
+		return d.Config.Get().Alerts
+	})
 	s.handler = s.routes()
 	return s, nil
 }
@@ -156,6 +168,7 @@ func (s *Server) routes() http.Handler {
 	r.Use(withRequestID)
 
 	r.Get("/healthz", s.handleHealthz)
+	r.Get("/readyz", s.handleReadyz)
 	r.Head("/api/hello", func(w http.ResponseWriter, _ *http.Request) {
 		// Claude Code 的连接预热探测：不参与认证与限流（§4.2）。
 		w.WriteHeader(http.StatusOK)
@@ -197,7 +210,12 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 
 	select {
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		// 等待在途请求（含长 SSE）结束的上限来自配置；热加载后的值也生效。
+		wait := 60 * time.Second
+		if cur := s.cfg.Get(); cur != nil && cur.Server.ShutdownTimeout.Std() > 0 {
+			wait = cur.Server.ShutdownTimeout.Std()
+		}
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), wait)
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			return err

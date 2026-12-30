@@ -119,6 +119,42 @@ func (c *Config) Validate() error {
 	if c.Admin.MaxBodyBytes <= 0 {
 		add("admin.max_body_bytes 必须大于 0")
 	}
+	if c.Server.ShutdownTimeout.Std() < 0 {
+		add("server.shutdown_timeout 不能为负")
+	}
+	if c.Server.AuthFailLimit < -1 {
+		add("server.auth_fail_limit 必须大于等于 0（-1 表示关闭）")
+	}
+	if c.Server.AuthFailWindow.Std() < 0 {
+		add("server.auth_fail_window 不能为负")
+	}
+	for i, k := range c.Server.APIKeys {
+		if strings.TrimSpace(k.ExpiresAt) == "" {
+			continue
+		}
+		if _, ok := ParseKeyExpiry(k.ExpiresAt); !ok {
+			add("server.api_keys[%d]（name=%q）: expires_at 必须是 RFC3339 或 2006-01-02 格式，当前为 %q",
+				i, k.Name, k.ExpiresAt)
+		}
+	}
+	if strings.TrimSpace(c.Alerts.WebhookURL) != "" {
+		u, err := url.Parse(c.Alerts.WebhookURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			add("alerts.webhook_url 必须是 http(s) 地址，当前为 %q", c.Alerts.WebhookURL)
+		}
+		if c.Alerts.MinInterval.Std() < 0 {
+			add("alerts.min_interval 不能为负")
+		}
+		if c.Alerts.QuotaLowPct < 0 || c.Alerts.QuotaLowPct > 100 {
+			add("alerts.quota_low_pct 必须在 0 到 100 之间")
+		}
+		if c.Alerts.Timeout.Std() < 0 {
+			add("alerts.timeout 不能为负")
+		}
+	}
+	if c.Cache.L2Semantic.Enabled {
+		add("cache.l2_semantic 尚未实现，不能启用；请删除该段或设为 enabled: false")
+	}
 	if strings.TrimSpace(c.Admin.OverridesFile) == "" {
 		add("admin.overrides_file 不能为空")
 	}
@@ -268,6 +304,20 @@ func (c *Config) Validate() error {
 	}
 	if c.Routing.Renewal.WindowHours < 0 {
 		add("routing.renewal.window_hours 不能为负")
+	}
+	if r := c.Routing.Retry; true {
+		if r.SameModelRetries != nil && *r.SameModelRetries < 0 {
+			add("routing.retry.same_model_retries 不能为负")
+		}
+		if r.BaseBackoff.Std() < 0 {
+			add("routing.retry.base_backoff 不能为负")
+		}
+		if r.MaxWait.Std() < 0 {
+			add("routing.retry.max_wait 不能为负")
+		}
+		if r.Jitter < 0 || r.Jitter > 1 {
+			add("routing.retry.jitter 必须在 0 到 1 之间")
+		}
 	}
 	if v := c.Routing.Complexity.StaleInstructionTurns; v != nil && *v < 0 {
 		add("routing.complexity.stale_instruction_turns 不能为负")

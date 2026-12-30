@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"fmt"
+	"github.com/myhfw003/large-model-routing-gateway/internal/alert"
 	"log"
 	"time"
 
@@ -102,20 +104,32 @@ func (s *Server) markQuotaExhausted(ctx context.Context, m config.ModelConfig, e
 	defer cancel()
 
 	syncErr := s.quota.SyncNow(cctx, m.Plan)
+	exhaustedAlert := func() {
+		s.notifyAlert(alert.Event{
+			Event:    "quota_exhausted",
+			Severity: "critical",
+			Message:  fmt.Sprintf("套餐 %s 额度耗尽（模型 %s 被上游拒绝），已暂停该套餐直到窗口重置", m.Plan, m.ID),
+			Plan:     m.Plan,
+			Model:    m.ID,
+		})
+	}
 	if syncErr != nil {
 		log.Printf("额度耗尽后立即同步失败（套餐 %s）: %v", m.Plan, syncErr)
 		// 同步不成时按额度耗尽处理：宁可少用一段时间，也不要继续撞上游。
 		s.quota.MarkExhausted(cctx, m.Plan, time.Now())
+		exhaustedAlert()
 		return
 	}
 	exhausted, err := s.quota.Exhausted(cctx, m.Plan)
 	if err != nil {
 		log.Printf("额度耗尽后读取快照失败（套餐 %s）: %v", m.Plan, err)
 		s.quota.MarkExhausted(cctx, m.Plan, time.Now())
+		exhaustedAlert()
 		return
 	}
 	if exhausted {
 		s.quota.MarkExhausted(cctx, m.Plan, time.Now())
+		exhaustedAlert()
 		return
 	}
 	// 官方读数显示额度充足：按限速处理，短冷却后恢复。

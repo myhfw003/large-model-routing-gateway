@@ -1,0 +1,10 @@
+[Unit]
+Description=llmgw daily backup timer
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+RandomizedDelaySec=5m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

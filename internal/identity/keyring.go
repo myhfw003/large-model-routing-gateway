@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/myhfw003/large-model-routing-gateway/internal/config"
 )
@@ -18,10 +19,15 @@ type Client struct {
 	Name string
 }
 
+type keyEntry struct {
+	name    string
+	expires time.Time // 零值表示永不过期
+}
+
 // KeyRing 持有已解析的虚拟 Key。密钥只从环境变量读取，不落配置文件、不写日志。
 type KeyRing struct {
-	// keys 是「密钥 -> 名称」的映射，只在进程内存里。
-	keys map[string]string
+	// keys 是「密钥 -> 名称/到期时间」的映射，只在进程内存里。
+	keys map[string]keyEntry
 }
 
 // NewKeyRing 按配置解析环境变量，返回密钥环与告警列表。
@@ -29,7 +35,7 @@ type KeyRing struct {
 // 某个 Key 的环境变量缺失只告警、不报错（可能是该 Agent 暂未接入）；
 // 但一个 Key 都没有且未显式允许匿名时返回错误，避免网关裸奔。
 func NewKeyRing(cfg *config.Config, getenv func(string) string) (*KeyRing, []string, error) {
-	kr := &KeyRing{keys: make(map[string]string, len(cfg.Server.APIKeys))}
+	kr := &KeyRing{keys: make(map[string]keyEntry, len(cfg.Server.APIKeys))}
 	var warnings []string
 	for _, decl := range cfg.Server.APIKeys {
 		if decl.Name == "" || decl.Env == "" {
@@ -41,10 +47,23 @@ func NewKeyRing(cfg *config.Config, getenv func(string) string) (*KeyRing, []str
 			warnings = append(warnings, fmt.Sprintf("虚拟 Key %q 的环境变量 %s 未设置，该 Key 不可用", decl.Name, decl.Env))
 			continue
 		}
-		if prev, dup := kr.keys[secret]; dup {
-			return nil, warnings, fmt.Errorf("虚拟 Key %q 与 %q 使用了相同的密钥值", decl.Name, prev)
+		entry := keyEntry{name: decl.Name}
+		if strings.TrimSpace(decl.ExpiresAt) != "" {
+			exp, ok := config.ParseKeyExpiry(decl.ExpiresAt)
+			if !ok {
+				warnings = append(warnings, fmt.Sprintf("虚拟 Key %q 的 expires_at %q 无法解析，该 Key 已忽略", decl.Name, decl.ExpiresAt))
+				continue
+			}
+			if !time.Now().Before(exp) {
+				warnings = append(warnings, fmt.Sprintf("虚拟 Key %q 已于 %s 过期，不再加载", decl.Name, exp.Format(time.RFC3339)))
+				continue
+			}
+			entry.expires = exp
 		}
-		kr.keys[secret] = decl.Name
+		if prev, dup := kr.keys[secret]; dup {
+			return nil, warnings, fmt.Errorf("虚拟 Key %q 与 %q 使用了相同的密钥值", decl.Name, prev.name)
+		}
+		kr.keys[secret] = entry
 	}
 	if len(kr.keys) == 0 && !cfg.Server.AllowAnonymous {
 		return nil, warnings, fmt.Errorf("没有可用的虚拟 Key（server.api_keys 引用的环境变量均未设置）；" +
@@ -64,9 +83,12 @@ func (k *KeyRing) Lookup(secret string) (Client, bool) {
 	// 遍历全部 Key 而不是直接 map 查找，让耗时与命中位置无关。
 	var found Client
 	ok := false
-	for candidate, name := range k.keys {
+	for candidate, entry := range k.keys {
 		if subtle.ConstantTimeCompare([]byte(candidate), []byte(secret)) == 1 {
-			found, ok = Client{Name: name}, true
+			if !entry.expires.IsZero() && !time.Now().Before(entry.expires) {
+				continue
+			}
+			found, ok = Client{Name: entry.name}, true
 		}
 	}
 	return found, ok
@@ -75,8 +97,8 @@ func (k *KeyRing) Lookup(secret string) (Client, bool) {
 // Names 返回已配置的 Key 名称，按字典序排列，用于启动自检打印。
 func (k *KeyRing) Names() []string {
 	names := make([]string, 0, len(k.keys))
-	for _, n := range k.keys {
-		names = append(names, n)
+	for _, e := range k.keys {
+		names = append(names, e.name)
 	}
 	sort.Strings(names)
 	return names

@@ -1,0 +1,9 @@
+[Unit]
+Description=llmgw daily backup
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/llmgw-backup
+Nice=10
+IOSchedulingClass=idle

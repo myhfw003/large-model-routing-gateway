@@ -614,3 +614,49 @@ func (m *Manager) WindowReset(plan string) (time.Time, float64, bool) {
 	}
 	return snap.ResetAt, snap.PctRemaining, true
 }
+
+// Readiness 检查网关是否已经可以对外服务：所有启用同步的套餐都必须有
+// 未过期的官方余量快照。返回 ready 与未就绪原因列表（供 /readyz 使用）。
+//
+// 没有配置任何同步套餐，或没有额度子系统时视为就绪。
+func (m *Manager) Readiness(ctx context.Context) (bool, []string) {
+	if m == nil {
+		return true, nil
+	}
+	cfg := m.cfg.Get()
+	if cfg == nil {
+		return false, []string{"配置尚未加载"}
+	}
+	var issues []string
+	syncPlans := 0
+	for name, p := range cfg.Plans {
+		if !p.Sync.Enabled {
+			continue
+		}
+		syncPlans++
+		if m.backend == nil {
+			issues = append(issues, fmt.Sprintf("套餐 %s: 额度存储不可用", name))
+			continue
+		}
+		snap, ok, err := m.backend.GetSnapshot(ctx, name)
+		if err != nil {
+			issues = append(issues, fmt.Sprintf("套餐 %s: 读取额度快照失败: %v", name, err))
+			continue
+		}
+		if !ok {
+			issues = append(issues, fmt.Sprintf("套餐 %s: 尚无额度快照", name))
+			continue
+		}
+		staleAfter := p.Sync.StaleAfter.Std()
+		if staleAfter <= 0 {
+			staleAfter = 2 * time.Minute
+		}
+		if age := time.Since(snap.SyncedAt); age > staleAfter {
+			issues = append(issues, fmt.Sprintf("套餐 %s: 额度快照已过期 %s（阈值 %s）", name, age.Truncate(time.Second), staleAfter))
+		}
+	}
+	if syncPlans == 0 {
+		return true, nil
+	}
+	return len(issues) == 0, issues
+}

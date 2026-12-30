@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/myhfw003/large-model-routing-gateway/internal/alert"
 	"github.com/myhfw003/large-model-routing-gateway/internal/cache"
 	"github.com/myhfw003/large-model-routing-gateway/internal/config"
 	"github.com/myhfw003/large-model-routing-gateway/internal/cost"
@@ -167,6 +168,13 @@ func (s *Server) process(w http.ResponseWriter, r *http.Request, req *ir.Request
 		res := s.limiter.ReserveBudget(req.RequestID, limitKey(clientName(r), req.AgentProfile), bl, int64(newTokens), 0, time.Now())
 		if !res.Allowed {
 			err := budgetDeniedError(res, bl)
+			s.notifyAlert(alert.Event{
+				Event:    "budget_denied",
+				Severity: "warning",
+				Message:  err.Error(),
+				Client:   clientName(r),
+				Agent:    req.AgentProfile,
+			})
 			s.logFailure(r, req, nil, started, 0, err)
 			writeErrorFor(w, req.Protocol, http.StatusTooManyRequests, "rate_limit_exceeded",
 				err.Error(), "rate_limit_exceeded")
@@ -338,23 +346,28 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, req *ir.Reques
 		}
 	}
 
-	// 最后候选遇到限流/瞬时故障时，按 Retry-After（上限 8 秒）短暂等待再试同一模型一次。
+	// 最后候选遇到限流/瞬时故障时，按 routing.retry 配置短暂等待再试同一模型
+	// （默认重试 1 次，指数退避 + 抖动，有 Retry-After 时按它等并有上限）。
 	if resp == nil && ctx.Err() == nil && lastM.ID != "" {
-		if wait, ok := sameModelRetryDelay(lastErr); ok {
-			if sleepWithContext(ctx, wait) == nil {
-				if res2, ok2 := s.retrySameModel(ctx, &lastM, lastPayg, decision, req, true); ok2 {
-					attempts++
-					if res2.err == nil {
-						s.settleReservation(ctx, res2.res, res2.resp.Usage)
-						resp, used = res2.resp, lastM
-						s.healthSuccess(lastM.ID, time.Since(started))
-					} else {
-						attemptErrs = append(attemptErrs, attemptErrorLine(lastM.ID, res2.err))
-						lastErr = res2.err
-						s.noteAttemptFailure(ctx, lastM, res2.err)
-					}
-				}
+		for retry := 0; retry < cfg.Routing.Retry.EffectiveSameModelRetries(); retry++ {
+			wait, ok := sameModelRetryDelay(lastErr, cfg.Routing.Retry, retry)
+			if !ok || sleepWithContext(ctx, wait) != nil {
+				break
 			}
+			res2, ok2 := s.retrySameModel(ctx, &lastM, lastPayg, decision, req, true)
+			if !ok2 {
+				break
+			}
+			attempts++
+			if res2.err == nil {
+				s.settleReservation(ctx, res2.res, res2.resp.Usage)
+				resp, used = res2.resp, lastM
+				s.healthSuccess(lastM.ID, time.Since(started))
+				break
+			}
+			attemptErrs = append(attemptErrs, attemptErrorLine(lastM.ID, res2.err))
+			lastErr = res2.err
+			s.noteAttemptFailure(ctx, lastM, res2.err)
 		}
 	}
 
@@ -511,20 +524,24 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *ir.Request,
 
 	// 最后候选的短暂重试（同 complete）：流式尚未向客户端写任何字节，可以安全重试。
 	if ch == nil && r.Context().Err() == nil && lastM.ID != "" {
-		if wait, ok := sameModelRetryDelay(lastErr); ok {
-			if sleepWithContext(streamCtx, wait) == nil {
-				if res2, ok2 := s.retrySameModel(streamCtx, &lastM, lastPayg, decision, req, false); ok2 {
-					attempts++
-					if res2.err == nil {
-						ch, used = res2.ch, lastM
-						res = res2.res
-					} else {
-						attemptErrs = append(attemptErrs, attemptErrorLine(lastM.ID, res2.err))
-						lastErr = res2.err
-						s.noteAttemptFailure(streamCtx, lastM, res2.err)
-					}
-				}
+		for retry := 0; retry < cfg.Routing.Retry.EffectiveSameModelRetries(); retry++ {
+			wait, ok := sameModelRetryDelay(lastErr, cfg.Routing.Retry, retry)
+			if !ok || sleepWithContext(streamCtx, wait) != nil {
+				break
 			}
+			res2, ok2 := s.retrySameModel(streamCtx, &lastM, lastPayg, decision, req, false)
+			if !ok2 {
+				break
+			}
+			attempts++
+			if res2.err == nil {
+				ch, used = res2.ch, lastM
+				res = res2.res
+				break
+			}
+			attemptErrs = append(attemptErrs, attemptErrorLine(lastM.ID, res2.err))
+			lastErr = res2.err
+			s.noteAttemptFailure(streamCtx, lastM, res2.err)
 		}
 	}
 

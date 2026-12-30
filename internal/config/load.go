@@ -89,6 +89,35 @@ func (c *Config) applyDefaults() {
 	if s.MaxConcurrentStreams == 0 {
 		s.MaxConcurrentStreams = 64
 	}
+	if s.ShutdownTimeout == 0 {
+		s.ShutdownTimeout = Duration(60 * time.Second)
+	}
+	if s.AuthFailLimit == 0 {
+		s.AuthFailLimit = 20
+	}
+	if s.AuthFailWindow == 0 {
+		s.AuthFailWindow = Duration(time.Minute)
+	}
+	if c.Alerts.WebhookURL != "" {
+		if c.Alerts.MinInterval == 0 {
+			c.Alerts.MinInterval = Duration(5 * time.Minute)
+		}
+		if c.Alerts.QuotaLowPct == 0 {
+			c.Alerts.QuotaLowPct = 20
+		}
+		if c.Alerts.Timeout == 0 {
+			c.Alerts.Timeout = Duration(5 * time.Second)
+		}
+	}
+	if c.Routing.Retry.BaseBackoff == 0 {
+		c.Routing.Retry.BaseBackoff = Duration(500 * time.Millisecond)
+	}
+	if c.Routing.Retry.MaxWait == 0 {
+		c.Routing.Retry.MaxWait = Duration(8 * time.Second)
+	}
+	if c.Routing.Retry.Jitter == 0 {
+		c.Routing.Retry.Jitter = 0.2
+	}
 
 	if c.Context.CompressRatio == 0 {
 		c.Context.CompressRatio = DefaultCompressRatio

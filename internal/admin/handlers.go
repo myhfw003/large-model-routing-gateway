@@ -959,16 +959,19 @@ func (s *Server) commitOverrides(overrides map[string]any, apply bool) error {
 	if err := config.WriteOverrides(s.deps.OverridesPath, overrides); err != nil {
 		return err
 	}
-	if !apply {
-		return nil
-	}
-	if err := s.deps.Reload(); err != nil {
-		if existed {
-			_ = os.WriteFile(s.deps.OverridesPath, old, 0o644)
-		} else {
-			_ = os.Remove(s.deps.OverridesPath)
+	if apply && s.deps.Reload != nil {
+		if err := s.deps.Reload(); err != nil {
+			if existed {
+				_ = os.WriteFile(s.deps.OverridesPath, old, 0o644)
+			} else {
+				_ = os.Remove(s.deps.OverridesPath)
+			}
+			return err
 		}
-		return err
+	}
+	// 变更成功后记一份历史快照；快照失败不影响本次设置生效。
+	if data, err := os.ReadFile(s.deps.OverridesPath); err == nil {
+		_ = s.snapshotOverrides(data)
 	}
 	return nil
 }
