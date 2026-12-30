@@ -23,6 +23,7 @@ import (
 	"github.com/myhfw003/large-model-routing-gateway/internal/admin"
 	"github.com/myhfw003/large-model-routing-gateway/internal/cache"
 	"github.com/myhfw003/large-model-routing-gateway/internal/config"
+	"github.com/myhfw003/large-model-routing-gateway/internal/console"
 	"github.com/myhfw003/large-model-routing-gateway/internal/cost"
 	"github.com/myhfw003/large-model-routing-gateway/internal/health"
 	"github.com/myhfw003/large-model-routing-gateway/internal/identity"
@@ -330,11 +331,39 @@ func cmdServe(args []string) error {
 		}
 	}
 	if token != "" && adminEnabled {
+		var consoleHandler http.Handler
+		if cfg.AdminUI.AdminUIEnabled() {
+			creds, initialPwd, cerr := console.OpenCredentialStore(cfg.AdminUI.CredentialsFile)
+			if cerr != nil {
+				log.Printf("管理端页面未启动：%v", cerr)
+			} else {
+				consoleSrv, cerr := console.New(console.Deps{
+					AdminAddr:   cfg.Admin.Addr,
+					AdminToken:  token,
+					Version:     version,
+					Credentials: creds,
+					SessionTTL:  cfg.AdminUI.SessionTTL.Std(),
+					SessionFile: cfg.AdminUI.SessionFile,
+					Start:       startedAt,
+				})
+				if cerr != nil {
+					return fmt.Errorf("启动管理端页面: %w", cerr)
+				}
+				consoleHandler = consoleSrv.Handler()
+				if initialPwd != "" {
+					log.Printf("管理端页面首次启动：已创建管理员账号 %s，初始密码 %s（管理端地址 http://%s/console/，请登录后尽快修改）",
+						creds.Username(), initialPwd, cfg.Admin.Addr)
+				}
+			}
+		} else {
+			log.Printf("管理端页面已禁用（admin_ui.enabled=false）")
+		}
 		if cfg.Admin.AllowNonLoopback {
-			log.Printf("高危告警: admin.allow_non_loopback=true，管理 API 将接受非回环来源（%s）", cfg.Admin.Addr)
+			log.Printf("高危告警: admin.allow_non_loopback=true，管理 API 与 /console/ 管理端将接受非回环来源（%s）", cfg.Admin.Addr)
 		}
 		adminSrv, err = admin.New(admin.Deps{
 			Config:           store,
+			Console:          consoleHandler,
 			BasePath:         *cfgPath,
 			UpstreamPaths:    *upstreamPaths,
 			OverridesPath:    cfg.Admin.OverridesFile,
@@ -373,7 +402,6 @@ func cmdServe(args []string) error {
 		}
 		uiSrv, err := webui.New(webui.Deps{
 			Config:      store,
-			ManagedKeys: managedKeys,
 			Usage:       uiUsage,
 			Quota:       quotaManager,
 			Health:      breaker,

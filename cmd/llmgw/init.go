@@ -332,8 +332,8 @@ func printInitSummary(out io.Writer, opt *initOptions, cfg *config.Config, path 
   llmgw doctor -c %s
   llmgw serve  -c %s
 
-启动后在 Web 看板（默认 http://127.0.0.1:10009）创建虚拟 Key，
-或执行 llmgw key create <名称> 创建；创建后客户端即可接入，无需重启。
+启动后在 Web 管理端（默认 http://<admin.addr>/console/，首次启动的初始密码见启动日志）
+创建虚拟 Key，或执行 llmgw key create <名称> 创建；创建后客户端即可接入，无需重启。
 
 Agent 接入地址:
   Claude Code / ccs（裸 origin，不要加 /v1）: %s

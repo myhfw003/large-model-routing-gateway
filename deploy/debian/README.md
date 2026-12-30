@@ -64,7 +64,7 @@ sudo ./install.sh
 2. 把二进制装到 `/usr/bin/llmgw`，配置铺到 `/etc/llmgw/config.yaml`
    与 `/etc/llmgw/upstream.yaml`
 3. 生成密钥文件 `/etc/llmgw/llmgw.env`：所有 `change-me-` 占位值换成随机值，
-   包括管理令牌；虚拟 Key 改为启动后在看板或 `llmgw key create` 创建
+   包括管理令牌；虚拟 Key 改为启动后在管理端页面或 `llmgw key create` 创建
 4. 装 systemd 单元与更新脚本，`enable --now llmgw`
 
 ### 安装脚本的其它用法
@@ -173,7 +173,7 @@ model_provider = "gateway"
 [model_providers.gateway]
 name = "llmgw"
 base_url = "http://192.168.1.50:10007/v1"
-env_key = "LLMGW_API_KEY"      # 环境变量名，值填看板/CLI 创建的虚拟 Key
+env_key = "LLMGW_API_KEY"      # 环境变量名，值填管理端页面或 CLI 创建的虚拟 Key
 wire_api = "responses"
 ```
 

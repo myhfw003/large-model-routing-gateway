@@ -49,6 +49,12 @@ ui:
   session_file: /var/lib/llmgw/ui-sessions.json   # 会话存档：重启后不用重新输令牌
   read_only: true              # 只读看板；不开放配置写接口
 
+admin_ui:                      # Web 管理端页面，挂在管理面端口 10008 的 /console/ 下
+  enabled: true
+  credentials_file: /var/lib/llmgw/admin-console.json  # admin 账号 + bcrypt 密码哈希（0600）
+  session_ttl: 12h
+  session_file: /var/lib/llmgw/admin-console-sessions.json
+
 isolation:
   cache_key_include_client: true
   response_state_namespace: client

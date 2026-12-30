@@ -200,8 +200,11 @@ cat <<EOF
 
 虚拟 Key（分发给客户端用）：
 
-  尚未创建。启动后在 Web 看板（http://${LAN_IP}:10009）创建，或执行
-  llmgw key create <名称>（例如 llmgw key create laohu-mac），创建后立即生效。
+  尚未创建。启动后在 Web 管理端（http://127.0.0.1:10008/console/，远程走 SSH
+  隧道或反向代理）登录创建，或执行 llmgw key create <名称>
+  （例如 llmgw key create laohu-mac），创建后立即生效。
+  管理端首次启动会生成管理员账号 admin 与随机初始密码，见启动日志
+  （journalctl -u llmgw | grep 初始密码）。
   不再使用环境变量里的默认客户端 Key。
 
 管理令牌（CLI 与看板登录用）：

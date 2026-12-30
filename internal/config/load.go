@@ -192,6 +192,19 @@ func (c *Config) applyDefaults() {
 		u.SessionTTL = Duration(12 * time.Hour)
 	}
 
+	au := &c.AdminUI
+	if au.SessionTTL == 0 {
+		au.SessionTTL = Duration(12 * time.Hour)
+	}
+	if a.TokenFile != "" {
+		if au.CredentialsFile == "" {
+			au.CredentialsFile = filepath.Join(filepath.Dir(a.TokenFile), "admin-console.json")
+		}
+		if au.SessionFile == "" {
+			au.SessionFile = filepath.Join(filepath.Dir(a.TokenFile), "admin-console-sessions.json")
+		}
+	}
+
 	if c.Protocols.AnthropicMessages.Version == "" {
 		c.Protocols.AnthropicMessages.Version = "2023-06-01"
 	}

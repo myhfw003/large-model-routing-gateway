@@ -45,6 +45,7 @@ type Config struct {
 	Server       ServerConfig      `yaml:"server"`
 	Admin        AdminConfig       `yaml:"admin"`
 	UI           UIConfig          `yaml:"ui"`
+	AdminUI      AdminUIConfig     `yaml:"admin_ui"`
 	Isolation    IsolationConfig   `yaml:"isolation"`
 	Redis        RedisConfig       `yaml:"redis"`
 	Health       HealthConfig      `yaml:"health"`
@@ -171,6 +172,22 @@ func (u UIConfig) UIEnabled() bool { return u.Enabled == nil || *u.Enabled }
 
 // UIReadOnly 判断看板是否只读（默认只读）。
 func (u UIConfig) UIReadOnly() bool { return u.ReadOnly == nil || *u.ReadOnly }
+
+// AdminUIConfig 是 Web 管理端（创建/撤销虚拟 Key、模型启停、额度、配置与决策管理）的
+// 登录与凭据参数。
+//
+// 管理端页面挂在管理面端口（admin.addr，默认 10008）的 /console/ 路径下，
+// 不单独监听；用单管理员账号（用户名 + 密码）登录，密码哈希存 credentials_file，
+// 不落配置。外部访问与看板一致：由反向代理（Caddy 等）从回环转到管理面端口。
+type AdminUIConfig struct {
+	Enabled         *bool    `yaml:"enabled"`          // 省略视为启用
+	CredentialsFile string   `yaml:"credentials_file"` // 管理员账号与密码哈希（JSON，0600）
+	SessionTTL      Duration `yaml:"session_ttl"`      // 登录会话有效期
+	SessionFile     string   `yaml:"session_file"`     // 会话表落盘路径
+}
+
+// AdminUIEnabled 判断管理端页面是否启用（默认启用）。
+func (a AdminUIConfig) AdminUIEnabled() bool { return a.Enabled == nil || *a.Enabled }
 
 // ContextConfig 是上下文压缩参数（§4.13）。
 type ContextConfig struct {

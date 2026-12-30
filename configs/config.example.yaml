@@ -17,9 +17,9 @@ server:
   allow_anonymous: false     # 没有任何可用虚拟 Key 时业务请求一律 401；本地调试可临时设为 true
   auth_fail_limit: 20        # 同一客户端 IP 在窗口内认证失败次数上限，超过返回 429；-1 关闭
   auth_fail_window: 1m       # 认证失败计数窗口
-  api_keys: []               # 虚拟 Key 默认在看板/CLI 创建（存入 server.key_file）；
+  api_keys: []               # 虚拟 Key 默认在管理端页面或 CLI 创建（存入 server.key_file）；
                              # 可选：从环境变量注入再写 { name, env }，可加 expires_at 到期轮换
-  key_file: "data/virtual-keys.json"   # 看板/CLI 创建的托管 Key 落盘位置（JSON，0600）；与上面的 Key 按名称合并
+  key_file: "data/virtual-keys.json"   # 管理端页面或 CLI 创建的托管 Key 落盘位置（JSON，0600）；与上面的 Key 按名称合并
 
 admin:                       # 管理面：CLI 与 loopback 管理 API，见 §10
   enabled: true
@@ -41,6 +41,12 @@ ui:                           # Web 看板：浏览器里看用量、额度、�
   session_ttl: 720h          # 登录有效期；活跃使用会自动续期
   session_file: ~/.llmgw/ui-sessions.json   # 会话存档：重启后不用重新输令牌
   read_only: true            # 只读看板；暂不开放配置写接口
+
+admin_ui:                    # Web 管理端页面（挂在 admin.addr 的 /console/ 下，见 §10.9）
+  enabled: true
+  credentials_file: ~/.llmgw/admin-console.json   # 管理员账号 + bcrypt 密码哈希（0600）；不存在时首启自动生成 admin 与随机密码
+  session_ttl: 12h           # 登录有效期；活跃使用会自动续期
+  session_file: ~/.llmgw/admin-console-sessions.json
 
 isolation:                   # 多 Agent 并发共存，见 §4.14
   cache_key_include_client: true

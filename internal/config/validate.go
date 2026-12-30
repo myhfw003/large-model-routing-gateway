@@ -195,6 +195,15 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if c.AdminUI.AdminUIEnabled() {
+		if c.AdminUI.SessionTTL.Std() <= 0 {
+			add("admin_ui.session_ttl 必须大于 0")
+		}
+		if strings.TrimSpace(c.AdminUI.CredentialsFile) == "" {
+			add("admin_ui.credentials_file 不能为空")
+		}
+	}
+
 	// 依赖模型池的校验单独放在 validatePool：模型可能定义在上游配置文件里，
 	// 单独校验主配置时这些检查没有意义（skipPoolValidation）。
 	if !c.skipPoolValidation {

@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llmgw 管理端</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body class="viz-root">
+
+<div id="login" class="login-wrap hidden">
+  <form id="login-form" class="login-card">
+    <h1>llmgw 管理端</h1>
+    <p class="hint">使用管理员账号登录。首次启动的初始密码见服务日志
+      （<code>journalctl -u llmgw | grep 初始密码</code>）。</p>
+    <label class="field"><span>用户名</span>
+      <input id="login-user" type="text" autocomplete="username" placeholder="admin" autofocus>
+    </label>
+    <label class="field"><span>密码</span>
+      <input id="login-pass" type="password" autocomplete="current-password" placeholder="密码">
+    </label>
+    <button type="submit" class="btn primary">登录</button>
+    <p id="login-error" class="error" role="alert"></p>
+  </form>
+</div>
+
+<div id="app" class="app hidden">
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">llmgw</span>
+      <span class="sub">管理端 · <span id="whoami"></span></span>
+    </div>
+    <div class="actions">
+      <button id="refresh" class="btn ghost" type="button">刷新</button>
+      <button id="logout" class="btn ghost" type="button">退出</button>
+    </div>
+  </header>
+
+  <nav class="tabs" id="tabs">
+    <button type="button" class="tab active" data-tab="overview">概览</button>
+    <button type="button" class="tab" data-tab="keys">虚拟 Key</button>
+    <button type="button" class="tab" data-tab="models">模型池</button>
+    <button type="button" class="tab" data-tab="pin">固定模型</button>
+    <button type="button" class="tab" data-tab="quota">额度</button>
+    <button type="button" class="tab" data-tab="payg">按量兜底</button>
+    <button type="button" class="tab" data-tab="config">配置</button>
+    <button type="button" class="tab" data-tab="decisions">决策日志</button>
+    <button type="button" class="tab" data-tab="usage">用量</button>
+    <button type="button" class="tab" data-tab="agents">Agent</button>
+    <button type="button" class="tab" data-tab="account">账号</button>
+  </nav>
+
+  <main id="content" class="content">
+    <p id="global-error" class="error" role="alert"></p>
+    <div id="panel"></div>
+  </main>
+
+  <footer class="foot">
+    <span id="foot-meta"></span>
+    <span class="ui-version">界面版本 <b>__UI_VERSION__</b></span>
+  </footer>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

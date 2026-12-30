@@ -26,7 +26,11 @@ import (
 
 // Deps 是管理 API 的依赖。
 type Deps struct {
-	Config   *config.Store
+	Config *config.Store
+	// Console 是 Web 管理端的 handler，挂在 /console/ 下；nil 表示管理端页面未启用。
+	// 管理端页面与管理 API 同端口：外部访问时由反向代理 -> 回环 -> 本端口，
+	// 本端口仍只接受回环来源。
+	Console  http.Handler
 	BasePath string
 	// UpstreamPaths 是上游厂商配置文件路径（--upstream）。
 	// 上游段（providers / models / pricing / plans / model_aliases）的持久化写入落到这里，
@@ -87,36 +91,60 @@ func New(d Deps) (*Server, error) {
 	s := &Server{deps: d, start: time.Now(), audit: audit}
 
 	r := chi.NewRouter()
-	r.Use(s.authMiddleware)
-	r.Get("/admin/status", s.handleStatus)
-	r.Get("/admin/config", s.handleConfigGet)
-	r.Get("/admin/config/diff", s.handleConfigDiff)
-	r.Get("/admin/config/history", s.handleConfigHistory)
-	r.Get("/admin/config/history/{id}", s.handleConfigHistoryGet)
-	r.Post("/admin/config/restore", s.handleConfigRestore)
-	r.Put("/admin/config", s.handleConfigSet)
-	r.Delete("/admin/config", s.handleConfigDelete)
-	r.Post("/admin/config/reload", s.handleConfigReload)
-	r.Get("/admin/models", s.handleModels)
-	r.Post("/admin/models/{provider}/{id}", s.handleModelToggle)
-	r.Get("/admin/pin", s.handlePinGet)
-	r.Put("/admin/pin", s.handlePinSet)
-	r.Delete("/admin/pin", s.handlePinDelete)
-	r.Get("/admin/quota", s.handleQuota)
-	r.Put("/admin/quota", s.handleQuotaSet)
-	r.Post("/admin/quota/cooldown/clear", s.handleQuotaCooldownClear)
-	r.Get("/admin/agents", s.handleAgents)
-	r.Get("/admin/decisions", s.handleDecisions)
-	r.Get("/admin/decisions/replay", s.handleDecisionReplay)
-	r.Get("/admin/keys", s.handleKeys)
-	r.Post("/admin/keys", s.handleKeyCreate)
-	r.Delete("/admin/keys/{name}", s.handleKeyRevoke)
-	r.Get("/admin/usage/summary", s.handleUsageSummary)
-	r.Get("/admin/usage/series", s.handleUsageSeries)
-	r.Get("/admin/usage/period", s.handleUsagePeriod)
-	r.Get("/admin/payg", s.handlePaygStatus)
-	r.Post("/admin/payg", s.handlePaygSet)
+	// 管理端 Web 页面挂载在 /console/ 下：与管理 API 同端口、同回环来源限制，
+	// 但不要求 Bearer token（它自己走用户名密码登录 + 会话 cookie）。
+	if d.Console != nil {
+		r.Get("/console", func(w http.ResponseWriter, req *http.Request) {
+			http.Redirect(w, req, "/console/", http.StatusFound)
+		})
+		r.Group(func(cr chi.Router) {
+			cr.Use(s.loopbackMiddleware)
+			cr.Mount("/console", d.Console)
+		})
+	}
+	r.Group(func(api chi.Router) {
+		api.Use(s.authMiddleware)
+		api.Get("/admin/status", s.handleStatus)
+		api.Get("/admin/config", s.handleConfigGet)
+		api.Get("/admin/config/diff", s.handleConfigDiff)
+		api.Get("/admin/config/history", s.handleConfigHistory)
+		api.Get("/admin/config/history/{id}", s.handleConfigHistoryGet)
+		api.Post("/admin/config/restore", s.handleConfigRestore)
+		api.Put("/admin/config", s.handleConfigSet)
+		api.Delete("/admin/config", s.handleConfigDelete)
+		api.Post("/admin/config/reload", s.handleConfigReload)
+		api.Get("/admin/models", s.handleModels)
+		api.Post("/admin/models/{provider}/{id}", s.handleModelToggle)
+		api.Get("/admin/pin", s.handlePinGet)
+		api.Put("/admin/pin", s.handlePinSet)
+		api.Delete("/admin/pin", s.handlePinDelete)
+		api.Get("/admin/quota", s.handleQuota)
+		api.Put("/admin/quota", s.handleQuotaSet)
+		api.Post("/admin/quota/cooldown/clear", s.handleQuotaCooldownClear)
+		api.Get("/admin/agents", s.handleAgents)
+		api.Get("/admin/decisions", s.handleDecisions)
+		api.Get("/admin/decisions/replay", s.handleDecisionReplay)
+		api.Get("/admin/keys", s.handleKeys)
+		api.Post("/admin/keys", s.handleKeyCreate)
+		api.Delete("/admin/keys/{name}", s.handleKeyRevoke)
+		api.Get("/admin/usage/summary", s.handleUsageSummary)
+		api.Get("/admin/usage/series", s.handleUsageSeries)
+		api.Get("/admin/usage/period", s.handleUsagePeriod)
+		api.Get("/admin/payg", s.handlePaygStatus)
+		api.Post("/admin/payg", s.handlePaygSet)
+	})
 	s.mux = r
+	if d.Console != nil {
+		inner := s.mux
+		s.mux = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			// 管理端页面用相对路径引资源，必须带尾斜杠。
+			if req.URL.Path == "/console" {
+				http.Redirect(w, req, "/console/", http.StatusFound)
+				return
+			}
+			inner.ServeHTTP(w, req)
+		})
+	}
 	return s, nil
 }
 
@@ -166,6 +194,18 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			s.audit.write(auditEntry{Remote: r.RemoteAddr, Command: r.Method + " " + r.URL.Path, Result: "401"})
 			w.Header().Set("WWW-Authenticate", `Bearer realm="llmgw-admin"`)
 			writeAdminError(w, http.StatusUnauthorized, "未授权")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// loopbackMiddleware 对管理端页面做与管理 API 相同的来源限制（不校验 token）。
+func (s *Server) loopbackMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.deps.AllowNonLoopback && !isLoopbackRemote(r.RemoteAddr) {
+			s.audit.write(auditEntry{Remote: r.RemoteAddr, Command: "console", Result: "拒非回环来源"})
+			writeAdminError(w, http.StatusForbidden, "管理端只接受回环来源")
 			return
 		}
 		next.ServeHTTP(w, r)

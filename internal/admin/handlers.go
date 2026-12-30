@@ -1046,7 +1046,7 @@ func (s *Server) commitOverrides(overrides map[string]any, apply bool) error {
 // restartRequired 判断设置是否属于「写入覆盖但需重启才生效」（§10.4）。
 func restartRequired(path string) bool {
 	for _, prefix := range []string{
-		"server.addr", "server.key_file", "admin.addr", "admin.token_env", "admin.overrides_file",
+		"server.addr", "server.key_file", "admin.addr", "admin.token_env", "admin.overrides_file", "admin_ui.",
 		"redis.", "protocols.", "telemetry.decision_log", "telemetry.shadow_log", "telemetry.metrics_addr",
 		"telemetry.usage_db", "telemetry.usage_retention",
 	} {

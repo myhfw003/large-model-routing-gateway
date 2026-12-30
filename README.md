@@ -89,10 +89,13 @@ OPENROUTER_API_KEY=...
 
 密钥只从环境变量读取，配置文件与日志里都不保存密钥。
 
-**网关虚拟 Key 不在这里配**：启动后在 Web 看板（`http://<主机>:10009`，默认
-`127.0.0.1:10009`）创建，或执行 `llmgw key create <名称>`。创建/撤销/设到期都即时
-生效，不用重启。没有创建 Key 时网关能正常启动，但业务面请求一律返回 401。
-每台主机或每个人建一把，用量就按这把 Key 归属（看板「按 Key 用量」、`llmgw usage --group-by client`）。
+**网关虚拟 Key 不在这里配**：启动后在 Web 管理端（`http://<主机>:10008/console/`，
+默认只绑 `127.0.0.1:10008`，远程走 SSH 隧道或反向代理）登录创建，或执行
+`llmgw key create <名称>`。管理端首次启动会创建管理员账号 `admin` 并生成随机初始密码，
+只在启动日志打印一次（`journalctl -u llmgw | grep 初始密码`），登录后可在页面改密码。
+创建/撤销/设到期都即时生效，不用重启。没有创建 Key 时网关能正常启动，但业务面请求一律
+返回 401。每台主机或每个人建一把，用量就按这把 Key 归属（看板「按 Key 用量」、
+`llmgw usage --group-by client`）。
 
 ### 2. 确认上游配置
 
@@ -157,7 +160,7 @@ model_provider = "gateway"
 [model_providers.gateway]
 name = "llmgw"
 base_url = "http://192.168.1.50:10007/v1"
-env_key = "LLMGW_API_KEY"      # 环境变量名，值填看板/CLI 创建的虚拟 Key
+env_key = "LLMGW_API_KEY"      # 环境变量名，值填管理端页面或 CLI 创建的虚拟 Key
 wire_api = "responses"
 ```
 
@@ -313,7 +316,7 @@ sudo llmgw doctor -c /etc/llmgw/config.yaml --upstream /etc/llmgw/upstream.yaml
 
 - 网关不做 TLS，局域网内是明文 HTTP。**不要**做端口转发到公网；要在外网用，
   走 SSH 隧道或 WireGuard。
-- 只提供局域网使用；每台主机/每个人一把虚拟 Key（看板或 `llmgw key create` 创建），
+- 只提供局域网使用；每台主机/每个人一把虚拟 Key（管理端页面或 `llmgw key create` 创建），
   便于限流与归因，泄露了在看板撤销即可。
 - 单进程单实例，不做多副本与集群。配置了 `REDIS_ADDR` 但连不上时，额度闸门会
   拒绝订阅模型、流量退化成按量计费——不配 Redis 反而更安全。
