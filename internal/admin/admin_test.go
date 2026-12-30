@@ -12,6 +12,7 @@ import (
 
 	"github.com/myhfw003/large-model-routing-gateway/internal/config"
 	"github.com/myhfw003/large-model-routing-gateway/internal/health"
+	"github.com/myhfw003/large-model-routing-gateway/internal/identity"
 	"github.com/myhfw003/large-model-routing-gateway/internal/metrics"
 	"github.com/myhfw003/large-model-routing-gateway/internal/quota"
 	"github.com/myhfw003/large-model-routing-gateway/internal/router"
@@ -73,6 +74,7 @@ type harness struct {
 	auditPath   string
 	decisionLog string
 	usage       *usage.Store
+	managed     *identity.ManagedStore
 	srv         *Server
 }
 
@@ -108,6 +110,10 @@ func newHarness(t *testing.T) *harness {
 	if err != nil {
 		t.Fatalf("打开用量库: %v", err)
 	}
+	managed, err := identity.OpenManagedStore(filepath.Join(dir, "virtual-keys.json"))
+	if err != nil {
+		t.Fatalf("打开托管 Key 存储: %v", err)
+	}
 
 	srv, err := New(Deps{
 		Config:        store,
@@ -123,6 +129,7 @@ func newHarness(t *testing.T) *harness {
 		AuditPath:     auditPath,
 		DecisionsPath: decisionLog,
 		Reload:        reload,
+		ManagedKeys:   managed,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -134,7 +141,7 @@ func newHarness(t *testing.T) *harness {
 	return &harness{
 		handler: srv.Handler(), store: store, basePath: basePath,
 		overrides: overrides, auditPath: auditPath, decisionLog: decisionLog,
-		usage: usageStore, srv: srv,
+		usage: usageStore, managed: managed, srv: srv,
 	}
 }
 

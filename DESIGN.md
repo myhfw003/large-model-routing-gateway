@@ -90,9 +90,10 @@ llmgw 单进程  +  Redis 单实例  +  本机文件系统
 - 管理面远程化：TLS、RBAC、OIDC/SSO。管理 API 强制绑回环
   （`internal/config/validate.go` 校验），需要远程访问时**走 SSH 隧道或反向代理**，
   不在网关内实现。
-- 虚拟 Key 的哈希入库、过期与轮换：能读到进程内存的攻击者也能读到 `data/` 下的
+- 虚拟 Key 的哈希入库：能读到进程内存的攻击者也能读到 `data/` 下的
   文件，存哈希换不来实际安全收益。Key 的价值是**归因与限流**，不是认证强度。
-  替代做法是「每人一个 Key + 每 Key 预算上限」。
+  替代做法是「每人一个 Key + 每 Key 预算上限」。（看板/CLI 创建的托管 Key 同样以明文存
+  0600 文件 `server.key_file`；过期与撤销可用，见 §4.10。）
 - 多租户充值 / 兑换码 / 计费商城（属 One API、New API 定位）。
 - 训练复杂度分类器（先用规则 + 影子流量积累数据）。
 - 面向公网的多租户 Web 后台：本地**只读**看板已提供（§10.8），但面向公网的账号体系、权限、告警不在本项目定位内。
@@ -467,6 +468,8 @@ Agent 会发送它自己认定的模型名，网关**不能**返回 404。解析
 | `anthropic-version` / `anthropic-beta` | 版本与 beta 头 | 校验并透传，**不吞掉** |
 
 统一收口到一个虚拟 Key 校验器，输出 `ClientIdentity`。Agent 只持有网关虚拟 Key，厂商真实密钥永远不出网关。本机 Agent 场景建议默认监听 `127.0.0.1` 且仍要求虚拟 Key，避免局域网裸奔。
+
+**虚拟 Key 的两种来源（2026-12-30 新增）**：`server.api_keys` 继续引用环境变量（适合 systemd 注入与密钥轮换配置）；另外看板与 CLI 可以创建、撤销**托管 Key**，落盘在 `server.key_file`（默认 `data/virtual-keys.json`，权限 0600）。两者按名称合并，名称不得重复；托管 Key 明文存储——它是归因与限流凭据而非认证强度（§1.2），存哈希换不来实际安全收益，反而让看板无法再次展示。托管 Key 的增删即时生效（不需重启或热加载），撤销后同一进程内立刻认证失败；到期语义与 `expires_at` 一致。**每台主机/每个人一个 Key** 即得到按 `client` 维度的用量归属（`llmgw usage --group-by client`、看板「按 Key 用量」）。配置文件里的 Key 在看板只读，撤销需改配置。
 
 ### 4.11 Agent 专有端点与字段保真
 
@@ -1332,7 +1335,9 @@ telemetry:
 | `llmgw agent snippet <name>` | 输出该 Agent 的接入片段（env / config.toml / 表单字段，见 §4.12） |
 | `llmgw decision tail [-n 20] [--agent NAME] [--json]` | 查看决策日志尾部，含 pin、落选原因、成本 |
 | `llmgw usage [--since 24h] [--group-by model] [--json]` | 按模型 / 厂商 / 客户端 / Agent 汇总时间窗内的调用数、token 与成本。**不传 `--since` 时统计当前自然日**（今天 00:00:00 ~ 23:59:59）；传 `--since 24h` 则是跨日界的滚动窗口 |
-| `llmgw key list` | 虚拟 Key 名称与来源环境变量（不打印密钥值） |
+| `llmgw key list` | 虚拟 Key 列表：名称、来源（配置文件 / 托管）、环境变量或备注、到期与状态 |
+| `llmgw key create <名称> [--note 备注] [--expires YYYY-MM-DD]` | 创建托管虚拟 Key，打印一次明文密钥供复制到客户端 |
+| `llmgw key revoke <名称>` | 撤销托管虚拟 Key（即时生效；配置文件里的 Key 需改配置） |
 | `llmgw payg on [时长]` | 临时放行按量兜底（默认 2h）：订阅额度用尽时允许改用按量模型。到期自动失效，额度恢复后自动关（§6.5） |
 | `llmgw payg off` | 关闭临时按量兜底 |
 | `llmgw payg status` | 查看临时按量兜底状态与剩余时长 |
@@ -1365,6 +1370,7 @@ telemetry:
 | `models[].enabled` / `quality` / `capabilities` / `context_limit` / `max_output` / `thinking` | 热生效 |
 | `pricing.*` / `plans.*` / `cache.*` / `isolation.limits.*` | 热生效 |
 | `server.api_keys` | 热生效（下一次请求起使用新密钥集合） |
+| `server.key_file` | 需重启（托管 Key 文件路径在启动时打开；文件内容本身的增删即时生效） |
 | `admin.addr` / `admin.token_env` / `server.addr` / `redis.*` / `protocols.*` / `telemetry.decision_log` / `telemetry.shadow_log` / `telemetry.metrics_addr` | 需重启；`config set` 返回 `restart_required: true`，写入覆盖但不立即应用 |
 | `telemetry.shadow_traffic_ratio` / `shadow_model` / `shadow_store_content` / `shadow_max_concurrent` / `shadow_timeout` | 热生效（影子日志文件在启动时打开，路径不变） |
 | `scheduling.*` | 热生效（队列后端在启动时确定：有 Redis 用 Redis，否则进程内存储） |
@@ -1380,6 +1386,9 @@ telemetry:
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/admin/status` | 运行摘要（等价 `llmgw status`） |
+| GET | `/admin/keys` | 虚拟 Key 列表（配置声明 + 托管 Key，含来源、备注、到期、状态） |
+| POST | `/admin/keys` | body `{name, note?, expires_at?}`；创建托管 Key 并返回明文密钥 |
+| DELETE | `/admin/keys/{name}` | 撤销托管 Key（即时生效）；配置声明的 Key 返回 400 |
 | GET | `/admin/config?path=routing.mode` | 读有效配置；不带 path 返回有效配置摘要 |
 | PUT | `/admin/config` | body `{path, value, persist}`；`persist=override\|base` |
 | POST | `/admin/config/reload` | 重新加载基线 + overrides |
@@ -1424,9 +1433,9 @@ curl -sS -X PUT http://127.0.0.1:10008/admin/config \
 - `llmgw agent snippet claude-code` 输出可直接复制的 `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / 模型变量；`codex` 输出 `config.toml` 片段；`workbuddy` 输出「添加模型」表单字段。片段随当前 `server.addr` 与 pin 配置动态生成，避免文档与配置漂移。
 - 启动日志打印两类 base_url 示例（裸 origin 与带 `/v1`）以及「已固定的模型 / 作用域」，与 §4.2 的接入坑位对应。
 
-### 10.8 Web 只读看板（2026-12-09 起）
+### 10.8 Web 看板（2026-12-09 起；2026-12-30 增加虚拟 Key 管理）
 
-面向不敲命令的人：浏览器里看用量、额度、模型池与最近活动。**只读**，不承担配置写入。
+面向不敲命令的人：浏览器里看用量、额度、模型池与最近活动，并管理看板创建的虚拟 Key。除虚拟 Key 的创建/撤销外**只读**，不承担配置写入。
 
 **形态**
 
@@ -1462,11 +1471,15 @@ curl -sS -X PUT http://127.0.0.1:10008/admin/config \
 | POST | `/ui/api/login` | body `{token}`，校验通过下发会话 cookie |
 | POST | `/ui/api/logout` | 注销会话 |
 | GET | `/ui/api/session` | 报告浏览器是否已登录 |
-| GET | `/ui/api/dashboard?since=24h` | 看板全量数据：运行状态、额度、用量汇总与时间序列、模型池、最近活动 |
+| GET | `/ui/api/dashboard?since=24h` | 看板全量数据：运行状态、额度、用量汇总（按模型与按 Key）与时间序列、模型池、虚拟 Key、最近活动 |
+| GET | `/ui/api/keys` | 虚拟 Key 列表（配置声明 + 托管 Key） |
+| POST | `/ui/api/keys` | body `{name, note?, expires_at?}`；创建托管 Key 并返回明文密钥 |
+| DELETE | `/ui/api/keys/{name}` | 撤销托管 Key（即时生效；配置声明的 Key 返回 400） |
 
 **边界**
 
-- 不暴露配置写接口。要在网页里改上游模型配置，需要先扩 `SetPath` 支持数组元素的增删，再给管理 API 补模型池的增删改语义（§17.3 第 12 项待定），届时仍应限定回环或增加独立鉴权。
+- 写接口只限虚拟 Key 的创建与撤销（托管 Key，落 `server.key_file`）。不暴露配置写接口。要在网页里改上游模型配置，需要先扩 `SetPath` 支持数组元素的增删，再给管理 API 补模型池的增删改语义（§17.3 第 12 项待定），届时仍应限定回环或增加独立鉴权。
+- 虚拟 Key 管理走已登录会话（`POST/DELETE /ui/api/keys`），靠 `SameSite=Strict` cookie 拦住跨站请求；创建/撤销会写服务日志。看板绑定非回环地址时同网段可访问，写操作与只读查看使用同一套管理令牌登录。
 - 不做多租户、登录账号体系、告警规则。面向公网的后台不在本项目定位内（§1.2）。
 
 ---
@@ -1736,7 +1749,7 @@ go get github.com/go-chi/chi/v5@latest gopkg.in/yaml.v3@latest \
 
 **D. 安全与多租户**
 
-20. 虚拟 Key 生命周期：哈希入库、过期、轮换、模型白名单、IP 白名单、单 Key 预算与超限行为。当前只有环境变量引用与只读 `key list`。——待定：是否要「Key 存配置外的库」。
+20. 虚拟 Key 生命周期：过期、轮换、模型白名单、IP 白名单、单 Key 预算与超限行为。**✅ 2026-12-30 起部分实现**：看板与 CLI 可创建/撤销/设到期的托管 Key（`server.key_file`，明文 0600），与配置里环境变量引用的 Key 合并；撤销即时生效。模型白名单、IP 白名单仍未做，单 Key 预算用 `isolation.limits` 的 (client,agent) 预算。
 21. 管理面远程化：TLS、RBAC、OIDC/SSO，或明确「必须反代」。当前单静态 token + 仅回环。——待定。
 22. 多副本：限流与熔断 Redis 化。——待定：单机优先还是多副本优先。
 23. 请求/响应钩子扩展点（guardrails / 内容审核）。——待定。

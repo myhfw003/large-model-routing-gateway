@@ -36,6 +36,8 @@ type Deps struct {
 	Version       string
 	Health        *health.Registry
 	Keys          *identity.KeyRing
+	// ManagedKeys 是看板/CLI 创建的托管虚拟 Key 存储；nil 表示托管 Key 未启用。
+	ManagedKeys *identity.ManagedStore
 	Quota         *quota.Manager
 	Usage         UsageQuerier
 	// Metrics 提供路由绕过计数；nil 表示指标未启用。
@@ -107,6 +109,8 @@ func New(d Deps) (*Server, error) {
 	r.Get("/admin/decisions", s.handleDecisions)
 	r.Get("/admin/decisions/replay", s.handleDecisionReplay)
 	r.Get("/admin/keys", s.handleKeys)
+	r.Post("/admin/keys", s.handleKeyCreate)
+	r.Delete("/admin/keys/{name}", s.handleKeyRevoke)
 	r.Get("/admin/usage/summary", s.handleUsageSummary)
 	r.Get("/admin/usage/series", s.handleUsageSeries)
 	r.Get("/admin/usage/period", s.handleUsagePeriod)

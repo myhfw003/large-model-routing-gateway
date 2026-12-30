@@ -111,7 +111,7 @@ func usage() {
 
 管理命令（经 loopback 管理 API）:
   status · config get|set|unset|reload|diff|history|restore · model list|show|enable|disable|pin|unpin|pins
-  quota status|set|cooldown clear · agent list|snippet · decision tail|replay · key list
+  quota status|set|cooldown clear · agent list|snippet · decision tail|replay · key list|create|revoke
   payg on|off|status        临时放行按量模型（MiniMax 额度用尽时用 DeepSeek 顶上）
   usage [--since 24h] [--group-by model] [--json]   按模型/厂商/客户端/Agent/会话(session) 汇总用量
   usage --by day|week|month [--since 30d|2026-11-01] [--group-by model] [--json]
@@ -182,7 +182,11 @@ func cmdServe(args []string) error {
 	if _, err := cost.ParseSchedule(cfg.Pricing.PeakHours); err != nil {
 		return fmt.Errorf("pricing.peak_hours 无法解析: %w", err)
 	}
-	keys, keyWarnings, err := identity.NewKeyRing(cfg, os.Getenv)
+	managedKeys, err := identity.OpenManagedStore(cfg.Server.KeyFile)
+	if err != nil {
+		return err
+	}
+	keys, keyWarnings, err := identity.NewKeyRingWithManaged(cfg, os.Getenv, managedKeys)
 	if err != nil {
 		return err
 	}
@@ -280,7 +284,7 @@ func cmdServe(args []string) error {
 		if _, err := cost.ParseSchedule(next.Pricing.PeakHours); err != nil {
 			return fmt.Errorf("pricing.peak_hours 无法解析: %w", err)
 		}
-		newKeys, warnings, err := identity.NewKeyRing(next, os.Getenv)
+		newKeys, warnings, err := identity.NewKeyRingWithManaged(next, os.Getenv, managedKeys)
 		if err != nil {
 			return err
 		}
@@ -336,6 +340,7 @@ func cmdServe(args []string) error {
 			OverridesPath:    cfg.Admin.OverridesFile,
 			Version:          version,
 			Health:           breaker,
+			ManagedKeys:      managedKeys,
 			Quota:            quotaManager,
 			Usage:            usageQuerier,
 			Metrics:          prom,
@@ -368,6 +373,7 @@ func cmdServe(args []string) error {
 		}
 		uiSrv, err := webui.New(webui.Deps{
 			Config:      store,
+			ManagedKeys: managedKeys,
 			Usage:       uiUsage,
 			Quota:       quotaManager,
 			Health:      breaker,
@@ -586,7 +592,13 @@ func cmdDoctor(args []string) error {
 	}
 
 	if cfg != nil {
-		_, warnings, err := identity.NewKeyRing(cfg, os.Getenv)
+		managed, merr := identity.OpenManagedStore(cfg.Server.KeyFile)
+		if merr != nil {
+			add("托管 Key", false, merr.Error())
+		} else if n := managed.ActiveCount(); n > 0 {
+			add("托管 Key", true, fmt.Sprintf("%s 中有 %d 把有效托管 Key", managed.Path(), n))
+		}
+		_, warnings, err := identity.NewKeyRingWithManaged(cfg, os.Getenv, managed)
 		if err != nil {
 			add("虚拟 Key", false, err.Error())
 		} else {

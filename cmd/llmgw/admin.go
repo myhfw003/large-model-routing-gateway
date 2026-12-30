@@ -1210,6 +1210,16 @@ func usageCells(row usageRow) []string {
 }
 
 func cmdKey(args []string) error {
+	if len(args) > 0 {
+		switch args[0] {
+		case "create":
+			return cmdKeyCreate(args[1:])
+		case "revoke":
+			return cmdKeyRevoke(args[1:])
+		case "list":
+			args = args[1:]
+		}
+	}
 	c, err := newAdminClient()
 	if err != nil {
 		return err
@@ -1223,19 +1233,109 @@ func cmdKey(args []string) error {
 	}
 	var resp struct {
 		Keys []struct {
-			Name string `json:"name"`
-			Env  string `json:"env"`
-			Pin  string `json:"pin"`
+			Name      string `json:"name"`
+			Source    string `json:"source"`
+			Env       string `json:"env"`
+			Pin       string `json:"pin"`
+			Note      string `json:"note"`
+			ExpiresAt string `json:"expires_at"`
+			Expired   bool   `json:"expired"`
 		} `json:"keys"`
 	}
 	if err := json.Unmarshal(data, &resp); err != nil {
 		return &exitError{Code: 1, Msg: err.Error()}
 	}
-	fmt.Printf("%-16s %-20s %s\n", "NAME", "ENV", "PIN")
+	fmt.Printf("%-16s %-8s %-24s %-12s %s\n", "NAME", "SOURCE", "ENV/NOTE", "EXPIRES", "STATUS")
 	for _, k := range resp.Keys {
-		fmt.Printf("%-16s %-20s %s\n", k.Name, k.Env, orNone(k.Pin))
+		detail := k.Env
+		if k.Source == "managed" {
+			detail = k.Note
+		}
+		status := "active"
+		if k.Expired {
+			status = "expired"
+		}
+		fmt.Printf("%-16s %-8s %-24s %-12s %s\n", k.Name, orNone(k.Source), orNone(detail), orNone(k.ExpiresAt), status)
 	}
 	return nil
+}
+
+func cmdKeyCreate(args []string) error {
+	name := firstPositional(args, "--note", "--expires", "--json")
+	if name == "" {
+		return &exitError{Code: 1, Msg: "用法: llmgw key create <名称> [--note 备注] [--expires YYYY-MM-DD]"}
+	}
+	body := map[string]any{
+		"name":       name,
+		"note":       flagValue(args, "--note"),
+		"expires_at": flagValue(args, "--expires"),
+	}
+	c, err := newAdminClient()
+	if err != nil {
+		return err
+	}
+	data, err := c.do(http.MethodPost, "/admin/keys", body)
+	if err != nil {
+		return err
+	}
+	if hasFlag(args, "--json") {
+		return printJSON(data)
+	}
+	var resp struct {
+		Name      string `json:"name"`
+		Secret    string `json:"secret"`
+		ExpiresAt string `json:"expires_at"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return &exitError{Code: 1, Msg: err.Error()}
+	}
+	fmt.Printf("已创建虚拟 Key %s\n", resp.Name)
+	fmt.Printf("密钥: %s\n", resp.Secret)
+	if resp.ExpiresAt != "" {
+		fmt.Printf("到期时间: %s\n", resp.ExpiresAt)
+	}
+	return nil
+}
+
+func cmdKeyRevoke(args []string) error {
+	name := firstPositional(args, "--json")
+	if name == "" {
+		return &exitError{Code: 1, Msg: "用法: llmgw key revoke <名称>"}
+	}
+	c, err := newAdminClient()
+	if err != nil {
+		return err
+	}
+	data, err := c.do(http.MethodDelete, "/admin/keys/"+url.PathEscape(name), nil)
+	if err != nil {
+		return err
+	}
+	if hasFlag(args, "--json") {
+		return printJSON(data)
+	}
+	fmt.Printf("已撤销虚拟 Key %s\n", name)
+	return nil
+}
+
+// firstPositional 返回第一个位置参数。valueFlags 是带值的选项名，
+// 它们后面的那个参数是选项值，不算位置参数。
+func firstPositional(args []string, valueFlags ...string) string {
+	value := make(map[string]bool, len(valueFlags))
+	for _, f := range valueFlags {
+		value[f] = true
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if value[a] {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "--") {
+			continue
+		}
+		return a
+	}
+	return ""
 }
 
 func printJSON(data json.RawMessage) error {

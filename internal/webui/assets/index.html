@@ -111,6 +111,51 @@
     </section>
 
     <section class="card">
+      <h2 class="card-title">按 Key 用量</h2>
+      <p class="card-sub">按虚拟 Key（client）归属；每台主机或每个人分配一个 Key 即可区分消耗</p>
+      <div class="table-wrap">
+        <table id="by-client">
+          <thead>
+            <tr>
+              <th>Key / 客户端</th>
+              <th class="num">调用</th>
+              <th class="num">失败</th>
+              <th class="num">请求 token</th>
+              <th class="num">输出 token</th>
+              <th class="num">成本(元)</th>
+              <th class="num">平均耗时</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card" id="keys-card">
+      <h2 class="card-title">虚拟 Key 管理</h2>
+      <p class="card-sub">看板创建与撤销即时生效；配置文件 server.api_keys 声明的 Key 在此只读</p>
+      <form id="key-create" class="key-form">
+        <input id="key-name" type="text" maxlength="64" placeholder="名称，如 laohu-mac" autocomplete="off" required>
+        <input id="key-note" type="text" maxlength="128" placeholder="备注（可选）" autocomplete="off">
+        <input id="key-expires" type="date" title="到期日（可选）" aria-label="到期日（可选）">
+        <button class="btn primary" type="submit">创建 Key</button>
+        <span id="key-error" class="error" role="alert"></span>
+      </form>
+      <div id="key-created" class="key-created hidden"></div>
+      <div class="table-wrap">
+        <table id="keys">
+          <thead>
+            <tr>
+              <th>名称</th><th>来源</th><th>密钥 / 环境变量</th><th>备注</th>
+              <th>创建时间</th><th>到期</th><th>状态</th><th>操作</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
       <h2 class="card-title">模型池</h2>
       <div class="table-wrap">
         <table id="models">

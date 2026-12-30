@@ -34,6 +34,7 @@ import (
 
 	"github.com/myhfw003/large-model-routing-gateway/internal/config"
 	"github.com/myhfw003/large-model-routing-gateway/internal/health"
+	"github.com/myhfw003/large-model-routing-gateway/internal/identity"
 	"github.com/myhfw003/large-model-routing-gateway/internal/quota"
 	"github.com/myhfw003/large-model-routing-gateway/internal/usage"
 )
@@ -59,7 +60,9 @@ type Deps struct {
 	Quota   *quota.Manager
 	Health  *health.Registry
 	Token   string // 管理令牌，登录时校验
-	Version string
+	// ManagedKeys 是看板创建/撤销的托管虚拟 Key 存储；nil 表示只读展示配置里的 Key。
+	ManagedKeys *identity.ManagedStore
+	Version     string
 	Addr    string
 	// SessionTTL 是登录会话有效期。
 	SessionTTL time.Duration
@@ -120,6 +123,9 @@ func New(d Deps) (*Server, error) {
 		r.Group(func(r chi.Router) {
 			r.Use(s.requireSession)
 			r.Get("/dashboard", s.handleDashboard)
+			r.Get("/keys", s.handleKeysList)
+			r.Post("/keys", s.handleKeyCreate)
+			r.Delete("/keys/{name}", s.handleKeyRevoke)
 		})
 	})
 	s.mux = r
@@ -372,6 +378,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		"status":       s.statusView(cfg),
 		"quota":        s.quotaView(r.Context()),
 		"models":       s.modelsView(cfg),
+		"keys":         identity.ListKeyInfos(cfg, s.deps.ManagedKeys),
 	}
 
 	if s.deps.Usage == nil || !s.deps.Usage.Available() {
@@ -388,6 +395,12 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	}
 	// 看板只展示带厂商前缀的显示名（oc- / mm- / dp-），模型实际 ID 与调用不变。
 	usage.RenameSummaryModels(summary.Rows, cfg.ModelDisplayName)
+	// 按虚拟 Key（client）汇总：回答「哪台主机/哪个人用了多少」。
+	byClient, err := s.deps.Usage.Summary(r.Context(), win.Since, usage.GroupByClient, win.Until)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("汇总客户端用量失败: %v", err)})
+		return
+	}
 	series, err := s.deps.Usage.Series(r.Context(), win.Since, usage.DefaultBucket(win.Span), usage.GroupByModel)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("查询时间序列失败: %v", err)})
@@ -416,6 +429,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		"available": true,
 		"total":     summary.Total,
 		"by_model":  summary.Rows,
+		"by_client": byClient.Rows,
 		"series":    series,
 	}
 	for i := range recent {
@@ -724,4 +738,83 @@ func (g *loginGuard) allow(remote string) bool {
 	}
 	rec.count++
 	return true
+}
+
+/* ---------- 虚拟 Key 管理 ---------- */
+
+// handleKeysList 返回配置里的 Key 与托管 Key 的合并列表。
+func (s *Server) handleKeysList(w http.ResponseWriter, r *http.Request) {
+	cfg := s.deps.Config.Get()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"keys":    identity.ListKeyInfos(cfg, s.deps.ManagedKeys),
+		"managed": s.deps.ManagedKeys != nil,
+	})
+}
+
+// handleKeyCreate 在看板上创建一把托管虚拟 Key，返回明文密钥供复制。
+func (s *Server) handleKeyCreate(w http.ResponseWriter, r *http.Request) {
+	if s.deps.ManagedKeys == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "托管 Key 未启用（server.key_file 未配置）"})
+		return
+	}
+	var body struct {
+		Name      string `json:"name"`
+		Note      string `json:"note"`
+		ExpiresAt string `json:"expires_at"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
+		return
+	}
+	cfg := s.deps.Config.Get()
+	name := strings.TrimSpace(body.Name)
+	for _, k := range cfg.Server.APIKeys {
+		if k.Name == name {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": fmt.Sprintf("Key 名称 %q 已被配置文件 server.api_keys 占用，请换一个名称", name),
+			})
+			return
+		}
+	}
+	key, err := s.deps.ManagedKeys.Create(body.Name, body.Note, body.ExpiresAt)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	log.Printf("看板创建虚拟 Key: %s（来源 %s）", key.Name, r.RemoteAddr)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"name":       key.Name,
+		"secret":     key.Secret,
+		"note":       key.Note,
+		"created_at": key.CreatedAt,
+		"expires_at": key.ExpiresAt,
+	})
+}
+
+// handleKeyRevoke 撤销一把托管虚拟 Key（配置里的 Key 不可在此撤销）。
+func (s *Server) handleKeyRevoke(w http.ResponseWriter, r *http.Request) {
+	if s.deps.ManagedKeys == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "托管 Key 未启用（server.key_file 未配置）"})
+		return
+	}
+	name := chi.URLParam(r, "name")
+	cfg := s.deps.Config.Get()
+	for _, k := range cfg.Server.APIKeys {
+		if k.Name == name {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": fmt.Sprintf("Key %q 由配置文件 server.api_keys 声明，请在配置中删除", name),
+			})
+			return
+		}
+	}
+	if err := s.deps.ManagedKeys.Revoke(name); err != nil {
+		if errors.Is(err, identity.ErrManagedKeyNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": fmt.Sprintf("托管 Key %q 不存在", name)})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	log.Printf("看板撤销虚拟 Key: %s（来源 %s）", name, r.RemoteAddr)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "name": name})
 }

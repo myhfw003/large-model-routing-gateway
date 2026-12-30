@@ -22,6 +22,7 @@ server:
     - { name: codex,       env: GW_KEY_CODEX }        # 可加 expires_at: 2027-01-31 到期自动失效，便于轮换
     - { name: workbuddy,   env: GW_KEY_WORKBUDDY }
     - { name: generic,     env: GATEWAY_API_KEY }
+  key_file: "data/virtual-keys.json"   # 看板/CLI 创建的托管 Key 落盘位置（JSON，0600）；与上面的 Key 按名称合并
 
 admin:                       # 管理面：CLI 与 loopback 管理 API，见 §10
   enabled: true

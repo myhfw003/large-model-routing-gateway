@@ -435,6 +435,58 @@ th.share, td.share { width: 150px; }
 
 .empty { color: var(--ink-2); font-size: 13px; padding: 12px 2px; }
 
+/* ---------- 虚拟 Key 管理 ---------- */
+.key-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+.key-form input {
+  padding: 7px 10px;
+  background: var(--page);
+  border: 1px solid var(--axis);
+  border-radius: 8px;
+  color: var(--ink);
+  font-size: 13px;
+  font-family: inherit;
+}
+.key-form input:focus-visible { outline: 2px solid var(--series-1); outline-offset: 1px; }
+.key-form input[type="date"] { color-scheme: dark; }
+.key-form .btn.primary {
+  width: auto;
+  margin-top: 0;
+  padding: 7px 12px;
+  font-size: 13px;
+}
+.key-form .error { margin: 0; min-height: 0; }
+.key-created {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 13px;
+}
+.key-secret {
+  background: var(--surface-raised);
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  word-break: break-all;
+}
+.key-created .key-secret { background: var(--page); }
+.key-ops { display: flex; gap: 6px; align-items: center; }
+.btn.danger { color: var(--critical); }
+.btn.danger:hover { border-color: var(--critical); }
+.key-readonly { color: var(--ink-3); font-size: 12px; }
+
 .foot {
   max-width: 1440px;
   margin: 0 auto;

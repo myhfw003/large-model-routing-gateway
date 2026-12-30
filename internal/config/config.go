@@ -90,6 +90,9 @@ type ServerConfig struct {
 	MaxConcurrentStreams int      `yaml:"max_concurrent_streams"`
 	AllowAnonymous       bool     `yaml:"allow_anonymous"`
 	APIKeys              []APIKey `yaml:"api_keys"`
+	// KeyFile 是看板/CLI 创建的托管虚拟 Key 的落盘位置（JSON，权限 0600）。
+	// 与 server.api_keys（环境变量引用）按名称合并；为空时默认 data/virtual-keys.json。
+	KeyFile string `yaml:"key_file"`
 	// ShutdownTimeout 是收到 SIGTERM 后等待在途请求（含长 SSE）结束的上限，默认 60s。
 	ShutdownTimeout Duration `yaml:"shutdown_timeout"`
 	// AuthFailLimit 是同一客户端 IP 在 AuthFailWindow 内认证失败次数的上限，

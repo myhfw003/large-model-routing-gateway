@@ -226,6 +226,8 @@ function render(d) {
   renderChart(d, 'calls', 'calls');
   renderChart(d, 'cost', 'cost');
   renderByModel(d);
+  renderByClient(d);
+  renderKeys(d);
   renderModels(d);
   renderRecent(d);
   $('foot-meta').textContent = '数据生成于 ' + fmtTime(d.generated_at) + '，统计范围 ' + windowLabel(w.label);
@@ -870,6 +872,147 @@ function renderByModel(d) {
     ]));
   });
 }
+
+function renderByClient(d) {
+  const tbody = document.querySelector('#by-client tbody');
+  clear(tbody);
+  const u = d.usage;
+  if (!u || !u.available || !u.by_client || !u.by_client.length) {
+    tbody.appendChild(h('tr', null, [h('td', { class: 'empty', colSpan: 7, text: '统计范围内没有数据' })]));
+    return;
+  }
+  u.by_client.forEach((r) => {
+    tbody.appendChild(h('tr', null, [
+      h('td', { text: r.key || '（未携带 Key）' }),
+      h('td', { class: 'num', text: fmtInt(r.calls) }),
+      h('td', { class: 'num', text: fmtInt(r.errors) }),
+      h('td', { class: 'num', text: fmtInt(r.input_tokens) }),
+      h('td', { class: 'num', text: fmtInt(r.output_tokens) }),
+      h('td', { class: 'num', text: fmtMoney(r.cost) }),
+      h('td', { class: 'num', text: fmtMs(r.avg_duration_ms) }),
+    ]));
+  });
+}
+
+function renderKeys(d) {
+  const tbody = document.querySelector('#keys tbody');
+  clear(tbody);
+  const list = d.keys || [];
+  if (!list.length) {
+    tbody.appendChild(h('tr', null, [h('td', { class: 'empty', colSpan: 8, text: '没有虚拟 Key' })]));
+    return;
+  }
+  list.forEach((k) => {
+    const managed = k.source === 'managed';
+    const status = k.expired ? chip('bad', '✕', '已过期') : chip('ok', '●', '有效');
+    const secretCell = managed
+      ? h('td', null, [h('code', { class: 'key-secret', text: k.secret || '' })])
+      : h('td', { text: k.env ? 'env:' + k.env : '-' });
+    const ops = h('td', { class: 'key-ops' });
+    if (managed) {
+      ops.appendChild(copyButton(k.secret || ''));
+      ops.appendChild(buttonEl('撤销', 'btn ghost sm danger', () => revokeKey(k.name)));
+    } else {
+      ops.appendChild(h('span', { class: 'key-readonly', text: '配置文件' }));
+    }
+    tbody.appendChild(h('tr', null, [
+      h('td', { text: k.name }),
+      h('td', { text: managed ? '看板创建' : '配置文件' }),
+      secretCell,
+      h('td', { text: k.note || '-' }),
+      h('td', { text: k.created_at ? fmtTime(k.created_at) : '-' }),
+      h('td', { text: k.expires_at || '永不过期' }),
+      h('td', null, [status]),
+      ops,
+    ]));
+  });
+}
+
+function buttonEl(label, cls, onClick) {
+  const btn = h('button', { class: cls, type: 'button', text: label });
+  btn.addEventListener('click', onClick);
+  return btn;
+}
+
+function copyButton(text) {
+  const btn = buttonEl('复制', 'btn ghost sm', async () => {
+    const ok = await copyText(text);
+    btn.textContent = ok ? '已复制' : '复制失败';
+    setTimeout(() => { btn.textContent = '复制'; }, 1500);
+  });
+  return btn;
+}
+
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (e) { /* 走兜底 */ }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function revokeKey(name) {
+  const ok = window.confirm('撤销 Key「' + name + '」？使用该 Key 的客户端会立即无法请求。');
+  if (!ok) return;
+  try {
+    await api('/ui/api/keys/' + encodeURIComponent(name), { method: 'DELETE' });
+    await load();
+  } catch (e) {
+    if (e.status === 401) { showLogin(); return; }
+    window.alert('撤销失败：' + e.message);
+  }
+}
+
+function showCreatedKey(created) {
+  const host = $('key-created');
+  clear(host);
+  host.appendChild(h('span', { text: '已创建 Key「' + created.name + '」，请复制密钥配置到客户端：' }));
+  host.appendChild(h('code', { class: 'key-secret', text: created.secret }));
+  host.appendChild(copyButton(created.secret));
+  host.classList.remove('hidden');
+}
+
+$('key-create').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const errEl = $('key-error');
+  errEl.textContent = '';
+  const payload = {
+    name: $('key-name').value.trim(),
+    note: $('key-note').value.trim(),
+    expires_at: $('key-expires').value,
+  };
+  if (!payload.name) { errEl.textContent = '请填写名称'; return; }
+  try {
+    const created = await api('/ui/api/keys', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    $('key-name').value = '';
+    $('key-note').value = '';
+    $('key-expires').value = '';
+    showCreatedKey(created);
+    await load();
+  } catch (e) {
+    if (e.status === 401) { showLogin(); return; }
+    errEl.textContent = e.message;
+  }
+});
 
 function renderModels(d) {
   const tbody = document.querySelector('#models tbody');

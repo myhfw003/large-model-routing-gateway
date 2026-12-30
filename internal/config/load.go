@@ -74,6 +74,9 @@ func parse(data []byte) (*Config, error) {
 // applyDefaults 填充省略项。默认值只在字段为零值时生效。
 func (c *Config) applyDefaults() {
 	s := &c.Server
+	if s.KeyFile == "" {
+		s.KeyFile = "data/virtual-keys.json"
+	}
 	if s.ReadTimeout == 0 {
 		s.ReadTimeout = Duration(30 * time.Second)
 	}

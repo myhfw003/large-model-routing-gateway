@@ -19,6 +19,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/myhfw003/large-model-routing-gateway/internal/config"
+	"github.com/myhfw003/large-model-routing-gateway/internal/identity"
 	"github.com/myhfw003/large-model-routing-gateway/internal/router"
 )
 
@@ -907,16 +908,82 @@ func (s *Server) handleDecisionReplay(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request) {
 	cfg := s.deps.Config.Get()
-	type item struct {
-		Name string `json:"name"`
-		Env  string `json:"env"`
-		Pin  string `json:"pin,omitempty"`
+	keys := identity.ListKeyInfos(cfg, s.deps.ManagedKeys)
+	writeAdminJSON(w, http.StatusOK, map[string]any{"keys": keys})
+}
+
+// handleKeyCreate 创建一把托管虚拟 Key，返回包含明文密钥的条目（仅此一次由调用方保存）。
+func (s *Server) handleKeyCreate(w http.ResponseWriter, r *http.Request) {
+	if s.deps.ManagedKeys == nil {
+		writeAdminError(w, http.StatusNotImplemented, "托管 Key 未启用（server.key_file 未配置）")
+		return
 	}
-	out := make([]item, 0, len(cfg.Server.APIKeys))
+	var body struct {
+		Name      string `json:"name"`
+		Note      string `json:"note"`
+		ExpiresAt string `json:"expires_at"`
+	}
+	if err := s.decodeBody(r, &body); err != nil {
+		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// 重名校验需要看到配置里的 Key：直接用当前配置快照包一层。
+	cfg := s.deps.Config.Get()
+	key, err := s.createManagedKey(cfg, body.Name, body.Note, body.ExpiresAt)
+	if err != nil {
+		s.audit.write(auditEntry{
+			Remote: r.RemoteAddr, Command: "key create", Path: body.Name,
+			Result: "失败", Error: err.Error(),
+		})
+		writeAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.audit.write(auditEntry{
+		Remote: r.RemoteAddr, Command: "key create", Path: key.Name,
+		Result: "成功",
+	})
+	writeAdminJSON(w, http.StatusCreated, map[string]any{
+		"name":       key.Name,
+		"secret":     key.Secret,
+		"note":       key.Note,
+		"created_at": key.CreatedAt,
+		"expires_at": key.ExpiresAt,
+	})
+}
+
+func (s *Server) createManagedKey(cfg *config.Config, name, note, expiresAt string) (identity.ManagedKey, error) {
+	trimmed := strings.TrimSpace(name)
 	for _, k := range cfg.Server.APIKeys {
-		out = append(out, item{Name: k.Name, Env: k.Env, Pin: k.Pin})
+		if k.Name == trimmed {
+			return identity.ManagedKey{}, fmt.Errorf("Key 名称 %q 已被配置文件 server.api_keys 占用，请换一个名称", trimmed)
+		}
 	}
-	writeAdminJSON(w, http.StatusOK, map[string]any{"keys": out})
+	return s.deps.ManagedKeys.Create(name, note, expiresAt)
+}
+
+func (s *Server) handleKeyRevoke(w http.ResponseWriter, r *http.Request) {
+	if s.deps.ManagedKeys == nil {
+		writeAdminError(w, http.StatusNotImplemented, "托管 Key 未启用（server.key_file 未配置）")
+		return
+	}
+	name := chi.URLParam(r, "name")
+	if hasAPIKey(s.deps.Config.Get(), name) {
+		writeAdminError(w, http.StatusBadRequest, fmt.Sprintf("Key %q 由配置文件 server.api_keys 声明，请修改配置删除", name))
+		return
+	}
+	if err := s.deps.ManagedKeys.Revoke(name); err != nil {
+		if errors.Is(err, identity.ErrManagedKeyNotFound) {
+			writeAdminError(w, http.StatusNotFound, fmt.Sprintf("托管 Key %q 不存在", name))
+			return
+		}
+		writeAdminError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit.write(auditEntry{
+		Remote: r.RemoteAddr, Command: "key revoke", Path: name,
+		Result: "成功",
+	})
+	writeAdminJSON(w, http.StatusOK, map[string]any{"ok": true, "name": name})
 }
 
 // --- 辅助 ---
@@ -979,7 +1046,7 @@ func (s *Server) commitOverrides(overrides map[string]any, apply bool) error {
 // restartRequired 判断设置是否属于「写入覆盖但需重启才生效」（§10.4）。
 func restartRequired(path string) bool {
 	for _, prefix := range []string{
-		"server.addr", "admin.addr", "admin.token_env", "admin.overrides_file",
+		"server.addr", "server.key_file", "admin.addr", "admin.token_env", "admin.overrides_file",
 		"redis.", "protocols.", "telemetry.decision_log", "telemetry.shadow_log", "telemetry.metrics_addr",
 		"telemetry.usage_db", "telemetry.usage_retention",
 	} {
