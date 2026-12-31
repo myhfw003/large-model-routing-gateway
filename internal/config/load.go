@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -196,6 +198,19 @@ func (c *Config) applyDefaults() {
 	if au.SessionTTL == 0 {
 		au.SessionTTL = Duration(12 * time.Hour)
 	}
+
+	for i := range c.FreeModels.Sources {
+		src := &c.FreeModels.Sources[i]
+		if src.Interval == 0 {
+			src.Interval = Duration(6 * time.Hour)
+		}
+		if src.Tier == "" {
+			src.Tier = TierLight
+		}
+		if src.Quality == 0 {
+			src.Quality = 0.75
+		}
+	}
 	if a.TokenFile != "" {
 		if au.CredentialsFile == "" {
 			au.CredentialsFile = filepath.Join(filepath.Dir(a.TokenFile), "admin-console.json")
@@ -301,17 +316,89 @@ func DefaultAdminTokenFile() string { return defaultAdminTokenFile() }
 // Store 持有当前生效的配置快照。读路径无锁，热加载时整体替换。
 type Store struct {
 	ptr atomic.Pointer[Config]
+	// base 是最近一次 Set 的外部配置；dyn 是按 provider 分组的动态模型
+	// （免费模型自动发现写入），Get 返回 base + dyn 合并后的快照。
+	mu   sync.Mutex
+	base *Config
+	dyn  map[string][]ModelConfig
 }
 
 // NewStore 以一份已校验的配置创建快照。
 func NewStore(c *Config) *Store {
 	s := &Store{}
-	s.ptr.Store(c)
+	s.Set(c)
 	return s
 }
 
 // Get 返回当前配置快照。调用方不得修改返回值。
 func (s *Store) Get() *Config { return s.ptr.Load() }
 
-// Set 整体替换配置快照。
-func (s *Store) Set(c *Config) { s.ptr.Store(c) }
+// Set 整体替换配置快照（保留已写入的动态模型叠加）。
+func (s *Store) Set(c *Config) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.base = c
+	s.ptr.Store(s.mergedLocked())
+}
+
+// SetDynamicModels 替换某个 provider 的动态模型（如自动发现的免费模型），
+// 立即对路由与模型池查询生效。传空切片即清除该 provider 的动态模型。
+func (s *Store) SetDynamicModels(provider string, models []ModelConfig) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dyn == nil {
+		s.dyn = make(map[string][]ModelConfig)
+	}
+	if len(models) == 0 {
+		delete(s.dyn, provider)
+	} else {
+		s.dyn[provider] = append([]ModelConfig(nil), models...)
+	}
+	if s.base != nil {
+		s.ptr.Store(s.mergedLocked())
+	}
+}
+
+// IsDynamicModel 判断某个模型是否来自动态叠加层（免费模型自动发现），
+// 而非配置文件里手工声明的模型。
+func (s *Store) IsDynamicModel(provider, id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, m := range s.dyn[provider] {
+		if m.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Store) mergedLocked() *Config {
+	if s.base == nil || len(s.dyn) == 0 {
+		return s.base
+	}
+	eff := *s.base
+	seen := make(map[string]bool, len(s.base.Models))
+	models := make([]ModelConfig, 0, len(s.base.Models)+8)
+	for _, m := range s.base.Models {
+		seen[m.Provider+"/"+m.ID] = true
+		models = append(models, m)
+	}
+	providers := make([]string, 0, len(s.dyn))
+	for p := range s.dyn {
+		providers = append(providers, p)
+	}
+	sort.Strings(providers)
+	for _, p := range providers {
+		for _, m := range s.dyn[p] {
+			ref := m.Provider + "/" + m.ID
+			if seen[ref] {
+				// 配置里手工写了同 ID 的模型时，以手工配置为准。
+				continue
+			}
+			seen[ref] = true
+			models = append(models, m)
+		}
+	}
+	eff.Models = models
+	return &eff
+}

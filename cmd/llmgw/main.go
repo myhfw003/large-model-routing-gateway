@@ -25,6 +25,7 @@ import (
 	"github.com/myhfw003/large-model-routing-gateway/internal/config"
 	"github.com/myhfw003/large-model-routing-gateway/internal/console"
 	"github.com/myhfw003/large-model-routing-gateway/internal/cost"
+	"github.com/myhfw003/large-model-routing-gateway/internal/freemodels"
 	"github.com/myhfw003/large-model-routing-gateway/internal/health"
 	"github.com/myhfw003/large-model-routing-gateway/internal/identity"
 	"github.com/myhfw003/large-model-routing-gateway/internal/limit"
@@ -219,6 +220,8 @@ func cmdServe(args []string) error {
 	}
 
 	store := config.NewStore(cfg)
+	// 免费模型自动发现：定期拉取配置的 provider 免费模型名单，写入动态模型叠加层。
+	go freemodels.New(store, os.Getenv, nil).Run(ctx)
 	breaker := health.NewWith(healthConfig(cfg.Health))
 	quotaManager, rdb := setupQuota(ctx, cfg, store, providers.HTTPClient())
 	prom := metrics.New()

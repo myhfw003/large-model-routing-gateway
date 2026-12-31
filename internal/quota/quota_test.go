@@ -540,3 +540,51 @@ func TestParseOpenCodeUsage(t *testing.T) {
 		t.Error("缺 rolling 应报错")
 	}
 }
+
+// 周/月窗口到限同样要让该套餐的模型被硬过滤掉（此前只看 5 小时窗口）。
+func TestWeekMonthQuotaGate(t *testing.T) {
+	m, backend := testManager(t)
+	now := time.Now()
+	base := Snapshot{
+		PctRemaining:    80,
+		WindowStart:     now.Add(-time.Hour),
+		ResetAt:         now.Add(time.Hour),
+		SyncedAt:        now,
+		WeeklyAvailable: true, WeeklyPct: 60, WeeklyStatus: 1, WeeklyResetAt: now.Add(24 * time.Hour),
+		MonthlyAvailable: true, MonthlyPct: 50, MonthlyStatus: 1, MonthlyResetAt: now.Add(72 * time.Hour),
+	}
+	set := func(mod func(*Snapshot)) (bool, string) {
+		snap := base
+		mod(&snap)
+		if err := backend.SetSnapshot(context.Background(), "plan", snap); err != nil {
+			t.Fatal(err)
+		}
+		return m.Allowed(testModel(), 1000, now)
+	}
+
+	if ok, reason := set(func(*Snapshot) {}); !ok {
+		t.Fatalf("周/月都充足时应放行，实际拒绝：%s", reason)
+	}
+	if ok, reason := set(func(s *Snapshot) { s.WeeklyPct = 1 }); ok || !strings.Contains(reason, "周限额") {
+		t.Errorf("周限额到限应拒绝，实际 ok=%v reason=%q", ok, reason)
+	}
+	if ok, reason := set(func(s *Snapshot) { s.WeeklyStatus = 2 }); ok || !strings.Contains(reason, "周限额") {
+		t.Errorf("周状态异常应拒绝，实际 ok=%v reason=%q", ok, reason)
+	}
+	if ok, reason := set(func(s *Snapshot) { s.MonthlyPct = 0 }); ok || !strings.Contains(reason, "月限额") {
+		t.Errorf("月限额到限应拒绝，实际 ok=%v reason=%q", ok, reason)
+	}
+	if ok, reason := set(func(s *Snapshot) { s.MonthlyStatus = 2 }); ok || !strings.Contains(reason, "月限额") {
+		t.Errorf("月状态异常应拒绝，实际 ok=%v reason=%q", ok, reason)
+	}
+
+	// Exhausted 也要把周/月窗口算进去（上游报额度错误时的即时判断）。
+	snap := base
+	snap.WeeklyPct = 0
+	if err := backend.SetSnapshot(context.Background(), "plan", snap); err != nil {
+		t.Fatal(err)
+	}
+	if ex, err := m.Exhausted(context.Background(), "plan"); err != nil || !ex {
+		t.Errorf("周限额见底时 Exhausted 应返回 true，实际 %v err=%v", ex, err)
+	}
+}

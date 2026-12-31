@@ -155,6 +155,11 @@ func (m *Manager) Allowed(model config.ModelConfig, estTokens int, now time.Time
 	if !ok {
 		return false, "尚无官方余量快照"
 	}
+	// 周/月窗口同样参与闸门：任一窗口到限，该套餐的模型都不再放行，
+	// 让路由器自动换到别的套餐或免费模型（不可能出现「周限额用完还能跑」）。
+	if reason := weekMonthGate(snap); reason != "" {
+		return false, reason
+	}
 
 	safety, hardStop := m.gateParams(plan, snap, now)
 	if hardStop != "" {
@@ -191,7 +196,39 @@ func (m *Manager) Exhausted(ctx context.Context, plan string) (bool, error) {
 	if !ok {
 		return false, nil
 	}
-	return snap.PctRemaining <= 1, nil
+	if snap.PctRemaining <= 1 || weekMonthGate(snap) != "" {
+		return true, nil
+	}
+	return false, nil
+}
+
+// weekMonthGate 判断可选的周/月窗口是否已到限或受限。返回空串表示放行。
+// 与 5 小时窗口同口径：剩余 <= 1 视为见底；状态不是 ok（status 大于 1）也拒绝。
+func weekMonthGate(snap Snapshot) string {
+	if snap.WeeklyAvailable {
+		switch {
+		case snap.WeeklyStatus > 1:
+			return "周限额受限（官方状态异常）"
+		case snap.WeeklyPct <= 1:
+			return fmt.Sprintf("周限额已到（剩余 %.0f%%%s）", snap.WeeklyPct, resetSuffix(snap.WeeklyResetAt))
+		}
+	}
+	if snap.MonthlyAvailable {
+		switch {
+		case snap.MonthlyStatus > 1:
+			return "月限额受限（官方状态异常）"
+		case snap.MonthlyPct <= 1:
+			return fmt.Sprintf("月限额已到（剩余 %.0f%%%s）", snap.MonthlyPct, resetSuffix(snap.MonthlyResetAt))
+		}
+	}
+	return ""
+}
+
+func resetSuffix(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return "，" + t.Format("2006-01-02 15:04") + " 重置"
 }
 
 // SyncNow 立即同步一次指定套餐的余量，不等后台轮询。

@@ -59,7 +59,9 @@ type Config struct {
 	Pricing      PricingConfig             `yaml:"pricing"`
 	Plans        map[string]PlanConfig     `yaml:"plans"`
 	Models       []ModelConfig             `yaml:"models"`
-	Routing      RoutingConfig             `yaml:"routing"`
+	// FreeModels 自动发现并纳入模型池的免费模型（如 OpenCode Go 的贡献者免费模型）。
+	FreeModels FreeModelsConfig `yaml:"free_models"`
+	Routing    RoutingConfig    `yaml:"routing"`
 	// Patches 是按身份定位的运行时补丁（见 patches.go）。
 	// 通常写在覆盖文件里，用来替代「整数组替换」式的覆盖。
 	Patches    PatchesConfig    `yaml:"patches,omitempty"`
@@ -398,6 +400,29 @@ type Price struct {
 	In       float64 `yaml:"in"`
 	Out      float64 `yaml:"out"`
 	CacheHit float64 `yaml:"cache_hit"`
+}
+
+// FreeModelsConfig 配置「自动发现免费模型」：网关定期请求模型列表接口，
+// 把价格为 0 的模型加入模型池的无套餐池（免费池，不占订阅额度）。
+// 免费模型名单会随时变化，所以按 interval 重新拉取，拉不到就保持上一次结果。
+type FreeModelsConfig struct {
+	Enabled *bool             `yaml:"enabled"` // 省略视为启用
+	Sources []FreeModelSource `yaml:"sources"`
+}
+
+// FreeModelsEnabled 判断是否启用免费模型自动发现（默认启用）。
+func (f FreeModelsConfig) FreeModelsEnabled() bool { return f.Enabled == nil || *f.Enabled }
+
+// FreeModelSource 描述一个免费模型来源（OpenAI 风格 GET /models 接口）。
+type FreeModelSource struct {
+	Provider     string   `yaml:"provider"`     // 归属 provider（需在 providers 中定义）
+	ModelsURL    string   `yaml:"models_url"`   // 模型列表地址，如 https://opencode.ai/inference/go/v1/models
+	KeyEnv       string   `yaml:"key_env"`      // 鉴权环境变量；空则用 provider.api_key_env
+	Interval     Duration `yaml:"interval"`     // 重新拉取间隔，默认 6h
+	Tier         string   `yaml:"tier"`         // 纳入模型池的档位，默认 light
+	Quality      float64  `yaml:"quality"`      // 质量分，默认 0.75
+	Priority     int      `yaml:"priority"`     // 同档排序优先级（额度优先级）
+	Capabilities []string `yaml:"capabilities"` // 附加能力；tools/json/vision 会按接口声明自动补齐
 }
 
 // PlanConfig 是一个订阅套餐的额度参数（§6）。

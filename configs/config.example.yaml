@@ -141,6 +141,12 @@ providers:
     payg_key_env: MINIMAX_PAYG_KEY          # 按量 Key，用于额度耗尽后的按量调用；两者不可互换
     timeout: 120s
     text_tool_call: true                    # MiniMax 有时把工具调用写成正文文本；打开后由网关转回结构化工具调用（默认 false）
+  opencode:
+    base_url: "https://opencode.ai/inference/go/openai/v1"
+    api_key_env: OPENCODE_API_KEY
+    timeout: 5m
+    session_header: X-Opencode-Session
+    display_prefix: oc
 
 pricing:                     # 2026-12-07 与 DeepSeek 官方定价页核对一致；单位 元/百万 token
   peak_hours: "Mon-Fri 09:00-12:00,14:00-18:00 Asia/Shanghai"   # 不含中国法定节假日
@@ -169,6 +175,19 @@ plans:
       MiniMax-M4: 15000000          # 「十几 M」
       MiniMax-M3.1-Flash: 150000000 # 「将近 150M」
       DeepSeek-Flash: 100000000     # 2026-12-18 实测：比 M3.1-Flash 每 token 贵约 1.24 倍
+
+free_models:                  # 自动发现免费模型（价格 0、无套餐），定期重新拉取名单
+  enabled: true
+  sources:
+    - provider: opencode
+      models_url: "https://opencode.ai/inference/go/v1/models"
+      key_env: OPENCODE_API_KEY      # 留空则用 provider.api_key_env
+      interval: 1h                   # 名单可能随时变化，按间隔自动重新获取
+      tier: light                    # 纳入模型池的档位
+      quality: 0.80                  # 占位质量分，可按实际表现调整
+      priority: 1                    # 与订阅模型同优先级：订阅可用时靠订阅加权优先，
+                                     # 订阅额度（5 小时/周/月任一见底）用尽后自动切到免费模型
+      capabilities: [tools, json]    # tools/json/vision 也会按接口声明自动补齐
 
 models:                       # quality 全部是占位值，没有测量依据；M4 之后用影子流量与回归集校准
   - id: MiniMax-M4

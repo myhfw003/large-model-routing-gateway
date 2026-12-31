@@ -204,6 +204,32 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if c.FreeModels.FreeModelsEnabled() {
+		for i, src := range c.FreeModels.Sources {
+			name := fmt.Sprintf("free_models.sources[%d]", i)
+			if strings.TrimSpace(src.Provider) == "" {
+				add("%s.provider 不能为空", name)
+			} else if !c.skipPoolValidation {
+				if _, ok := c.Providers[src.Provider]; !ok {
+					add("%s.provider %q 未在 providers 中定义", name, src.Provider)
+				}
+			}
+			u, err := url.Parse(strings.TrimSpace(src.ModelsURL))
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				add("%s.models_url 必须是 http(s) URL，当前为 %q", name, src.ModelsURL)
+			}
+			if src.Interval.Std() <= 0 {
+				add("%s.interval 必须大于 0", name)
+			}
+			if src.Tier != TierLight && src.Tier != TierStrong {
+				add("%s.tier 必须是 light 或 strong，当前为 %q", name, src.Tier)
+			}
+			if src.Quality < 0 || src.Quality > 1 {
+				add("%s.quality 必须在 0 到 1 之间，当前为 %v", name, src.Quality)
+			}
+		}
+	}
+
 	// 依赖模型池的校验单独放在 validatePool：模型可能定义在上游配置文件里，
 	// 单独校验主配置时这些检查没有意义（skipPoolValidation）。
 	if !c.skipPoolValidation {

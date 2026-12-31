@@ -536,6 +536,10 @@ func (s *Server) handleModelToggle(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusNotFound, "模型不存在: "+provider+"/"+id)
 		return
 	}
+	if s.deps.Config.IsDynamicModel(provider, id) {
+		writeAdminError(w, http.StatusBadRequest, "自动发现的免费模型由 free_models 同步管理，不能在配置里启停或补丁")
+		return
+	}
 
 	overrides, err := config.ReadOverrides(s.deps.OverridesPath)
 	if err != nil {
@@ -1026,7 +1030,9 @@ func pinsView(cfg *config.Config, managed *identity.ManagedStore) map[string]any
 	}
 }
 
-func pinResult(cfg *config.Config, managed *identity.ManagedStore) map[string]any { return pinsView(cfg, managed) }
+func pinResult(cfg *config.Config, managed *identity.ManagedStore) map[string]any {
+	return pinsView(cfg, managed)
+}
 
 // commitOverrides 串行写覆盖文件；apply=true 时触发热加载，失败回滚文件。
 func (s *Server) commitOverrides(overrides map[string]any, apply bool) error {
