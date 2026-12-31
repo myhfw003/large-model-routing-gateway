@@ -149,3 +149,28 @@ func TestParseFreeModelsRejectsBadJSON(t *testing.T) {
 		t.Errorf("非法响应应报解析错误，实际: %v", err)
 	}
 }
+
+// 地区受限的免费模型不纳入；需要训练授权的默认不纳入，显式 allow_training 才纳入。
+func TestParseFreeModelsRespectsRegionAndTraining(t *testing.T) {
+	body := `{"data":[
+	  {"id":"plain-free","type":"chat","cost":{"text":{"input":{"price":0},"output":{"price":0}}},"limit":{"context":1000,"output":100}},
+	  {"id":"training-free","type":"chat","cost":{"text":{"input":{"price":0},"output":{"price":0}}},"limit":{"context":1000,"output":100},"go":{"training":true,"limited_regions":false}},
+	  {"id":"region-free","type":"chat","cost":{"text":{"input":{"price":0},"output":{"price":0}}},"limit":{"context":1000,"output":100},"go":{"training":false,"limited_regions":true}}
+	]}`
+	src := config.FreeModelSource{Provider: "opencode", Tier: config.TierLight, Quality: 0.8}
+	models, err := ParseFreeModels(src, []byte(body))
+	if err != nil {
+		t.Fatalf("ParseFreeModels: %v", err)
+	}
+	if len(models) != 1 || models[0].ID != "plain-free" {
+		t.Fatalf("应只保留 plain-free，实际 %+v", models)
+	}
+	src.AllowTraining = true
+	models, err = ParseFreeModels(src, []byte(body))
+	if err != nil {
+		t.Fatalf("ParseFreeModels: %v", err)
+	}
+	if len(models) != 2 || models[0].ID != "plain-free" || models[1].ID != "training-free" {
+		t.Fatalf("allow_training 后应保留 plain-free 与 training-free，实际 %+v", models)
+	}
+}

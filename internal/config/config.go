@@ -423,6 +423,10 @@ type FreeModelSource struct {
 	Quality      float64  `yaml:"quality"`      // 质量分，默认 0.75
 	Priority     int      `yaml:"priority"`     // 同档排序优先级（额度优先级）
 	Capabilities []string `yaml:"capabilities"` // 附加能力；tools/json/vision 会按接口声明自动补齐
+	// AllowTraining 允许纳入「需要开启训练授权才能用」的免费模型。
+	// 这类模型（接口 go.training=true）要求账号在提供方控制台打开「允许用于训练的
+	// 付费端点」设置，默认不纳入，避免启用后请求被上游判定不可用。
+	AllowTraining bool `yaml:"allow_training"`
 }
 
 // PlanConfig 是一个订阅套餐的额度参数（§6）。

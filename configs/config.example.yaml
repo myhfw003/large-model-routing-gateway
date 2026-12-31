@@ -188,6 +188,7 @@ free_models:                  # 自动发现免费模型（价格 0、无套餐�
       priority: 1                    # 与订阅模型同优先级：订阅可用时靠订阅加权优先，
                                      # 订阅额度（5 小时/周/月任一见底）用尽后自动切到免费模型
       capabilities: [tools, json]    # tools/json/vision 也会按接口声明自动补齐
+      allow_training: false          # 需账号在提供方控制台开启「允许用于训练的端点」后才设为 true
 
 models:                       # quality 全部是占位值，没有测量依据；M4 之后用影子流量与回归集校准
   - id: MiniMax-M4

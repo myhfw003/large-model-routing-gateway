@@ -192,6 +192,10 @@ type modelEntry struct {
 	Modalities struct {
 		Input []string `json:"input"`
 	} `json:"modalities"`
+	Go *struct {
+		Training       bool `json:"training"`
+		LimitedRegions bool `json:"limited_regions"`
+	} `json:"go"`
 }
 
 type priceEntry struct {
@@ -211,6 +215,14 @@ func ParseFreeModels(src config.FreeModelSource, body []byte) ([]config.ModelCon
 			continue
 		}
 		if !isZeroPrice(e) {
+			continue
+		}
+		// 标了地区限制的免费模型在当前部署地区不可用（调用会 403 RegionError），不纳入。
+		if e.Go != nil && e.Go.LimitedRegions {
+			continue
+		}
+		// 需要训练授权（数据用于训练）的模型，未显式放行时不纳入。
+		if e.Go != nil && e.Go.Training && !src.AllowTraining {
 			continue
 		}
 		caps := append([]string(nil), src.Capabilities...)

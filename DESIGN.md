@@ -925,6 +925,7 @@ return 1
 - 新增 `free_models` 配置：定期请求 provider 的 `/models` 接口（如 OpenCode Go `https://opencode.ai/inference/go/v1/models`），把 `cost.text.input/output.price == 0` 的 chat 模型加入模型池（无套餐、无定价，即免费池，不占订阅额度）。名单会变化，默认 6h 重拉（可配 `interval`，失败后 5 分钟重试并保留上次结果），结果写入 `config.Store` 的动态模型叠加层，热加载/重启后保留。
 - 免费模型带 `tier/quality/priority`（来自配置，接口没有质量信息）。与 opencode 订阅模型同优先级时，订阅模型有订阅加权，额度充足时仍优先订阅；5 小时/周/月任一窗口见底后订阅模型被硬过滤，请求按 priority 落到免费模型（例如 OpenCode 免费的 contributor 模型），不需要人工干预。
 - 接口缺 `cost` 字段的模型一律不当作免费；价格字段用指针区分「缺失」与「0」。
+- 接口标了 `go.limited_regions: true` 的免费模型不纳入（部署地区不可用，调用会 403）；标了 `go.training: true` 的默认不纳入，需配置 `allow_training: true` 且账号已在提供方控制台开启「允许用于训练的端点」才纳入。
 
 **2026-12-15 补充（额度耗尽链路的实现细节）**：
 
