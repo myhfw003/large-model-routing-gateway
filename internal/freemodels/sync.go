@@ -37,9 +37,10 @@ type Syncer struct {
 	now    func() time.Time
 	logf   func(format string, args ...any)
 
-	mu   sync.Mutex
-	next map[string]time.Time // 来源键 -> 下次允许拉取的时间
-	sig  map[string]string    // 来源键 -> 上次成功结果签名，用于只在变化时打日志
+	mu     sync.Mutex
+	next   map[string]time.Time // 来源键 -> 下次允许拉取的时间
+	sig    map[string]string    // 来源键 -> 上次成功结果签名，用于只在变化时打日志
+	srcSig map[string]string    // 来源键 -> 上次使用的来源配置签名，配置一变立即重拉
 }
 
 // New 创建同步器。client 为 nil 时使用带超时的默认客户端。
@@ -58,6 +59,7 @@ func New(store *config.Store, getenv func(string) string, client *http.Client) *
 		logf:   log.Printf,
 		next:   map[string]time.Time{},
 		sig:    map[string]string{},
+		srcSig: map[string]string{},
 	}
 }
 
@@ -84,7 +86,13 @@ func (s *Syncer) Tick(ctx context.Context) {
 	}
 	for _, src := range cfg.FreeModels.Sources {
 		key := src.Provider + "|" + src.ModelsURL
+		curSrcSig := sourceSig(src)
 		s.mu.Lock()
+		if prev, ok := s.srcSig[key]; ok && prev != curSrcSig {
+			// 来源配置变了（如 allow_training 打开），不必等间隔，立即重拉。
+			s.next[key] = time.Time{}
+		}
+		s.srcSig[key] = curSrcSig
 		due := s.next[key]
 		s.mu.Unlock()
 		now := s.now()
@@ -120,6 +128,12 @@ func (s *Syncer) Tick(ctx context.Context) {
 				src.Provider, len(models), strings.Join(names, ", "), interval)
 		}
 	}
+}
+
+func sourceSig(src config.FreeModelSource) string {
+	return fmt.Sprintf("%s|%s|%s|%s|%v|%v|%v|%v|%v",
+		src.Provider, src.ModelsURL, src.KeyEnv, src.Tier, src.Interval.Std(),
+		src.Quality, src.Priority, src.Capabilities, src.AllowTraining)
 }
 
 func modelsSig(models []config.ModelConfig) string {

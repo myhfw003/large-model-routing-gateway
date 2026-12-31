@@ -202,24 +202,16 @@ func (m *Manager) Exhausted(ctx context.Context, plan string) (bool, error) {
 	return false, nil
 }
 
-// weekMonthGate 判断可选的周/月窗口是否已到限或受限。返回空串表示放行。
-// 与 5 小时窗口同口径：剩余 <= 1 视为见底；状态不是 ok（status 大于 1）也拒绝。
+// weekMonthGate 判断可选的周/月窗口是否已到限。返回空串表示放行。
+// 与 5 小时窗口同口径：剩余 <= 1 视为见底。
+// 不看状态码：MiniMax remains 的 current_weekly_status 等是官方未公开语义的整数
+// （实测健康的周窗口给 3），拿它当「受限」会误拒正常套餐。
 func weekMonthGate(snap Snapshot) string {
-	if snap.WeeklyAvailable {
-		switch {
-		case snap.WeeklyStatus > 1:
-			return "周限额受限（官方状态异常）"
-		case snap.WeeklyPct <= 1:
-			return fmt.Sprintf("周限额已到（剩余 %.0f%%%s）", snap.WeeklyPct, resetSuffix(snap.WeeklyResetAt))
-		}
+	if snap.WeeklyAvailable && snap.WeeklyPct <= 1 {
+		return fmt.Sprintf("周限额已到（剩余 %.0f%%%s）", snap.WeeklyPct, resetSuffix(snap.WeeklyResetAt))
 	}
-	if snap.MonthlyAvailable {
-		switch {
-		case snap.MonthlyStatus > 1:
-			return "月限额受限（官方状态异常）"
-		case snap.MonthlyPct <= 1:
-			return fmt.Sprintf("月限额已到（剩余 %.0f%%%s）", snap.MonthlyPct, resetSuffix(snap.MonthlyResetAt))
-		}
+	if snap.MonthlyAvailable && snap.MonthlyPct <= 1 {
+		return fmt.Sprintf("月限额已到（剩余 %.0f%%%s）", snap.MonthlyPct, resetSuffix(snap.MonthlyResetAt))
 	}
 	return ""
 }

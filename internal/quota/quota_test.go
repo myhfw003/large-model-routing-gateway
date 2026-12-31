@@ -568,14 +568,12 @@ func TestWeekMonthQuotaGate(t *testing.T) {
 	if ok, reason := set(func(s *Snapshot) { s.WeeklyPct = 1 }); ok || !strings.Contains(reason, "周限额") {
 		t.Errorf("周限额到限应拒绝，实际 ok=%v reason=%q", ok, reason)
 	}
-	if ok, reason := set(func(s *Snapshot) { s.WeeklyStatus = 2 }); ok || !strings.Contains(reason, "周限额") {
-		t.Errorf("周状态异常应拒绝，实际 ok=%v reason=%q", ok, reason)
+	// 状态码语义未公开（MiniMax 健康的周窗口实测给 3），不能按状态码拒绝。
+	if ok, reason := set(func(s *Snapshot) { s.WeeklyStatus = 3 }); !ok {
+		t.Errorf("周状态码 3 且剩余充足时应放行，实际拒绝 reason=%q", reason)
 	}
 	if ok, reason := set(func(s *Snapshot) { s.MonthlyPct = 0 }); ok || !strings.Contains(reason, "月限额") {
 		t.Errorf("月限额到限应拒绝，实际 ok=%v reason=%q", ok, reason)
-	}
-	if ok, reason := set(func(s *Snapshot) { s.MonthlyStatus = 2 }); ok || !strings.Contains(reason, "月限额") {
-		t.Errorf("月状态异常应拒绝，实际 ok=%v reason=%q", ok, reason)
 	}
 
 	// Exhausted 也要把周/月窗口算进去（上游报额度错误时的即时判断）。
