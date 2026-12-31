@@ -105,7 +105,8 @@ func (s *Syncer) Tick(ctx context.Context) {
 		}
 		s.next[key] = now.Add(interval)
 		sig := modelsSig(models)
-		changed := s.sig[key] != sig
+		oldSig, seen := s.sig[key]
+		changed := !seen || oldSig != sig
 		s.sig[key] = sig
 		s.mu.Unlock()
 
